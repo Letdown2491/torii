@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/khatru"
 
 	"torii/internal/config"
 	"torii/internal/dashboard"
@@ -89,6 +90,13 @@ func main() {
 			}
 			return reject, msg
 		}
+	}
+
+	// Log raw websocket connects so a client reaching torii is visible even
+	// before it does anything — a bare "can I open the socket?" check never
+	// triggers NIP-42 auth, so without this it would leave no trace.
+	rl.OnConnect = func(ctx context.Context) {
+		log.Printf("client connected: %s (awaiting NIP-42 auth)", khatru.GetIP(ctx))
 	}
 
 	// Log NIP-42 authentications so you can see who's actually connected (and
