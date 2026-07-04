@@ -133,8 +133,12 @@ func main() {
 
 	// Reclaim dead LMDB pages without a restart: periodically compact the store
 	// in place when it has bloated past its live size (a no-op below the floor).
+	// The startup pass (in OpenHandle) is a safety net for a store left bloated
+	// across a restart; this steady-state ticker is what actually holds the file
+	// down, since a fresh ingestion burst re-inflates the high-water mark and the
+	// startup compaction alone would be undone within minutes.
 	go func() {
-		t := time.NewTicker(6 * time.Hour)
+		t := time.NewTicker(2 * time.Hour)
 		defer t.Stop()
 		for {
 			select {
