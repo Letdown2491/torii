@@ -6,6 +6,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip10"
+	"fiatjaf.com/nostr/nip27"
 	"fiatjaf.com/nostr/sdk"
 )
 
@@ -78,6 +79,14 @@ func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 		if !e.markResolveSeen(ptr.AsTagReference()) {
 			continue
 		}
+		// A bare mention (nostr:npub / nprofile) — hydrate the profile so the name
+		// renders; there's no event to fetch.
+		if pp, ok := ptr.(nostr.ProfilePointer); ok {
+			pctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+			e.sys.FetchProfileMetadata(pctx, pp.PublicKey)
+			cancel()
+			continue
+		}
 		rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 		// Default params: check the local store first (free dedup), fetch from the
 		// event/author relays otherwise, don't auto-publish (we store it ourselves
@@ -103,32 +112,45 @@ func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 	}
 }
 
-// referencePointers extracts the events a note points at: reply parent + thread
-// root (NIP-10), quoted notes (NIP-18 q tags), and repost targets (kind 6/16).
+// referencePointers extracts what a note points at: reply parent + thread root
+// (NIP-10), quoted notes (NIP-18 q tags), repost targets (kind 6/16), and — the
+// coverage that tags alone miss — nostr:nevent/note/naddr/npub references embedded
+// in the content (linked/quoted notes and mentions). Event references come first
+// so a note full of @mentions can't crowd a linked note out of the per-event cap.
 func referencePointers(evt nostr.Event) []nostr.Pointer {
-	var ptrs []nostr.Pointer
-	add := func(p nostr.Pointer) {
+	var events, profiles []nostr.Pointer
+	addEvent := func(p nostr.Pointer) {
 		if p != nil {
-			ptrs = append(ptrs, p)
+			events = append(events, p)
 		}
 	}
 	if evt.Kind == 1 || evt.Kind == 1111 {
-		add(nip10.GetImmediateParent(evt.Tags))
-		add(nip10.GetThreadRoot(evt.Tags))
+		addEvent(nip10.GetImmediateParent(evt.Tags))
+		addEvent(nip10.GetThreadRoot(evt.Tags))
+		for b := range nip27.Parse(evt.Content) {
+			switch b.Pointer.(type) {
+			case nil:
+				// plain text
+			case nostr.ProfilePointer:
+				profiles = append(profiles, b.Pointer)
+			default:
+				events = append(events, b.Pointer)
+			}
+		}
 	}
 	if evt.Kind == 6 || evt.Kind == 16 {
 		if t := evt.Tags.Find("e"); t != nil {
 			if p, err := nostr.EventPointerFromTag(t); err == nil {
-				add(p)
+				addEvent(p)
 			}
 		}
 	}
 	for t := range evt.Tags.FindAll("q") {
 		if p, err := nostr.EventPointerFromTag(t); err == nil {
-			add(p)
+			addEvent(p)
 		}
 	}
-	return ptrs
+	return append(events, profiles...)
 }
 
 func (e *Engine) markResolveSeen(key string) bool {
