@@ -326,7 +326,7 @@ $('save').onclick=async()=>{
     token:$('token').value.trim()
   };
   try{ const r=await fetch(withTok('/api/config'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    const j=await r.json(); $('savenote').textContent=r.ok?'Saved — restart torii to apply.':('Error: '+(j.error||r.status));
+    const j=await r.json(); $('savenote').textContent=r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status));
     $('savenote').style.color=r.ok?'var(--jade)':'var(--shu-ink)';
   }catch(e){ $('savenote').textContent='Error saving'; $('savenote').style.color='var(--shu-ink)'; }
 };

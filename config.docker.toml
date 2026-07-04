@@ -11,8 +11,9 @@ name = "torii"
 description = "private outbox aggregator (not a public relay)"
 
 # Add your trusted npub(s). At least your own, or reads are rejected.
-# [[members]]
-# pubkey = "npub1youraccount..."
+[[members]]
+pubkey = "npub1m2jphmdkskgnvwl5gplksl9e0zwv2sldqf9mwlpz6tyymz84g9fsqr3wgu"
+ingest = true
 
 [tor]
 # Route outbound source-relay connections (incl. .onion) through the tor sidecar.
@@ -22,3 +23,6 @@ socks5 = "tor:9050"
 [dashboard]
 # No token needed if you only publish the host port on 127.0.0.1 (see compose).
 # token = "choose-a-long-random-string"
+
+[discovery]
+relays = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"]
