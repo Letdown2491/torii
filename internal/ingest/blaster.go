@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip65"
 )
 
 // The outbox blaster makes torii a keyless write proxy: when a member publishes
@@ -97,11 +98,26 @@ func (e *Engine) publishAll(ctx context.Context, urls []string, evt nostr.Event)
 	return ok, failed
 }
 
-// blastTargets resolves the author's NIP-65 write relays, minus torii itself.
+// blastTargets returns the author's *declared* NIP-65 write relays — parsed from
+// their kind:10002 — minus torii itself. We deliberately use the literal list,
+// not sys.FetchOutboxRelays (which returns hint-ranked relays augmented with
+// where torii has *seen* the author's events): an outbox relay should publish
+// exactly where the author chose, not to relays they never listed.
 func (e *Engine) blastTargets(ctx context.Context, pk nostr.PubKey) []string {
+	var write []string
+	for evt := range e.store.QueryEvents(nostr.Filter{
+		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10002}, Limit: 1,
+	}, 1) {
+		_, write = nip65.ParseRelayList(evt)
+	}
+	if len(write) == 0 {
+		// No kind:10002 in the store yet — fall back to resolving the outbox.
+		write = e.sys.FetchOutboxRelays(ctx, pk, 10)
+	}
+
 	self := e.conf().ServiceURL
-	out := make([]string, 0, 8)
-	for _, r := range e.sys.FetchOutboxRelays(ctx, pk, 10) {
+	out := make([]string, 0, len(write))
+	for _, r := range write {
 		if self != "" && strings.Contains(r, strings.TrimPrefix(strings.TrimPrefix(self, "wss://"), "ws://")) {
 			continue // don't re-publish to ourselves
 		}
