@@ -42,6 +42,9 @@ type Engine struct {
 
 	seriesMu sync.Mutex
 	series   []int // per-minute stored counts (ring), for the ingestion sparkline
+
+	blastMu sync.Mutex
+	blasts  []BlastRecord // recent outbox blasts (ring), for the dashboard
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
