@@ -79,6 +79,8 @@ type relayRow struct {
 	EOSEMillis   int64  `json:"eoseMs"`
 	LastEventAgo string `json:"lastEventAgo"`
 	Dead         bool   `json:"dead"`
+	Neg          string `json:"neg"` // "", "yes", "no"
+	NegGained    int64  `json:"negGained"`
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -94,9 +96,18 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		if !st.LastEventAt.IsZero() {
 			ago = shortDur(time.Since(st.LastEventAt))
 		}
+		neg := ""
+		if st.NegChecked {
+			if st.NegSupported {
+				neg = "yes"
+			} else {
+				neg = "no"
+			}
+		}
 		rows = append(rows, relayRow{
 			URL: st.URL, Authors: st.Authors, Events: st.Events,
 			EOSEMillis: st.EOSEMillis, LastEventAgo: ago, Dead: st.DeadWeight(),
+			Neg: neg, NegGained: st.NegGained,
 		})
 	}
 

@@ -105,6 +105,8 @@ type Ingest struct {
 	InitialLookbackHours int   `toml:"initial_lookback_hours"` // first-paint history window for live subs
 	BackfillPageSize     int   `toml:"backfill_page_size"`     // events per historical page, per relay
 	BackfillMaxPages     int   `toml:"backfill_max_pages"`     // max pages to walk back, per relay
+	NegentropySync       bool  `toml:"negentropy_sync"`        // NIP-77 gap-fill against capable relays
+	ReconcileHours       int   `toml:"reconcile_hours"`        // negentropy reconcile interval
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -148,6 +150,8 @@ func Default() *Config {
 			InitialLookbackHours: 6,
 			BackfillPageSize:     200,
 			BackfillMaxPages:     20,
+			NegentropySync:       true,
+			ReconcileHours:       3,
 		},
 	}
 }
@@ -185,6 +189,9 @@ func (c *Config) resolve() error {
 	}
 	if c.Ingest.BackfillMaxPages <= 0 {
 		c.Ingest.BackfillMaxPages = 20
+	}
+	if c.Ingest.ReconcileHours <= 0 {
+		c.Ingest.ReconcileHours = 3
 	}
 	if c.Retention.DefaultDays <= 0 {
 		c.Retention.DefaultDays = 90

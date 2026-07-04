@@ -17,6 +17,10 @@ type RelayStat struct {
 	LastEventAt time.Time
 	EOSEMillis  int64 // first-EOSE latency
 	eosed       bool
+
+	NegChecked   bool  // a negentropy reconcile has been attempted
+	NegSupported bool  // relay speaks NIP-77
+	NegGained    int64 // events pulled via negentropy
 }
 
 // DeadWeight is true for a relay we routed authors to that has produced nothing
@@ -65,6 +69,20 @@ func (p *Profiler) OnEOSE(url string, latency time.Duration) {
 		s.eosed = true
 		s.EOSEMillis = latency.Milliseconds()
 	}
+}
+
+// OnNegentropy records the outcome of a NIP-77 reconcile against a relay.
+func (p *Profiler) OnNegentropy(url string, supported bool, gained int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.relays[url]
+	if s == nil {
+		s = &RelayStat{URL: url}
+		p.relays[url] = s
+	}
+	s.NegChecked = true
+	s.NegSupported = supported
+	s.NegGained += gained
 }
 
 // Snapshot returns all relay stats, most productive first.

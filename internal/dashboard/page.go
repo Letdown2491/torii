@@ -55,7 +55,7 @@ const indexHTML = `<!doctype html>
     <table>
       <thead><tr>
         <th>relay</th><th class="num">authors</th><th class="num">events</th>
-        <th class="num">EOSE</th><th class="num">last event</th><th>status</th>
+        <th class="num">EOSE</th><th class="num">last event</th><th>status</th><th>NIP-77</th>
       </tr></thead>
       <tbody id="relays"></tbody>
     </table>
@@ -87,8 +87,9 @@ async function tick() {
     '<tr class="'+(r.dead?'dead':'')+'"><td>'+r.url.replace(/^wss?:\/\//,'')+'</td>'+
     '<td class="num">'+r.authors+'</td><td class="num">'+fmt(r.events)+'</td>'+
     '<td class="num">'+(r.eoseMs?r.eoseMs+'ms':'—')+'</td><td class="num">'+r.lastEventAgo+'</td>'+
-    '<td>'+(r.dead?'<span class="pill dead">dead</span>':(r.events>0?'<span class="pill live">live</span>':'—'))+'</td></tr>'
-  ).join('') || '<tr><td colspan="6" style="opacity:.5">resolving outbox relays…</td></tr>';
+    '<td>'+(r.dead?'<span class="pill dead">dead</span>':(r.events>0?'<span class="pill live">live</span>':'—'))+'</td>'+
+    '<td>'+(r.neg==='yes'?'<span class="pill live">✓'+(r.negGained?' +'+fmt(r.negGained):'')+'</span>':(r.neg==='no'?'<span style="opacity:.4">✗</span>':'—'))+'</td></tr>'
+  ).join('') || '<tr><td colspan="7" style="opacity:.5">resolving outbox relays…</td></tr>';
   document.getElementById('kinds').innerHTML = (d.kinds||[]).map(k =>
     '<div class="kchip">kind '+k.kind+' · <b>'+fmt(k.count)+'</b></div>').join('') ||
     '<span style="opacity:.5">no events yet</span>';

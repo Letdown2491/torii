@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.0.6-phase4"
+const Version = "0.0.7-phase5"
 
 // New constructs the relay: NIP-11 info, storage wiring, and the landing page.
 //
@@ -52,6 +52,11 @@ func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
 	relay.OnRequest = readGate(allowed)
 	relay.OnCount = readGate(allowed)
 	relay.OnEvent = writeGate(allowed)
+
+	// Offer NIP-77 negentropy reconciliation to clients (auto-advertised in
+	// NIP-11). khatru routes NEG-OPEN through OnRequest, so it inherits the same
+	// AUTH + allowlist gate as REQ — no unauthenticated set reconciliation.
+	relay.Negentropy = true
 
 	// The operational dashboard is mounted on relay.Router() by main once the
 	// ingestion engine (which supplies live profiler stats) exists.

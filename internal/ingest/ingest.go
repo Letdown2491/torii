@@ -26,11 +26,13 @@ type Engine struct {
 	relay *khatru.Relay
 	log   *log.Logger
 
-	pub  *publisher
-	prof *profile.Profiler
+	store eventstore.Store
+	pub   *publisher
+	prof  *profile.Profiler
 
 	mu        sync.Mutex
 	current   []nostr.PubKey
+	routing   map[string][]nostr.PubKey
 	genCancel context.CancelFunc
 
 	ingested atomic.Uint64
@@ -41,7 +43,7 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 	sys := sdk.NewSystem()
 	sys.Store = store // FetchFeedPage/loaders query the local store first
 
-	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger, prof: profile.New()}
+	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger, store: store, prof: profile.New()}
 
 	// Every ingested event flows through this sink: replace-aware persistence
 	// (coordinate-collapse for replaceable/addressable kinds) plus a live
@@ -68,16 +70,32 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 func (e *Engine) Run(ctx context.Context) {
 	e.refresh(ctx)
 
-	ticker := time.NewTicker(time.Duration(e.cfg.Ingest.RefreshMinutes) * time.Minute)
-	defer ticker.Stop()
+	refresh := time.NewTicker(time.Duration(e.cfg.Ingest.RefreshMinutes) * time.Minute)
+	defer refresh.Stop()
+	reconcile := time.NewTicker(time.Duration(e.cfg.Ingest.ReconcileHours) * time.Hour)
+	defer reconcile.Stop()
+
+	// Kick an initial negentropy reconcile once live + backfill have populated.
+	if e.cfg.Ingest.NegentropySync {
+		go func() {
+			select {
+			case <-time.After(45 * time.Second):
+				e.reconcileAll(ctx)
+			case <-ctx.Done():
+			}
+		}()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			e.stopStream()
 			return
-		case <-ticker.C:
+		case <-refresh.C:
 			e.refresh(ctx)
 			e.log.Printf("ingest: %d events stored so far", e.ingested.Load())
+		case <-reconcile.C:
+			e.reconcileAll(ctx)
 		}
 	}
 }
@@ -152,6 +170,7 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 	e.mu.Lock()
 	e.genCancel = cancel
 	e.current = authors
+	e.routing = routing
 	e.mu.Unlock()
 
 	since := nostr.Timestamp(time.Now().

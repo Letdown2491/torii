@@ -87,6 +87,11 @@ initial_lookback_hours = 6
 # largest retention window. page_size = events per page; max_pages = how far back.
 backfill_page_size = 200
 backfill_max_pages = 20
+# NIP-77 negentropy: efficiently gap-fill from capable (strfry) source relays by
+# set reconciliation instead of re-fetching. Non-capable relays fall back to the
+# REQ backfill above. Runs on startup and every reconcile_hours.
+negentropy_sync = true
+reconcile_hours = 3
 
 [dashboard]
 # The operational dashboard is served at http://<listen_addr>/ in a browser
