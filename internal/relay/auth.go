@@ -14,13 +14,13 @@ import (
 // authenticated but non-member key.
 //
 // Signature matches both Relay.OnRequest and Relay.OnCount: (ctx, filter) -> (reject, msg).
-func readGate(allowed map[nostr.PubKey]bool) func(context.Context, nostr.Filter) (bool, string) {
+func readGate(acc *Access) func(context.Context, nostr.Filter) (bool, string) {
 	return func(ctx context.Context, _ nostr.Filter) (bool, string) {
 		pk, ok := khatru.GetAuthed(ctx)
 		if !ok {
 			return true, "auth-required: authenticate to read from this private relay"
 		}
-		if !allowed[pk] {
+		if !acc.allows(pk) {
 			return true, "restricted: your key is not authorized on this relay"
 		}
 		return false, ""
@@ -32,13 +32,13 @@ func readGate(allowed map[nostr.PubKey]bool) func(context.Context, nostr.Filter)
 //
 // Ingestion writes directly to the store and never passes through OnEvent, so
 // this only governs external client publishes (the write-mirror path, Phase 6).
-func writeGate(allowed map[nostr.PubKey]bool) func(context.Context, nostr.Event) (bool, string) {
+func writeGate(acc *Access) func(context.Context, nostr.Event) (bool, string) {
 	return func(ctx context.Context, _ nostr.Event) (bool, string) {
 		pk, ok := khatru.GetAuthed(ctx)
 		if !ok {
 			return true, "auth-required: authenticate to write to this private relay"
 		}
-		if !allowed[pk] {
+		if !acc.allows(pk) {
 			return true, "restricted: your key is not authorized on this relay"
 		}
 		return false, ""

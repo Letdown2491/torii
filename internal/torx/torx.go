@@ -4,9 +4,15 @@ package torx
 import (
 	"fmt"
 	"net/http"
+	"sync/atomic"
 
 	"golang.org/x/net/proxy"
 )
+
+var active atomic.Bool
+
+// Active reports whether outbound Tor routing is currently installed.
+func Active() bool { return active.Load() }
 
 // Enable installs a SOCKS5 dialer on http.DefaultTransport so every outbound
 // connection — the source-relay websockets, including .onion hosts — is dialed
@@ -32,5 +38,6 @@ func Enable(socks5Addr string) error {
 	t := base.Clone()
 	t.DialContext = cd.DialContext
 	http.DefaultTransport = t
+	active.Store(true)
 	return nil
 }

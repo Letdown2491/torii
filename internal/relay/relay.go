@@ -10,13 +10,13 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.0.9-phase7"
+const Version = "0.1.0-phase7b"
 
 // New constructs the relay: NIP-11 info, storage wiring, and the landing page.
 //
 // Access control (NIP-42 AUTH + allowlist enforcement) is added in Phase 1;
 // the NIP-11 document already advertises the intended private posture.
-func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
+func New(cfg *config.Config, store eventstore.Store) (*khatru.Relay, *Access) {
 	relay := khatru.NewRelay()
 
 	relay.Info.Name = cfg.RelayInfo.Name
@@ -48,10 +48,10 @@ func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
 	// Access control: NIP-42 AUTH gated to the trusted-group allowlist.
 	// Reads, counts, and writes are all gated so no query or COUNT metadata
 	// leaks to unauthenticated or non-member connections.
-	allowed := cfg.AllowedReaders()
-	relay.OnRequest = readGate(allowed)
-	relay.OnCount = readGate(allowed)
-	relay.OnEvent = writeGate(allowed)
+	acc := NewAccess(cfg.AllowedReaders())
+	relay.OnRequest = readGate(acc)
+	relay.OnCount = readGate(acc)
+	relay.OnEvent = writeGate(acc)
 
 	// Offer NIP-77 negentropy reconciliation to clients (auto-advertised in
 	// NIP-11). khatru routes NEG-OPEN through OnRequest, so it inherits the same
@@ -61,5 +61,5 @@ func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
 	// The operational dashboard is mounted on relay.Router() by main once the
 	// ingestion engine (which supplies live profiler stats) exists.
 
-	return relay
+	return relay, acc
 }

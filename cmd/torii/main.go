@@ -66,17 +66,41 @@ func main() {
 	}
 	defer db.Close()
 
-	rl := relay.New(cfg, db)
+	rl, acc := relay.New(cfg, db)
 
 	// Ingestion engine + retention GC (both feed the dashboard).
 	ingestCtx, stopIngest := context.WithCancel(context.Background())
+	eventsDir := filepath.Join(cfg.DataDir, "events")
 	eng := ingest.New(cfg, rl, db, log.Default())
-	gc := retention.New(db, filepath.Join(cfg.DataDir, "events"),
+	gc := retention.New(db, eventsDir,
 		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
 
 	// Mount the operational dashboard on the relay's HTTP mux (browsers get the
 	// dashboard at /; nostr clients still get NIP-11 / websockets there).
-	dashboard.New(cfg, db, eng, gc, filepath.Join(cfg.DataDir, "events"), *configPath).Register(rl.Router())
+	dash := dashboard.New(cfg, db, eng, gc, eventsDir, *configPath)
+
+	// Live-apply settings saved from the dashboard, without a restart: swap the
+	// allowlist, retention policy, engine graph/config, and (if newly enabled) Tor.
+	dash.SetReload(func() error {
+		nc, err := config.Load(*configPath)
+		if err != nil {
+			return err
+		}
+		acc.Set(nc.AllowedReaders())
+		gc.SetPolicy(nc.RetentionWindows(), nc.MaxRetentionDays(), nc.GlobalMaxBytes())
+		eng.Reload(nc)
+		dash.SetConfig(nc)
+		if nc.Tor.Enabled && !torx.Active() {
+			if err := torx.Enable(nc.Tor.Socks5); err != nil {
+				log.Printf("tor: enable via settings failed: %v", err)
+			} else {
+				log.Printf("tor: outbound routing enabled via settings (%s)", nc.Tor.Socks5)
+			}
+		}
+		log.Printf("settings: reloaded and applied live")
+		return nil
+	})
+	dash.Register(rl.Router())
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: rl}
 	go func() {

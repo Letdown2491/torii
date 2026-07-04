@@ -39,7 +39,7 @@ func (t countingTarget) Publish(_ context.Context, evt nostr.Event) error {
 // table, pulling only the events we're missing. Relays that don't speak NIP-77
 // error cleanly and are recorded as unsupported (REQ backfill already covers them).
 func (e *Engine) reconcileAll(ctx context.Context) {
-	if !e.cfg.Ingest.NegentropySync {
+	if !e.conf().Ingest.NegentropySync {
 		return
 	}
 	e.mu.Lock()
@@ -49,8 +49,8 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 		return
 	}
 
-	since := nostr.Timestamp(time.Now().AddDate(0, 0, -e.cfg.MaxRetentionDays()).Unix())
-	kinds := e.cfg.IngestKinds()
+	since := nostr.Timestamp(time.Now().AddDate(0, 0, -e.conf().MaxRetentionDays()).Unix())
+	kinds := e.conf().IngestKinds()
 	src := storeQuerier{e.store}
 
 	var wg sync.WaitGroup

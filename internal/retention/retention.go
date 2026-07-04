@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,12 +19,27 @@ import (
 // Only regular kinds are pruned; replaceable/addressable kinds are bounded to one
 // current version per coordinate and are always kept.
 type GC struct {
-	store       eventstore.Store
-	dataDir     string
+	store   eventstore.Store
+	dataDir string
+	log     *log.Logger
+
+	mu          sync.RWMutex       // guards the policy, which SetPolicy swaps on reload
 	windows     map[nostr.Kind]int // regular kind -> retention days
 	maxDays     int
 	globalBytes int64
-	log         *log.Logger
+}
+
+// SetPolicy replaces the retention policy live (on settings reload).
+func (g *GC) SetPolicy(windows map[nostr.Kind]int, maxDays int, globalBytes int64) {
+	g.mu.Lock()
+	g.windows, g.maxDays, g.globalBytes = windows, maxDays, globalBytes
+	g.mu.Unlock()
+}
+
+func (g *GC) policy() (map[nostr.Kind]int, int, int64) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.windows, g.maxDays, g.globalBytes
 }
 
 // New builds a GC. windows maps regular kinds to their retention in days.
@@ -56,8 +72,9 @@ func (g *GC) Run(ctx context.Context, interval time.Duration) {
 // Once runs a single prune pass.
 func (g *GC) Once(ctx context.Context) {
 	now := time.Now()
+	windows, _, _ := g.policy()
 	deleted := 0
-	for kind, days := range g.windows {
+	for kind, days := range windows {
 		cutoff := nostr.Timestamp(now.AddDate(0, 0, -days).Unix())
 		deleted += g.pruneOlderThan(ctx, kind, cutoff)
 		if ctx.Err() != nil {
@@ -99,19 +116,20 @@ func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff nostr.T
 // actual disk usage exceeds the cap we prune the oldest regular events (halving the
 // window) so logical growth stops and freed pages get reused.
 func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time) {
-	if g.globalBytes <= 0 {
+	windows, maxDays, globalBytes := g.policy()
+	if globalBytes <= 0 {
 		return
 	}
 	used := g.diskUsage()
-	if used <= g.globalBytes {
+	if used <= globalBytes {
 		return
 	}
 	g.log.Printf("gc: WARNING disk usage %d MiB exceeds cap %d MiB — emergency pruning oldest regular events "+
-		"(consider shortening retention windows)", used>>20, g.globalBytes>>20)
+		"(consider shortening retention windows)", used>>20, globalBytes>>20)
 	// Prune everything older than half the largest window across all regular kinds.
-	cutoff := nostr.Timestamp(now.AddDate(0, 0, -g.maxDays/2).Unix())
+	cutoff := nostr.Timestamp(now.AddDate(0, 0, -maxDays/2).Unix())
 	pruned := 0
-	for kind := range g.windows {
+	for kind := range windows {
 		pruned += g.pruneOlderThan(ctx, kind, cutoff)
 		if ctx.Err() != nil {
 			return

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,17 +23,28 @@ import (
 
 // Server renders the dashboard from live ingestion and store state.
 type Server struct {
-	cfg        *config.Config
+	cfg        atomic.Pointer[config.Config] // swapped on reload
 	store      eventstore.Store
 	eng        *ingest.Engine
 	gc         *retention.GC
 	dataDir    string
 	configPath string
+	reload     func() error // applies persisted settings to the running process
 }
 
 func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, gc *retention.GC, dataDir, configPath string) *Server {
-	return &Server{cfg: cfg, store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath}
+	s := &Server{store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath}
+	s.cfg.Store(cfg)
+	return s
 }
+
+func (s *Server) conf() *config.Config { return s.cfg.Load() }
+
+// SetConfig swaps the config the dashboard reports (called from the reload hook).
+func (s *Server) SetConfig(nc *config.Config) { s.cfg.Store(nc) }
+
+// SetReload registers the callback that applies persisted settings live.
+func (s *Server) SetReload(fn func() error) { s.reload = fn }
 
 // Register mounts the dashboard on the relay's HTTP mux.
 func (s *Server) Register(mux *http.ServeMux) {
@@ -49,7 +61,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) authorized(r *http.Request) bool {
-	return s.cfg.Dashboard.Token == "" || r.URL.Query().Get("token") == s.cfg.Dashboard.Token
+	return s.conf().Dashboard.Token == "" || r.URL.Query().Get("token") == s.conf().Dashboard.Token
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -136,7 +148,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 	kinds := make([]kindCount, 0)
 	var stored int64
-	for _, k := range s.cfg.IngestKinds() {
+	for _, k := range s.conf().IngestKinds() {
 		if n, err := s.store.CountEvents(nostr.Filter{Kinds: []nostr.Kind{k}}); err == nil && n > 0 {
 			kinds = append(kinds, kindCount{Kind: int(k), Count: n})
 			stored += int64(n)
@@ -144,7 +156,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, statsResponse{
-		Name: s.cfg.RelayInfo.Name, ServiceURL: s.cfg.ServiceURL,
+		Name: s.conf().RelayInfo.Name, ServiceURL: s.conf().ServiceURL,
 		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
 		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
 		Delivered: events, Stored: stored, DBBytes: dirSize(s.dataDir),
@@ -215,17 +227,17 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// GET: current editable settings
-	p := settingsPayload{Kinds: s.cfg.Ingest.Kinds, Discovery: s.cfg.Discovery.Relays, Token: s.cfg.Dashboard.Token}
-	for _, m := range s.cfg.Members {
+	p := settingsPayload{Kinds: s.conf().Ingest.Kinds, Discovery: s.conf().Discovery.Relays, Token: s.conf().Dashboard.Token}
+	for _, m := range s.conf().Members {
 		ingest := m.Ingest == nil || *m.Ingest
 		p.Members = append(p.Members, settingsMember{Pubkey: m.Pubkey, Ingest: ingest})
 	}
-	p.Retention.Notes = tierDays(s.cfg.Retention.Tiers, 1, s.cfg.Retention.DefaultDays)
-	p.Retention.Media = tierDays(s.cfg.Retention.Tiers, 20, s.cfg.Retention.DefaultDays)
-	p.Retention.LongForm = tierDays(s.cfg.Retention.Tiers, 30023, s.cfg.Retention.DefaultDays)
-	p.Retention.GlobalGB = s.cfg.Retention.GlobalMaxGB
-	p.Tor.Enabled = s.cfg.Tor.Enabled
-	p.Tor.Socks5 = s.cfg.Tor.Socks5
+	p.Retention.Notes = tierDays(s.conf().Retention.Tiers, 1, s.conf().Retention.DefaultDays)
+	p.Retention.Media = tierDays(s.conf().Retention.Tiers, 20, s.conf().Retention.DefaultDays)
+	p.Retention.LongForm = tierDays(s.conf().Retention.Tiers, 30023, s.conf().Retention.DefaultDays)
+	p.Retention.GlobalGB = s.conf().Retention.GlobalMaxGB
+	p.Tor.Enabled = s.conf().Tor.Enabled
+	p.Tor.Socks5 = s.conf().Tor.Socks5
 	writeJSON(w, p)
 }
 
@@ -237,8 +249,8 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Assemble a fresh config from the running one plus the edited fields, then
-	// persist it. Non-hot-reloadable changes (Tor, bind) take effect on restart.
-	nc := *s.cfg
+	// persist it and apply it live.
+	nc := *s.conf()
 	nc.Members = make([]config.Member, 0, len(p.Members))
 	for _, m := range p.Members {
 		ing := m.Ingest
@@ -262,7 +274,15 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not write config: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]string{"status": "saved", "note": "restart torii to apply"})
+
+	// Apply live by re-loading the file into the running subsystems.
+	if s.reload != nil {
+		if err := s.reload(); err != nil {
+			writeJSON(w, map[string]string{"status": "saved", "note": "saved, but live-apply failed (" + err.Error() + ") — restart to apply"})
+			return
+		}
+	}
+	writeJSON(w, map[string]string{"status": "applied", "note": "applied live · disabling Tor or changing the bind address still needs a restart"})
 }
 
 func tierDays(tiers []config.RetentionTier, kind, def int) int {

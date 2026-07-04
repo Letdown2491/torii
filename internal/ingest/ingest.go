@@ -21,7 +21,7 @@ import (
 // Engine resolves the aggregated follow graph and keeps a live outbox
 // subscription running for it, writing everything into the local store.
 type Engine struct {
-	cfg   *config.Config
+	cfg   atomic.Pointer[config.Config] // swapped on Reload; always read a snapshot
 	sys   *sdk.System
 	relay *khatru.Relay
 	log   *log.Logger
@@ -47,8 +47,9 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 	sys := sdk.NewSystem()
 	sys.Store = store // FetchFeedPage/loaders query the local store first
 
-	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger, store: store,
+	e := &Engine{sys: sys, relay: relay, log: logger, store: store,
 		prof: profile.New(), series: make([]int, 30)}
+	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence
 	// (coordinate-collapse for replaceable/addressable kinds) plus a live
@@ -79,15 +80,15 @@ func (e *Engine) Run(ctx context.Context) {
 
 	e.refresh(ctx)
 
-	refresh := time.NewTicker(time.Duration(e.cfg.Ingest.RefreshMinutes) * time.Minute)
+	refresh := time.NewTicker(time.Duration(e.conf().Ingest.RefreshMinutes) * time.Minute)
 	defer refresh.Stop()
-	reconcile := time.NewTicker(time.Duration(e.cfg.Ingest.ReconcileHours) * time.Hour)
+	reconcile := time.NewTicker(time.Duration(e.conf().Ingest.ReconcileHours) * time.Hour)
 	defer reconcile.Stop()
 	minute := time.NewTicker(time.Minute)
 	defer minute.Stop()
 
 	// Kick an initial negentropy reconcile once live + backfill have populated.
-	if e.cfg.Ingest.NegentropySync {
+	if e.conf().Ingest.NegentropySync {
 		go func() {
 			select {
 			case <-time.After(45 * time.Second):
@@ -145,7 +146,7 @@ func (e *Engine) TriggerBackfill() {
 		return
 	}
 	from := nostr.Timestamp(time.Now().
-		Add(-time.Duration(e.cfg.Ingest.InitialLookbackHours) * time.Hour).Unix())
+		Add(-time.Duration(e.conf().Ingest.InitialLookbackHours) * time.Hour).Unix())
 	go e.backfill(ctx, routing, from)
 }
 
@@ -179,6 +180,23 @@ func (e *Engine) AuthorCount() int {
 	return len(e.current)
 }
 
+// conf returns the current config snapshot.
+func (e *Engine) conf() *config.Config { return e.cfg.Load() }
+
+// Reload swaps in a new config and re-resolves the graph so member/kind/
+// discovery changes take effect without a restart.
+func (e *Engine) Reload(nc *config.Config) {
+	e.cfg.Store(nc)
+	if len(nc.Discovery.Relays) > 0 {
+		rs := sdk.NewRelayStream(nc.Discovery.Relays...)
+		e.sys.RelayListRelays = rs
+		e.sys.FollowListRelays = rs
+		e.sys.MetadataRelays = rs
+		e.sys.FallbackRelays = rs
+	}
+	e.TriggerResolve()
+}
+
 // Close stops the live feed and releases SDK resources.
 func (e *Engine) Close() {
 	e.stopStream()
@@ -207,7 +225,7 @@ func (e *Engine) refresh(ctx context.Context) {
 // resolveAuthors is the union of each ingesting member and their follows.
 func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
 	set := make(map[nostr.PubKey]struct{})
-	for _, member := range e.cfg.IngestPubkeys() {
+	for _, member := range e.conf().IngestPubkeys() {
 		set[member] = struct{}{} // include the member's own posts
 		fl := e.sys.FetchFollowList(ctx, member)
 		for _, item := range fl.Items {
@@ -240,8 +258,8 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 	e.mu.Unlock()
 
 	since := nostr.Timestamp(time.Now().
-		Add(-time.Duration(e.cfg.Ingest.InitialLookbackHours) * time.Hour).Unix())
-	kinds := e.cfg.IngestKinds()
+		Add(-time.Duration(e.conf().Ingest.InitialLookbackHours) * time.Hour).Unix())
+	kinds := e.conf().IngestKinds()
 
 	// One subscription per relay, each carrying the batch of authors who write there.
 	for relayURL, batch := range routing {
@@ -278,11 +296,11 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 // horizon, reusing the relay-grouped routing table (one batched REQ per page per
 // relay). Events are stored but not broadcast.
 func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey, from nostr.Timestamp) {
-	horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -e.cfg.MaxRetentionDays()).Unix())
+	horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -e.conf().MaxRetentionDays()).Unix())
 	if from <= horizon {
 		return
 	}
-	kinds := e.cfg.IngestKinds()
+	kinds := e.conf().IngestKinds()
 
 	var wg sync.WaitGroup
 	var total atomic.Uint64
@@ -294,7 +312,7 @@ func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey
 			defer wg.Done()
 			defer func() { <-sem }()
 			until := from
-			for page := 0; page < e.cfg.Ingest.BackfillMaxPages; page++ {
+			for page := 0; page < e.conf().Ingest.BackfillMaxPages; page++ {
 				if until <= horizon || ctx.Err() != nil {
 					return
 				}
@@ -302,7 +320,7 @@ func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey
 					Authors: authors,
 					Kinds:   kinds,
 					Until:   until,
-					Limit:   e.cfg.Ingest.BackfillPageSize,
+					Limit:   e.conf().Ingest.BackfillPageSize,
 				}
 				oldest := until
 				got := 0
