@@ -81,7 +81,7 @@ func main() {
 
 	// Live-apply settings saved from the dashboard, without a restart: swap the
 	// allowlist, retention policy, engine graph/config, and (if newly enabled) Tor.
-	dash.SetReload(func() error {
+	reload := func() error {
 		nc, err := config.Load(*configPath)
 		if err != nil {
 			return err
@@ -99,7 +99,12 @@ func main() {
 		}
 		log.Printf("settings: reloaded and applied live")
 		return nil
-	})
+	}
+	dash.SetReload(reload)
+
+	// NIP-86 relay management API (member allow/ban/list), gated to members.
+	wireManagement(rl, acc, *configPath, reload)
+
 	dash.Register(rl.Router())
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: rl}

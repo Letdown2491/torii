@@ -29,3 +29,6 @@ func (a *Access) allows(pk nostr.PubKey) bool {
 	defer a.mu.RUnlock()
 	return a.allowed[pk]
 }
+
+// Allows reports whether pk is a member (exported for NIP-86 gating).
+func (a *Access) Allows(pk nostr.PubKey) bool { return a.allows(pk) }

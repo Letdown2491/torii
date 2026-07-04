@@ -83,6 +83,7 @@ type statsResponse struct {
 	ServiceURL string      `json:"serviceUrl"`
 	Onion      string      `json:"onion"`
 	Tor        bool        `json:"tor"`
+	Members    int         `json:"members"`
 	Ingested   uint64      `json:"ingested"`
 	Authors    int         `json:"authors"`
 	Relays     int         `json:"relays"`
@@ -160,7 +161,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, statsResponse{
 		Name: s.conf().RelayInfo.Name, ServiceURL: s.conf().ServiceURL,
-		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled,
+		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled, Members: len(s.conf().ResolvedMembers()),
 		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
 		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
 		Delivered: events, Stored: stored, DBBytes: dirSize(s.dataDir),

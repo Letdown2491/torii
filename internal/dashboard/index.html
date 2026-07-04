@@ -43,7 +43,14 @@
   .dot{width:7px;height:7px;border-radius:99px;background:var(--jade);flex:none}
   @media (prefers-reduced-motion:no-preference){.dot{animation:pulse 2.8s ease-out infinite}}
   @keyframes pulse{0%{box-shadow:0 0 0 0 var(--jade-soft)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}
-  .clock{font-size:11px;color:var(--dim)}
+  .sync{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .sync.stale{color:#c98a2e}
+  .empty{background:var(--panel);border:1px solid var(--shu);border-radius:12px;padding:1rem 1.15rem;margin:0 0 1.6rem;display:flex;align-items:center;gap:.8rem;font-size:13px}
+  .empty b{color:var(--shu-ink)}
+  .empty .btn{margin-left:auto;flex:none}
+  th[data-sort]{cursor:pointer;user-select:none}
+  th[data-sort]:hover{color:var(--ink-2)}
+  th .ar{color:var(--shu-ink);margin-left:.2rem}
   .rail{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1.5rem 1.3rem;margin:0 0 2.2rem;padding:1.5rem 0;border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
   @media (max-width:720px){.rail{grid-template-columns:repeat(3,1fr)}}
   @media (max-width:430px){.rail{grid-template-columns:repeat(2,1fr)}}
@@ -156,9 +163,14 @@
       <button class="chip" id="localchip" title="local address — click to copy"><span class="k">local</span><b id="local">—</b></button>
       <button class="chip" id="onionchip" title="onion address — click to copy" hidden><span class="k">onion</span><b id="onion">—</b></button>
     </div>
-    <span class="dot" title="ingesting"></span><span class="clock" id="clock">—</span>
+    <span class="dot" id="dot" title="ingesting"></span><span class="sync" id="sync">connecting…</span>
     <button class="iconbtn" id="gear" title="Settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V15z"/></svg></button>
   </header>
+
+  <div class="empty" id="empty" hidden>
+    <span><b>No members yet.</b> Add your npub so torii can aggregate your feed.</span>
+    <button class="btn p" id="emptycta">Open Settings</button>
+  </div>
 
   <section class="rail" id="rail"></section>
 
@@ -187,7 +199,7 @@
 
   <h2>Source relays <span class="sub" id="relaycount"></span></h2>
   <div class="tblwrap"><table>
-    <thead><tr><th>relay</th><th style="text-align:right">authors</th><th style="text-align:right">events</th><th style="text-align:right">EOSE</th><th style="text-align:right">last</th><th>status</th><th>NIP-77</th></tr></thead>
+    <thead><tr><th data-sort="url">relay</th><th data-sort="authors" style="text-align:right">authors</th><th data-sort="events" style="text-align:right">events</th><th data-sort="eoseMs" style="text-align:right">EOSE</th><th style="text-align:right">last</th><th>status</th><th>NIP-77</th></tr></thead>
     <tbody id="rows"></tbody>
   </table></div>
 
@@ -240,17 +252,23 @@ const fmt=n=>Number(n||0).toLocaleString();
 const bytes=b=>b<1048576?(b/1024).toFixed(0)+' KiB':b<1073741824?(b/1048576).toFixed(1)+' MiB':(b/1073741824).toFixed(2)+' GiB';
 const host=u=>(u||'').replace(/^wss?:\/\//,'');
 
+let lastD=null,lastSync=0,sortKey='events',sortDir=-1;
+const shortOnion=o=>o.length>26?o.slice(0,10)+'…'+o.slice(-13):o;
 async function tick(){
   let d; try{ d=await (await fetch(withTok('/api/stats'))).json(); }catch(e){ return; }
-  $('clock').textContent=new Date().toLocaleTimeString();
-  $('local').textContent=location.host;
-  if(d.onion){ $('onionchip').hidden=false; $('onion').textContent=d.onion; }
-  else { $('onionchip').hidden = !d.tor; if(d.tor) $('onion').textContent='resolving…'; }
+  lastD=d; lastSync=Date.now();
+  $('local').textContent=location.host; $('localchip').dataset.full=location.host;
+  if(d.onion){ $('onionchip').hidden=false; $('onion').textContent=shortOnion(d.onion); $('onionchip').dataset.full=d.onion; }
+  else { $('onionchip').hidden=!d.tor; if(d.tor){ $('onion').textContent='resolving…'; $('onionchip').dataset.full=''; } }
+  $('empty').hidden = d.members>0;
   renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
 }
-function copyChip(btn,text){ if(navigator.clipboard)navigator.clipboard.writeText(text); const b=btn.querySelector('b'),old=b.textContent; b.classList.add('copied'); b.textContent='copied'; setTimeout(()=>{b.classList.remove('copied');b.textContent=old;},1000); }
-document.getElementById('localchip').onclick=()=>copyChip(document.getElementById('localchip'),location.host);
-document.getElementById('onionchip').onclick=()=>copyChip(document.getElementById('onionchip'),document.getElementById('onion').textContent);
+function copyChip(btn){ const text=btn.dataset.full||''; if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const b=btn.querySelector('b'),old=b.textContent; b.classList.add('copied'); b.textContent='copied'; setTimeout(()=>{b.classList.remove('copied');b.textContent=old;},1000); }
+$('localchip').onclick=()=>copyChip($('localchip'));
+$('onionchip').onclick=()=>copyChip($('onionchip'));
+$('emptycta').onclick=()=>openSettings();
+setInterval(()=>{ const s=$('sync'); if(!lastSync){s.textContent='connecting…';return;} const ago=Math.round((Date.now()-lastSync)/1000); s.textContent='synced '+ago+'s ago'; s.classList.toggle('stale',ago>7); },1000);
+document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
 function renderRail(d){
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
   $('rail').innerHTML=[
@@ -278,6 +296,8 @@ function renderSpark(d){
 }
 function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);
+  live.sort((a,b)=>{ if(sortKey==='url')return sortDir*host(a.url).localeCompare(host(b.url)); return sortDir*((a[sortKey]||0)-(b[sortKey]||0)); });
+  document.querySelectorAll('th[data-sort]').forEach(th=>{ const ar=th.querySelector('.ar'); if(ar)ar.remove(); if(th.dataset.sort===sortKey)th.insertAdjacentHTML('beforeend',`<span class="ar">${sortDir<0?'▼':'▲'}</span>`); });
   $('relaycount').textContent=`${live.length} live · ${d.dead} dead (hidden)`;
   const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'—';
   $('rows').innerHTML=live.map(r=>`<tr><td title="${host(r.url)}">${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td><span class="pill live">live</span></td><td>${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'—')}</td></tr>`).join('')||'<tr><td colspan="7" style="color:var(--faint)">resolving…</td></tr>';
