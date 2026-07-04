@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.1.5-phase7b"
+const Version = "0.1.6-phase7b"
 
 // New constructs the relay: NIP-11 info, storage wiring, and the landing page.
 //

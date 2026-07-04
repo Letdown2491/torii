@@ -74,6 +74,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden: dashboard token required", http.StatusForbidden)
 		return
 	}
+	// The dashboard is a live app redeployed often; never serve a stale cached copy.
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(indexHTML))
 }
