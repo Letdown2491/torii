@@ -304,7 +304,9 @@ func (e *Engine) pickLiveRelays(relays []string, n int) []string {
 }
 
 // fallbackRelays is where authors with no resolvable outbox (kind:10002) get
-// routed — the user's own discovery relays, never a hardcoded default.
+// routed: the user's own [discovery].relays if configured, otherwise a small
+// built-in default so a fresh install still converges. Set discovery relays in
+// config to avoid the defaults entirely.
 func (e *Engine) fallbackRelays() []string {
 	if d := e.conf().Discovery.Relays; len(d) > 0 {
 		return d

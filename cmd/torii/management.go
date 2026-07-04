@@ -9,20 +9,29 @@ import (
 	"fiatjaf.com/nostr/nip86"
 
 	"torii/internal/config"
-	"torii/internal/relay"
 )
 
 // wireManagement enables the NIP-86 relay management API, gated to members.
 // torii is whitelist-only, so: allowpubkey adds a member, banpubkey removes one,
 // listallowedpubkeys returns the members. Changes persist to config and apply
 // live via the reload hook (same path as the dashboard's Settings).
-func wireManagement(rl *khatru.Relay, acc *relay.Access, configPath string, reload func() error) {
+func wireManagement(rl *khatru.Relay, configPath string, reload func() error) {
 	rl.Info.AddSupportedNIP(86) // advertise the management API in NIP-11
 
+	// Management mutates the member allowlist, so it's an owner-only surface — a
+	// read-only member must not be able to add members or ban the owner (which,
+	// with an implicit owner = first member, would hand over ownership).
 	rl.ManagementAPI.OnAPICall = func(ctx context.Context, _ nip86.MethodParams) (bool, string) {
 		pk, ok := khatru.GetAuthed(ctx)
-		if !ok || !acc.Allows(pk) {
-			return true, "restricted: management is limited to members"
+		if !ok {
+			return true, "restricted: authenticate to manage this relay"
+		}
+		nc, err := config.Load(configPath)
+		if err != nil {
+			return true, "restricted: could not verify ownership"
+		}
+		if !nc.IsOwner(pk) {
+			return true, "restricted: management is limited to the relay owner"
 		}
 		return false, ""
 	}

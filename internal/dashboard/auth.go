@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,10 +42,12 @@ func (r role) String() string {
 }
 
 const (
-	sessionCookie = "torii_session"
-	sessionTTL    = 12 * time.Hour
-	nip98Kind     = 27235
-	authWindow    = 60 * time.Second // NIP-98 event freshness
+	sessionCookie   = "torii_session"
+	sessionTTL      = 12 * time.Hour
+	nip98Kind       = 27235
+	authWindow      = 60 * time.Second // NIP-98 event freshness
+	loginRateWindow = time.Minute      // per-IP sign-in rate window
+	loginRateMax    = 20               // max sign-in attempts per IP per window
 )
 
 type session struct {
@@ -52,16 +55,43 @@ type session struct {
 	expiry time.Time
 }
 
-// sessions is an in-memory session + replay store. Sessions are lost on restart
-// (users just sign in again), which is fine for a single-operator relay.
+type loginWindow struct {
+	start time.Time
+	count int
+}
+
+// sessions is an in-memory session + replay + login-rate store. All of it is
+// lost on restart (users just sign in again), which is fine for a single-operator
+// relay.
 type sessions struct {
-	mu   sync.Mutex
-	m    map[string]session
-	seen map[nostr.ID]time.Time // NIP-98 event ids seen recently (replay guard)
+	mu    sync.Mutex
+	m     map[string]session
+	seen  map[nostr.ID]time.Time  // NIP-98 event ids seen recently (replay guard)
+	login map[string]*loginWindow // per-IP sign-in attempt counters
 }
 
 func newSessions() *sessions {
-	return &sessions{m: map[string]session{}, seen: map[nostr.ID]time.Time{}}
+	return &sessions{m: map[string]session{}, seen: map[nostr.ID]time.Time{}, login: map[string]*loginWindow{}}
+}
+
+// allowLogin rate-limits sign-in attempts per client IP so an unauthenticated
+// caller can't force unbounded signature verifications.
+func (s *sessions) allowLogin(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for k, w := range s.login {
+		if now.Sub(w.start) > loginRateWindow {
+			delete(s.login, k)
+		}
+	}
+	w := s.login[ip]
+	if w == nil || now.Sub(w.start) > loginRateWindow {
+		s.login[ip] = &loginWindow{start: now, count: 1}
+		return true
+	}
+	w.count++
+	return w.count <= loginRateMax
 }
 
 func (s *sessions) create(pk nostr.PubKey) (string, error) {
@@ -88,6 +118,13 @@ func (s *sessions) lookup(tok string) (nostr.PubKey, bool) {
 		return nostr.PubKey{}, false
 	}
 	return sess.pubkey, true
+}
+
+// newNonce returns a random base64 nonce for the page's Content-Security-Policy.
+func newNonce() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 func (s *sessions) drop(tok string) {
@@ -136,23 +173,34 @@ func (s *Server) currentPubkey(r *http.Request) (nostr.PubKey, bool) {
 	return s.sess.lookup(ck.Value)
 }
 
-// requestRole resolves the effective role of an incoming request. Before any
-// member exists the dashboard is open (owner). Otherwise the role comes from the
-// session cookie, re-checked against the live config so a revoked member loses
-// access immediately.
+// requestRole resolves the effective role of a request from its session cookie,
+// re-checked against the live config so a revoked member loses access at once.
+// With no members configured the relay is fully locked (roleNone): the first
+// member must be seeded in config.toml, never claimed anonymously over the wire
+// (which, with the onion mapping to this same port, would be a remote-takeover
+// window).
 func (s *Server) requestRole(r *http.Request) role {
-	if !s.conf().DashboardGated() {
-		return roleOwner // bootstrap
-	}
-	ck, err := r.Cookie(sessionCookie)
-	if err != nil {
-		return roleNone
-	}
-	pk, ok := s.sess.lookup(ck.Value)
+	pk, ok := s.currentPubkey(r)
 	if !ok {
 		return roleNone
 	}
 	return s.roleFor(pk)
+}
+
+// clientIP extracts the request's source IP for rate-limiting.
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// cookieSecure reports whether session cookies should carry the Secure flag —
+// only when the relay is fronted by TLS (ServiceURL wss://…/https://…), since a
+// Secure cookie would be dropped over plain-http localhost/onion access.
+func (s *Server) cookieSecure() bool {
+	u := s.conf().ServiceURL
+	return strings.HasPrefix(u, "wss") || strings.HasPrefix(u, "https")
 }
 
 // require wraps a handler with a minimum-role gate.
@@ -188,11 +236,15 @@ func (s *Server) verifyNIP98(r *http.Request, body []byte) (nostr.PubKey, error)
 	if m := evt.Tags.Find("method"); len(m) < 2 || !strings.EqualFold(m[1], http.MethodPost) {
 		return nostr.PubKey{}, fmt.Errorf("auth event method mismatch")
 	}
-	// Bind the signature to this relay: the u-tag host must match the request.
-	if u := evt.Tags.Find("u"); len(u) >= 2 {
-		if parsed, err := url.Parse(u[1]); err == nil && parsed.Host != "" && r.Host != "" && parsed.Host != r.Host {
-			return nostr.PubKey{}, fmt.Errorf("auth event was signed for a different host")
-		}
+	// Bind the signature to this exact endpoint: the u-tag (required) must match
+	// both the request host and path, so a NIP-98 event signed for another
+	// service (or another torii endpoint) can't be replayed to /api/login.
+	u := evt.Tags.Find("u")
+	if len(u) < 2 {
+		return nostr.PubKey{}, fmt.Errorf("auth event missing u tag")
+	}
+	if parsed, err := url.Parse(u[1]); err != nil || parsed.Host != r.Host || parsed.Path != r.URL.Path {
+		return nostr.PubKey{}, fmt.Errorf("auth event was signed for a different endpoint")
 	}
 	if !s.sess.markFresh(evt.ID) {
 		return nostr.PubKey{}, fmt.Errorf("auth event already used")
@@ -205,6 +257,10 @@ func (s *Server) verifyNIP98(r *http.Request, body []byte) (nostr.PubKey, error)
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.sess.allowLogin(clientIP(r)) {
+		http.Error(w, "too many sign-in attempts — wait a minute", http.StatusTooManyRequests)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
@@ -229,7 +285,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: tok, Path: "/",
-		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.cookieSecure(),
 		Expires: time.Now().Add(sessionTTL),
 	})
 	writeJSON(w, map[string]string{"role": rl.String(), "pubkey": pk.Hex()})
@@ -250,6 +306,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	m := map[string]any{
 		"role":  s.requestRole(r).String(),
 		"gated": s.conf().DashboardGated(),
+		"setup": !s.conf().DashboardGated(), // no members yet → seed one in config.toml
 	}
 	if pk, ok := s.currentPubkey(r); ok {
 		m["pubkey"] = pk.Hex()

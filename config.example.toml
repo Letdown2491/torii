@@ -2,7 +2,7 @@
 # Copy to config.toml and edit. Run: torii -config config.toml
 
 # Bind address. Private by default (localhost only). Expose to your other
-# devices via Tailscale, or a Tor hidden service (Phase 6), not the open internet.
+# devices via Tailscale, or a Tor hidden service, not the open internet.
 listen_addr = "127.0.0.1:3334"
 
 # Where the LMDB event store is written.
@@ -61,14 +61,9 @@ days = 365
 kinds = [9802, 1337, 30023, 30818, 30402] # highlights, code, articles, wiki, classifieds
 
 [tor]
-# Route outbound source-relay connections (incl. .onion) through Tor (Phase 6).
+# Route outbound source-relay connections (incl. .onion) through Tor.
 enabled = false
 socks5 = "127.0.0.1:9050"
-
-[wot]
-# Gate peripheral/discovery ingestion by web-of-trust distance (Phase 8).
-enabled = false
-max_hops = 1
 
 [discovery]
 # "Phone book" relays consulted only to look up each author's kind:0/3/10002
@@ -99,9 +94,11 @@ max_authors_per_req = 50
 [dashboard]
 # The operational dashboard is served at http://<listen_addr>/ in a browser
 # (nostr clients still get NIP-11 / websockets at the same URL). It's localhost-
-# only by default via listen_addr. To reach it over Tailscale/LAN, bind a routable
-# address and set a token, required as ?token=... to view.
-# token = "choose-a-long-random-string"
+# only by default via listen_addr. Access is gated by nostr sign-in (NIP-07):
+# the owner gets full control, other members are read-only, non-members are
+# rejected. Leave owner blank to let the first member become owner, or set it to
+# pin/transfer ownership (npub or 64-char hex).
+# owner = "npub1..."
 # Event kinds to aggregate. Empty = the "content feed" default set (profiles,
 # follows, relay lists, notes, comments, reposts, pictures, videos, highlights,
 # code, articles, wiki, classifieds). Add 7 (reactions) / 9735 (zaps) to opt in.

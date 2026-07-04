@@ -23,7 +23,6 @@ type Config struct {
 	Members   []Member  `toml:"members"`
 	Retention Retention `toml:"retention"`
 	Tor       Tor       `toml:"tor"`
-	WoT       WoT       `toml:"wot"`
 	Discovery Discovery `toml:"discovery"`
 	Ingest    Ingest    `toml:"ingest"`
 	Dashboard Dashboard `toml:"dashboard"`
@@ -77,24 +76,27 @@ type RetentionTier struct {
 	Kinds []int `toml:"kinds"`
 }
 
+// Retention tier kind-groups — the single source of truth for which kinds fall
+// in each tier, shared by Default() below and the dashboard's settings form so
+// the two can't silently diverge.
+var (
+	TierNotes = []int{1, 6, 16, 1111}                   // notes, reposts, comments
+	TierMedia = []int{20, 21, 22, 34235, 34236}         // pictures, videos
+	TierLong  = []int{9802, 1337, 30023, 30818, 30402}  // highlights, code, articles, wiki, classifieds
+)
+
 // defaultRetentionTiers: high-volume 30d, media 90d, long-form/regular 365d.
 var defaultRetentionTiers = []RetentionTier{
-	{Days: 30, Kinds: []int{1, 6, 16, 1111}},                // notes, reposts, comments
-	{Days: 90, Kinds: []int{20, 21, 22, 34235, 34236}},      // pictures, videos
-	{Days: 365, Kinds: []int{9802, 1337, 30023, 30818, 30402}}, // highlights, code, articles, wiki, classifieds
+	{Days: 30, Kinds: TierNotes},
+	{Days: 90, Kinds: TierMedia},
+	{Days: 365, Kinds: TierLong},
 }
 
-// Tor routes outbound source-relay connections through a SOCKS5 proxy (Phase 6).
+// Tor routes outbound source-relay connections through a SOCKS5 proxy.
 type Tor struct {
 	Enabled   bool   `toml:"enabled"`
 	Socks5    string `toml:"socks5"`
 	OnionFile string `toml:"onion_file"` // path to the hidden-service hostname file, to display the .onion
-}
-
-// WoT gates peripheral/discovery ingestion by web-of-trust distance (Phase 8).
-type WoT struct {
-	Enabled bool `toml:"enabled"`
-	MaxHops int  `toml:"max_hops"`
 }
 
 // Discovery overrides the "phone book" relays used to look up kind:0/3/10002
@@ -153,7 +155,6 @@ func Default() *Config {
 			Tiers:             defaultRetentionTiers,
 		},
 		Tor: Tor{Socks5: "127.0.0.1:9050"},
-		WoT: WoT{MaxHops: 1},
 		Ingest: Ingest{
 			RefreshMinutes:       15,
 			InitialLookbackHours: 6,
@@ -161,6 +162,7 @@ func Default() *Config {
 			BackfillMaxPages:     20,
 			NegentropySync:       true,
 			ReconcileHours:       3,
+			MaxAuthorsPerReq:     50,
 			AvoidDeadRelays:      true,
 		},
 	}
@@ -178,16 +180,31 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
-// Save writes the config back to path as TOML. Settings edited from the
-// dashboard are persisted this way and take effect on the next start.
+// Save writes the config back to path as TOML, atomically (temp file + rename)
+// so a crash mid-write can't truncate the live config. Settings edited from the
+// dashboard are persisted this way. Note: this rewrites the file and drops any
+// hand-authored comments/ordering — the running config is the source of truth.
 func Save(c *Config, path string) error {
-	f, err := os.Create(path)
+	tmp := path + ".tmp"
+	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return toml.NewEncoder(f).Encode(c)
+	if err := toml.NewEncoder(f).Encode(c); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
 }
+
+// ParsePubKey decodes an npub or 64-char hex pubkey, for validating input before
+// it's persisted. Exported so callers can reject a bad key before Save.
+func ParsePubKey(s string) (nostr.PubKey, error) { return parsePubKey(s) }
 
 func (c *Config) resolve() error {
 	if c.MaxQueryLimit <= 0 {

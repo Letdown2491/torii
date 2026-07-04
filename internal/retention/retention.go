@@ -5,14 +5,13 @@ package retention
 import (
 	"context"
 	"log"
-	"os"
-	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
+
+	storepkg "torii/internal/store"
 )
 
 // GC periodically deletes events that have aged past their kind's window.
@@ -138,18 +137,5 @@ func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time) {
 	g.log.Printf("gc: emergency prune removed %d events (high-water bounded; file will not shrink)", pruned)
 }
 
-// diskUsage returns actual allocated bytes for the store directory (sparse-aware,
-// so LMDB's reserved-but-unused map space isn't counted).
-func (g *GC) diskUsage() int64 {
-	var total int64
-	_ = filepath.Walk(g.dataDir, func(_ string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			total += st.Blocks * 512 // actual blocks on disk, not apparent size
-		}
-		return nil
-	})
-	return total
-}
+// diskUsage returns actual allocated bytes for the store directory.
+func (g *GC) diskUsage() int64 { return storepkg.DirBytes(g.dataDir) }

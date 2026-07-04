@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
+	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
@@ -34,8 +36,9 @@ func OpenLMDB(dir string, mapSize int64) (*lmdb.LMDBBackend, error) {
 // replaceable-event rewrites accumulates dead pages that inflate the file well
 // past the live data. Compaction rewrites the file without those pages.
 const (
-	compactFloorBytes = 256 << 20 // don't bother below this file size
-	compactFreeRatio  = 0.5       // compact once >=50% of allocated pages are dead
+	compactFloorBytes = 256 << 20      // don't bother below this file size
+	compactFreeRatio  = 0.5            // compact once >=50% of allocated pages are dead
+	compactLockWait   = 60 * time.Second // how long to poll for a quiet moment before deferring
 )
 
 // Handle is a swappable wrapper around the LMDB event store. It implements
@@ -133,7 +136,16 @@ func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after
 	if fileBytes(h.dir) < compactFloorBytes {
 		return false, 0, 0
 	}
-	h.mu.Lock()
+	// Acquire the exclusive lock with TryLock rather than a blocking Lock: a
+	// blocking Lock would make Go's RWMutex park all *new* readers behind the
+	// pending writer, so a single long in-flight query (e.g. a full-DB negentropy
+	// reconcile) would freeze all ingestion and dashboard reads until it drained.
+	// Instead we poll for a quiet moment and, if the store stays busy, defer
+	// compaction to the next cycle — readers keep flowing the whole time.
+	if !h.tryLockUntil(compactLockWait) {
+		logger.Printf("store: compaction deferred — store busy (will retry next cycle)")
+		return false, 0, 0
+	}
 	defer h.mu.Unlock()
 
 	h.b.Close() // release the env so the file can be inspected and swapped
@@ -155,6 +167,21 @@ func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after
 			humanMB(before), humanMB(after), humanMB(before-after))
 	}
 	return ok, before, after
+}
+
+// tryLockUntil polls for the exclusive lock without parking new readers behind a
+// pending writer, giving up after d. Returns true if the lock was acquired.
+func (h *Handle) tryLockUntil(d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if h.mu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // maybeCompactDir inspects the LMDB at dir (which must NOT be open elsewhere)
@@ -293,6 +320,23 @@ func fileBytes(dir string) int64 {
 		return 0
 	}
 	return fi.Size()
+}
+
+// DirBytes returns the actual on-disk bytes used under dir (sparse-aware via
+// block counts, so LMDB's reserved-but-unused map space isn't counted). Shared
+// by the retention GC and the dashboard's DB-size readout.
+func DirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			total += st.Blocks * 512 // actual blocks on disk, not apparent size
+		}
+		return nil
+	})
+	return total
 }
 
 func humanMB(b int64) string { return fmt.Sprintf("%.1f MB", float64(b)/1e6) }

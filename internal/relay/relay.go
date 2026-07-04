@@ -10,12 +10,13 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.1.18"
+const Version = "0.1.19"
 
-// New constructs the relay: NIP-11 info, storage wiring, and the landing page.
+// New constructs the relay: NIP-11 info, storage wiring, and access control.
 //
-// Access control (NIP-42 AUTH + allowlist enforcement) is added in Phase 1;
-// the NIP-11 document already advertises the intended private posture.
+// Reads, counts, and writes are all NIP-42 AUTH-gated to the member allowlist
+// (see the OnRequest/OnCount/OnEvent wiring below), and the NIP-11 document
+// advertises the private, auth-required posture.
 func New(cfg *config.Config, store eventstore.Store) (*khatru.Relay, *Access) {
 	relay := khatru.NewRelay()
 

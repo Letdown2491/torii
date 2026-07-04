@@ -6,12 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -20,6 +20,7 @@ import (
 	"torii/internal/config"
 	"torii/internal/ingest"
 	"torii/internal/retention"
+	storepkg "torii/internal/store"
 )
 
 // Server renders the dashboard from live ingestion and store state.
@@ -33,6 +34,11 @@ type Server struct {
 	version    string
 	sess       *sessions    // dashboard sign-in sessions (NIP-07 / NIP-98)
 	reload     func() error // applies persisted settings to the running process
+
+	kindsMu       sync.Mutex // guards the memoized kind counts below
+	kindsCache    []kindCount
+	storedCache   int64
+	kindsCachedAt time.Time
 }
 
 func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, gc *retention.GC, dataDir, configPath, version string) *Server {
@@ -58,6 +64,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/logout", s.handleLogout)
 	mux.HandleFunc("/api/session", s.handleSession)
 	mux.HandleFunc("/api/profile", s.require(roleMember, s.handleProfile))
+	mux.HandleFunc("/api/avatar", s.require(roleMember, s.handleAvatar))
 	mux.HandleFunc("/api/stats", s.require(roleMember, s.handleStats))
 	mux.HandleFunc("/api/control", s.require(roleOwner, s.handleControl))
 	mux.HandleFunc("/api/config", s.require(roleOwner, s.handleConfig))
@@ -66,7 +73,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 
 // handleHealth is an unauthenticated liveness probe for Docker/Start9 health checks.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, map[string]any{"status": "ok", "authors": s.eng.AuthorCount(), "ingested": s.eng.Ingested()})
+	// Unauthenticated container probe — must not leak operational metadata
+	// (author/ingest counts) to anyone who can reach the port.
+	writeJSON(w, map[string]any{"status": "ok"})
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -76,10 +85,58 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	// The shell carries no data — the login gate and all stats load via role-gated
 	// XHR — so it's served to everyone; the JS shows a sign-in screen when needed.
+	// A nonce-based CSP hardens the inline-script page against injected scripts
+	// (defense-in-depth behind output escaping); img-src 'self' keeps avatars on
+	// the same-origin proxy so nothing is fetched clearnet from the browser.
+	nonce := newNonce()
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'self'; script-src 'nonce-"+nonce+"'; style-src 'self' 'unsafe-inline'; "+
+			"img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	// The dashboard is a live app redeployed often; never serve a stale cached copy.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("content-type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(strings.ReplaceAll(indexHTML, "{{VERSION}}", s.version)))
+	html := strings.ReplaceAll(indexHTML, "{{VERSION}}", s.version)
+	html = strings.ReplaceAll(html, "{{NONCE}}", nonce)
+	_, _ = w.Write([]byte(html))
+}
+
+// handleAvatar proxies the signed-in user's profile picture through the relay:
+// the browser never fetches it directly (which would leak the viewer's IP to a
+// third-party host, defeating Tor), and the same-origin response satisfies the
+// strict img-src CSP. The fetch uses the default transport, so it's Tor-routed
+// when Tor is enabled.
+func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	picture, _, _ := s.eng.Profile(ctx, pk)
+	if !strings.HasPrefix(picture, "http://") && !strings.HasPrefix(picture, "https://") {
+		http.Error(w, "no avatar", http.StatusNotFound)
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, picture, nil)
+	if err != nil {
+		http.Error(w, "bad avatar url", http.StatusBadGateway)
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		http.Error(w, "avatar fetch failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	ct := resp.Header.Get("Content-Type")
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(ct, "image/") {
+		http.Error(w, "not an image", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 4<<20)) // 4 MiB cap
 }
 
 type statsResponse struct {
@@ -150,6 +207,30 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		})
 	}
 
+	kinds, stored := s.kindCounts()
+
+	writeJSON(w, statsResponse{
+		Name: s.conf().RelayInfo.Name, ServiceURL: s.conf().ServiceURL,
+		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled, Members: len(s.conf().ResolvedMembers()),
+		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
+		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
+		Delivered: events, Stored: stored, DBBytes: storepkg.DirBytes(s.dataDir),
+		NegCapable: negCap, NegChecked: negChk, NegGained: negGained,
+		Series: s.eng.IngestSeries(), Kinds: kinds, RelayRows: rows,
+	})
+}
+
+// kindCounts returns per-kind event counts (and their total), memoized for a
+// short TTL. Each CountEvents walks that kind's whole index, so recomputing on
+// every 5s poll would scan ~the entire store; the dashboard doesn't need
+// per-poll precision.
+func (s *Server) kindCounts() ([]kindCount, int64) {
+	const ttl = 30 * time.Second
+	s.kindsMu.Lock()
+	defer s.kindsMu.Unlock()
+	if s.kindsCache != nil && time.Since(s.kindsCachedAt) < ttl {
+		return s.kindsCache, s.storedCache
+	}
 	kinds := make([]kindCount, 0)
 	var stored int64
 	for _, k := range s.conf().IngestKinds() {
@@ -158,16 +239,8 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 			stored += int64(n)
 		}
 	}
-
-	writeJSON(w, statsResponse{
-		Name: s.conf().RelayInfo.Name, ServiceURL: s.conf().ServiceURL,
-		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled, Members: len(s.conf().ResolvedMembers()),
-		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
-		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
-		Delivered: events, Stored: stored, DBBytes: dirSize(s.dataDir),
-		NegCapable: negCap, NegChecked: negChk, NegGained: negGained,
-		Series: s.eng.IngestSeries(), Kinds: kinds, RelayRows: rows,
-	})
+	s.kindsCache, s.storedCache, s.kindsCachedAt = kinds, stored, time.Now()
+	return kinds, stored
 }
 
 // handleControl triggers a one-off ingestion/maintenance action.
@@ -216,12 +289,6 @@ type settingsPayload struct {
 	Owner     string   `json:"owner"` // read-only: current relay owner (hex), for display
 }
 
-var (
-	tierNotes = []int{1, 6, 16, 1111}
-	tierMedia = []int{20, 21, 22, 34235, 34236}
-	tierLong  = []int{9802, 1337, 30023, 30818, 30402}
-)
-
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		s.saveConfig(w, r)
@@ -236,9 +303,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		ingest := m.Ingest == nil || *m.Ingest
 		p.Members = append(p.Members, settingsMember{Pubkey: m.Pubkey, Ingest: ingest})
 	}
-	p.Retention.Notes = tierDays(s.conf().Retention.Tiers, 1, s.conf().Retention.DefaultDays)
-	p.Retention.Media = tierDays(s.conf().Retention.Tiers, 20, s.conf().Retention.DefaultDays)
-	p.Retention.LongForm = tierDays(s.conf().Retention.Tiers, 30023, s.conf().Retention.DefaultDays)
+	p.Retention.Notes = tierDays(s.conf().Retention.Tiers, config.TierNotes[0], s.conf().Retention.DefaultDays)
+	p.Retention.Media = tierDays(s.conf().Retention.Tiers, config.TierMedia[0], s.conf().Retention.DefaultDays)
+	p.Retention.LongForm = tierDays(s.conf().Retention.Tiers, config.TierLong[0], s.conf().Retention.DefaultDays)
 	p.Retention.GlobalGB = s.conf().Retention.GlobalMaxGB
 	p.Tor.Enabled = s.conf().Tor.Enabled
 	p.Tor.Socks5 = s.conf().Tor.Socks5
@@ -252,6 +319,15 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate every member pubkey up front — persisting a malformed npub would
+	// write a config that fails to load on the next restart (a self-inflicted DoS).
+	for _, m := range p.Members {
+		if _, err := config.ParsePubKey(m.Pubkey); err != nil {
+			http.Error(w, "invalid member pubkey "+m.Pubkey+": "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
 	// Assemble a fresh config from the running one plus the edited fields, then
 	// persist it and apply it live.
 	nc := *s.conf()
@@ -262,9 +338,9 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	nc.Ingest.Kinds = p.Kinds
 	nc.Retention.Tiers = []config.RetentionTier{
-		{Days: p.Retention.Notes, Kinds: tierNotes},
-		{Days: p.Retention.Media, Kinds: tierMedia},
-		{Days: p.Retention.LongForm, Kinds: tierLong},
+		{Days: p.Retention.Notes, Kinds: config.TierNotes},
+		{Days: p.Retention.Media, Kinds: config.TierMedia},
+		{Days: p.Retention.LongForm, Kinds: config.TierLong},
 	}
 	nc.Retention.GlobalMaxGB = p.Retention.GlobalGB
 	nc.Tor.Enabled = p.Tor.Enabled
@@ -330,16 +406,3 @@ func shortDur(d time.Duration) string {
 	}
 }
 
-func dirSize(dir string) int64 {
-	var total int64
-	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			total += st.Blocks * 512
-		}
-		return nil
-	})
-	return total
-}

@@ -102,8 +102,8 @@ func main() {
 	}
 	dash.SetReload(reload)
 
-	// NIP-86 relay management API (member allow/ban/list), gated to members.
-	wireManagement(rl, acc, *configPath, reload)
+	// NIP-86 relay management API (member allow/ban/list), gated to the owner.
+	wireManagement(rl, *configPath, reload)
 
 	dash.Register(rl.Router())
 

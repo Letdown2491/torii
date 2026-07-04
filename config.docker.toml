@@ -36,10 +36,6 @@ map_size_gb = 10
   socks5 = "tor:9050"
   onion_file = "/share/onion"
 
-[wot]
-  enabled = false
-  max_hops = 1
-
 [discovery]
   relays = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"]
 
