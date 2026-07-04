@@ -31,10 +31,10 @@
   .iconbtn:hover{color:var(--ink);border-color:var(--shu)}
   .iconbtn:focus-visible{outline:2px solid var(--shu);outline-offset:2px}
   header{display:flex;align-items:center;gap:.85rem;padding:1.7rem 0 1.4rem}
-  .mark{width:29px;height:25px;flex:none}.mark rect{fill:var(--shu)}
+  .mark{width:37px;height:31px;flex:none}.mark rect{fill:var(--shu)}
   .brand b{font-family:var(--sans);font-weight:640;font-size:16.5px;letter-spacing:.01em;display:block;line-height:1.1}
   .brand span{font-size:10.5px;color:var(--dim);letter-spacing:.04em}
-  .addr{margin-left:auto;display:flex;gap:.45rem;align-items:center;min-width:0}
+  .addr{margin-left:auto;position:relative;display:flex;align-items:center}
   .chip{display:flex;align-items:center;gap:.4rem;font-family:var(--mono);font-size:11px;color:var(--ink-2);background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:.3rem .7rem;max-width:min(44vw,240px);overflow:hidden;cursor:pointer;transition:border-color .15s}
   .chip:hover{border-color:var(--shu)}
   .chip:focus-visible{outline:2px solid var(--shu);outline-offset:2px}
@@ -47,7 +47,7 @@
   .avatar:focus-visible{outline:2px solid var(--shu);outline-offset:5px}
   .avimg{width:100%;height:100%;border-radius:50%;object-fit:cover;display:block}
   .avfb{position:absolute;inset:0;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--sans);font-size:12px;font-weight:600;color:#fff;letter-spacing:.02em}
-  .idmenu{position:absolute;top:calc(100% + 10px);right:0;min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.4rem;z-index:45;box-shadow:0 8px 26px rgba(0,0,0,.28)}
+  .idmenu,.addrmenu{position:absolute;top:calc(100% + 10px);right:0;min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.4rem;z-index:45;box-shadow:0 8px 26px rgba(0,0,0,.28)}
   .idhead{padding:.4rem .55rem .55rem;border-bottom:1px solid var(--hair);margin-bottom:.35rem;display:flex;flex-direction:column;gap:.1rem}
   .idhead b{font-family:var(--sans);font-size:12.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .idnpub{font-family:var(--mono);font-size:10.5px;color:var(--faint)}
@@ -68,7 +68,7 @@
   th[data-sort]{cursor:pointer;user-select:none}
   th[data-sort]:hover{color:var(--ink-2)}
   th .ar{color:var(--shu-ink);margin-left:.2rem}
-  .rail{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1.5rem 1.3rem;margin:0 0 2.2rem;padding:1.5rem 0;border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+  .rail{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1.5rem 1.3rem;margin:0 0 2.4rem;padding:1.7rem 0 .4rem}
   @media (max-width:720px){.rail{grid-template-columns:repeat(3,1fr)}}
   @media (max-width:430px){.rail{grid-template-columns:repeat(2,1fr)}}
   .stat .v{font-size:24px;font-weight:500;letter-spacing:-.015em;line-height:1;font-variant-numeric:tabular-nums}
@@ -98,8 +98,8 @@
   .fleet{display:flex;align-items:center;gap:1.3rem}
   .ring{position:relative;width:108px;height:108px;flex:none}
   .ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
-  .ring .c .big{font-size:23px;font-weight:550;font-variant-numeric:tabular-nums}
-  .ring .c .small{font-size:9px;color:var(--dim);letter-spacing:.13em;text-transform:uppercase;font-family:var(--sans);margin-top:2px}
+  .ring .c .big{font-size:23px;font-weight:550;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+  .ring .c .small{font-size:9.5px;color:var(--dim);font-family:var(--mono);margin-top:3px;white-space:nowrap}
   .legend{display:flex;flex-direction:column;gap:.65rem;font-size:12px;flex:1}
   .legend .row{display:flex;align-items:center;gap:.6rem}
   .legend .sw{width:9px;height:9px;border-radius:2px;flex:none}
@@ -180,9 +180,12 @@
   <header>
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
     <div class="brand"><b>torii</b><span>private outbox aggregator</span></div>
-    <div class="addr">
-      <button class="chip" id="localchip" title="local address — click to copy"><b>local</b></button>
-      <button class="chip" id="onionchip" title="onion address — click to copy" hidden><b>onion</b></button>
+    <div class="addr" id="addr">
+      <button class="iconbtn" id="addrbtn" title="Copy relay address" aria-haspopup="true" aria-expanded="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
+      <div class="addrmenu" id="addrmenu" hidden>
+        <button class="idopt" id="copy_local">Copy local address</button>
+        <button class="idopt" id="copy_onion">Copy onion address</button>
+      </div>
     </div>
     <div class="ident" id="ident" hidden>
       <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
@@ -211,8 +214,8 @@
       <p class="cap" id="deadcap" style="margin:1.3rem 0 0">resolving source relays…</p>
     </div>
     <div class="block ing">
-      <h3>Ingestion <span class="sub">events / min · 30 min</span></h3>
-      <div class="ingnow"><span class="v" id="ingnow">0</span><span class="u">/min now · peak <b id="ingpeak">0</b></span></div>
+      <h3>Ingestion <span class="sub">last 30 min</span></h3>
+      <div class="ingnow"><span class="v" id="ingnow">0</span><span class="u">events/min · peak <b id="ingpeak">0</b></span></div>
       <div class="spark" id="spark"></div>
     </div>
   </div>
@@ -229,7 +232,7 @@
 
   <h2>Source relays <span class="sub" id="relaycount"></span></h2>
   <div class="tblwrap"><table>
-    <thead><tr><th data-sort="url">relay</th><th data-sort="authors" style="text-align:right">authors</th><th data-sort="events" style="text-align:right">events</th><th data-sort="eoseMs" style="text-align:right">EOSE</th><th style="text-align:right">last</th><th>NIP-77</th></tr></thead>
+    <thead><tr><th data-sort="url">relay</th><th data-sort="authors" style="text-align:right">authors</th><th data-sort="events" style="text-align:right">events</th><th data-sort="eoseMs" style="text-align:right">EOSE</th><th style="text-align:right">last</th><th style="text-align:right">NIP-77</th></tr></thead>
     <tbody id="rows"></tbody>
   </table></div>
 
@@ -303,16 +306,20 @@ async function tick(){
     d=await r.json();
   }catch(e){ return; }
   lastD=d; lastSync=Date.now(); $('avatar').classList.remove('stale');
-  const lc=$('localchip'); lc.dataset.full=location.host; lc.title=location.host+' — click to copy';
-  const oc=$('onionchip');
-  if(d.onion){ oc.hidden=false; oc.dataset.full=d.onion; oc.title=d.onion+' — click to copy'; }
-  else { oc.hidden=!d.tor; oc.dataset.full=''; oc.title=d.tor?'onion address resolving…':'onion address — click to copy'; }
+  localAddr='ws://'+location.host;
+  onionAddr=d.onion?'ws://'+d.onion:'';
+  $('copy_onion').hidden=!onionAddr;
   $('empty').hidden = d.members>0 || d.authors>0;
   renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
 }
-function copyChip(btn){ const text=btn.dataset.full||''; if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const b=btn.querySelector('b'),old=b.textContent; b.classList.add('copied'); b.textContent='copied'; setTimeout(()=>{b.classList.remove('copied');b.textContent=old;},1000); }
-$('localchip').onclick=()=>copyChip($('localchip'));
-$('onionchip').onclick=()=>copyChip($('onionchip'));
+let localAddr='ws://'+location.host,onionAddr='';
+function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='Copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
+const addrmenu=$('addrmenu');
+function toggleAddr(force){ const open=force===undefined?addrmenu.hidden:force; addrmenu.hidden=!open; $('addrbtn').setAttribute('aria-expanded',open); }
+$('addrbtn').onclick=e=>{ e.stopPropagation(); toggleAddr(); };
+document.addEventListener('click',()=>{ if(!addrmenu.hidden) toggleAddr(false); });
+$('copy_local').onclick=e=>{ e.stopPropagation(); copyAddr($('copy_local'),localAddr); };
+$('copy_onion').onclick=e=>{ e.stopPropagation(); copyAddr($('copy_onion'),onionAddr); };
 $('emptycta').onclick=()=>openSettings();
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
@@ -329,9 +336,10 @@ function renderRail(d){
 function renderRing(d){
   const frac=d.relays?d.productive/d.relays:0,r=48,c=54,circ=2*Math.PI*r;
   $('ring').querySelector('svg')?.remove();
-  $('ring').insertAdjacentHTML('afterbegin',`<svg width="108" height="108" viewBox="0 0 108 108"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--line)" stroke-width="7"/><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--jade)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${(frac*circ).toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/></svg>`);
+  $('ring').insertAdjacentHTML('afterbegin',`<svg width="108" height="108" viewBox="0 0 108 108"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--line)" stroke-width="7"/><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--shu)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${(frac*circ).toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/></svg>`);
   $('ringbig').textContent=d.relays?`${d.relays}→1`:'—';
-  $('legend').innerHTML=[['var(--jade)','delivering',d.productive],['var(--faint)','dead weight',d.dead],['var(--line)','idle',d.idle]].map(([col,l,v])=>`<div class="row"><span class="sw" style="background:${col}"></span><span>${l}</span><b>${v}</b></div>`).join('');
+  $('ringsub').textContent='relays → query';
+  $('legend').innerHTML=[['var(--shu)','delivering',d.productive],['var(--faint)','dead weight',d.dead],['var(--line)','idle',d.idle]].map(([col,l,v])=>`<div class="row"><span class="sw" style="background:${col}"></span><span>${l}</span><b>${v}</b></div>`).join('');
   const dpct=d.relays?Math.round(100*d.dead/d.relays):0;
   $('deadcap').innerHTML=`<b>${d.dead} of ${d.relays} relays (${dpct}%) deliver ~0 events</b> for your feed — torii collapses that fan-out into one local query, and the dead weight falls away.`;
 }
