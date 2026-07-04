@@ -45,6 +45,10 @@ type Engine struct {
 
 	blastMu sync.Mutex
 	blasts  []BlastRecord // recent outbox blasts (ring), for the dashboard
+
+	resolveMu   sync.Mutex
+	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
+	resolveSeen map[string]struct{} // ids already resolved this session
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
@@ -83,6 +87,8 @@ func (e *Engine) Run(ctx context.Context) {
 	e.mu.Lock()
 	e.runCtx = ctx
 	e.mu.Unlock()
+
+	e.startResolver(ctx) // background hydration of referenced (parent/quoted/reposted) events
 
 	// Initial resolution + a warm-up pass. On a cold or flaky start — notably
 	// over Tor, where the follow-list and per-follow kind:10002 lookups are slow
@@ -406,6 +412,9 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 					// Persistence, dedup, and broadcast all happen in the publisher.
 					_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
 					e.prof.OnEvent(url)
+					// Hydrate the events this one references (parents, quotes, reposts)
+					// so a torii-only client can render threads and quote previews.
+					e.enqueueRefs(ev.Event)
 				}
 			}(relayURL, filter)
 		}
