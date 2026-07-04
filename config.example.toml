@@ -21,7 +21,7 @@ map_size_gb = 10
 
 [relay_info]
 name = "torii"
-description = "private outbox aggregator (not a public relay)"
+description = "private outbox aggregator"
 icon = ""
 contact = ""
 

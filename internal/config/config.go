@@ -146,7 +146,7 @@ func Default() *Config {
 		MapSizeGB:     10,
 		RelayInfo: RelayInfo{
 			Name:        "torii",
-			Description: "private outbox aggregator (not a public relay)",
+			Description: "private outbox aggregator",
 		},
 		Retention: Retention{
 			DefaultDays:       90,
