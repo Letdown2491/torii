@@ -26,6 +26,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	if len(cfg.ResolvedMembers()) == 0 {
+		log.Printf("WARNING: no [[members]] configured — every read will be rejected " +
+			"as unauthorized. Add at least your own npub to config.")
+	}
 
 	db, err := store.OpenLMDB(filepath.Join(cfg.DataDir, "events"), cfg.MapSize())
 	if err != nil {

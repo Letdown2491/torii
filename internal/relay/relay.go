@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.0.1-phase0"
+const Version = "0.0.2-phase1"
 
 // New constructs the relay: NIP-11 info, storage wiring, and the landing page.
 //
@@ -44,6 +44,14 @@ func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
 	// (3xxxx) kinds through store.ReplaceEvent, giving coordinate-collapse
 	// (kind:pubkey:d, newest wins) for events written through the relay.
 	relay.UseEventstore(store, cfg.MaxQueryLimit)
+
+	// Access control: NIP-42 AUTH gated to the trusted-group allowlist.
+	// Reads, counts, and writes are all gated so no query or COUNT metadata
+	// leaks to unauthenticated or non-member connections.
+	allowed := cfg.AllowedReaders()
+	relay.OnRequest = readGate(allowed)
+	relay.OnCount = readGate(allowed)
+	relay.OnEvent = writeGate(allowed)
 
 	// Minimal landing page for now; the full operational dashboard is Phase 7.
 	mux := relay.Router()
