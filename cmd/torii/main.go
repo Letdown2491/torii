@@ -91,6 +91,17 @@ func main() {
 		}
 	}
 
+	// Log NIP-42 authentications so you can see who's actually connected (and
+	// spot a client authenticating with the wrong key — it'll show as a
+	// non-member whose reads/writes then get restricted).
+	rl.OnAuth = func(_ context.Context, pk nostr.PubKey) {
+		if acc.Allows(pk) {
+			log.Printf("auth: member %s connected", pk.Hex()[:8])
+		} else {
+			log.Printf("auth: non-member %s authenticated — reads/writes restricted", pk.Hex()[:8])
+		}
+	}
+
 	// Mount the operational dashboard on the relay's HTTP mux (browsers get the
 	// dashboard at /; nostr clients still get NIP-11 / websockets there).
 	dash := dashboard.New(cfg, db, eng, gc, eventsDir, *configPath, relay.Version)
