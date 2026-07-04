@@ -2,3 +2,5 @@
 /config.toml
 /torii
 *.log
+
+.env

@@ -169,6 +169,12 @@
   .row2{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
   .lab{font-size:10.5px;color:var(--dim);margin-bottom:.25rem;display:block}
   .toggle-line{display:flex;align-items:center;gap:.6rem;font-size:12px;color:var(--ink-2)}
+  .netmodes{display:flex;flex-direction:column;gap:.4rem}
+  .netmode{display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:.15rem .55rem;padding:.45rem .6rem;border:1px solid var(--hair);border-radius:8px;cursor:pointer;font-size:12px}
+  .netmode:hover{border-color:var(--line)}
+  .netmode input{grid-row:span 2;align-self:center}
+  .netmode b{color:var(--ink);font-weight:500}
+  .netmode span{grid-column:2;color:var(--dim);font-size:11px}
   .dfoot{margin-top:auto;padding:1rem 1.2rem;border-top:1px solid var(--hair);display:flex;gap:.6rem;align-items:center}
   .savenote{font-size:11px;color:var(--jade);margin-right:auto}
   .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
@@ -281,6 +287,16 @@
     </div>
     <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
       <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
+    </div>
+    <div class="sect"><div class="st">network access <span class="hint">who can reach torii</span></div>
+      <div class="netmodes" id="netmodes">
+        <label class="netmode"><input type="radio" name="bind" value="127.0.0.1"> <b>Localhost only</b><span>this machine — safest</span></label>
+        <label class="netmode"><input type="radio" name="bind" value="0.0.0.0"> <b>LAN</b><span>any device on your network (ws://&lt;this-ip&gt;:3334)</span></label>
+        <label class="netmode"><input type="radio" name="bind" value="custom"> <b>Specific IP</b><span>e.g. a Tailscale address</span></label>
+      </div>
+      <input class="field" id="bind_custom" placeholder="100.x.y.z" hidden style="margin-top:.5rem">
+      <p class="hint" id="netnote" style="line-height:1.5;margin-top:.5rem"></p>
+      <button class="btn" id="netsave">Apply</button>
     </div>
     <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
       <span class="lab">relay owner (full control)</span>
@@ -465,9 +481,36 @@ async function openSettings(){
   $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
   $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
   $('savenote').textContent='';drawer.classList.add('open');scrim.classList.add('open');
+  loadNetwork();
 }
 function shut(){drawer.classList.remove('open');scrim.classList.remove('open');}
 $('close').onclick=shut;$('cancel').onclick=shut;scrim.onclick=shut;
+
+// ---- network access ----
+async function loadNetwork(){
+  let n; try{ n=await (await fetch('/api/network')).json(); }catch(e){ return; }
+  const val = n.mode==='custom' ? 'custom' : n.bind;
+  document.querySelectorAll('input[name=bind]').forEach(r=>r.checked = r.value===val);
+  $('bind_custom').hidden = n.mode!=='custom';
+  $('bind_custom').value = n.mode==='custom' ? n.bind : '';
+  $('netnote').textContent = n.canApply
+    ? 'Changing this rewrites .env; run `docker compose up -d` on the host to apply.'
+    : 'Read-only here — set listen_addr in config.toml and restart to change the bind.';
+  $('netsave').disabled = !n.canApply;
+}
+document.querySelectorAll('input[name=bind]').forEach(r=>r.addEventListener('change',()=>{
+  $('bind_custom').hidden = document.querySelector('input[name=bind]:checked')?.value!=='custom';
+}));
+$('netsave').onclick=async()=>{
+  const sel=document.querySelector('input[name=bind]:checked')?.value;
+  const bind = sel==='custom' ? $('bind_custom').value.trim() : sel;
+  if(!bind){ $('netnote').textContent='Enter an IP address.'; return; }
+  try{
+    const r=await fetch('/api/network',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({bind})});
+    if(r.ok){ const j=await r.json(); $('netnote').textContent='✓ '+(j.note||'saved'); $('netnote').style.color='var(--jade)'; }
+    else { $('netnote').textContent='Error: '+((await r.text())||r.status); $('netnote').style.color='var(--shu-ink)'; }
+  }catch(e){ $('netnote').textContent='Error saving'; $('netnote').style.color='var(--shu-ink)'; }
+};
 document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
 $('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
 $('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)t.classList.toggle('on');});

@@ -68,6 +68,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/stats", s.require(roleMember, s.handleStats))
 	mux.HandleFunc("/api/control", s.require(roleOwner, s.handleControl))
 	mux.HandleFunc("/api/config", s.require(roleOwner, s.handleConfig))
+	mux.HandleFunc("/api/network", s.require(roleOwner, s.handleNetwork))
 	mux.HandleFunc("/healthz", s.handleHealth)
 }
 

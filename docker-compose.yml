@@ -21,14 +21,25 @@ services:
     container_name: torii
     restart: unless-stopped
     depends_on: [tor]
-    # Publish the dashboard + local client access to localhost only. Remove this
-    # block to be reachable exclusively over the .onion (fully private).
+    # Which host interface torii is published on. Default 127.0.0.1 = localhost
+    # only (safest). Set TORII_BIND in a .env / the environment to open it up:
+    #   TORII_BIND=0.0.0.0        → reachable from your whole LAN (ws://<host-ip>:3334)
+    #   TORII_BIND=100.x.y.z      → a Tailscale IP only (recommended for remote/LAN)
+    # Or remove this ports block entirely to be reachable only over the .onion.
     ports:
-      - "127.0.0.1:3334:3334"
+      - "${TORII_BIND:-127.0.0.1}:3334:3334"
+    environment:
+      # Surfaced in the dashboard's Network Access panel so it can show/edit the
+      # current bind. TORII_ENV_FILE points at the mounted .env the panel writes.
+      TORII_BIND: "${TORII_BIND:-127.0.0.1}"
+      TORII_ENV_FILE: "/etc/torii/host.env"
     volumes:
       - torii-data:/data
       # Your config (members, etc.), writable so the dashboard's Settings persist.
       - ./config.docker.toml:/etc/torii/config.toml
+      # The compose .env, writable so the Network Access panel can change the bind
+      # (applied on the next `docker compose up -d`).
+      - ./.env:/etc/torii/host.env
       # Read the published .onion hostname so the dashboard can show it.
       - onion-share:/share:ro
     # torii-net reaches the tor sidecar; nostr-shared lets a co-located client
