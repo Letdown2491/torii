@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -80,6 +81,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 type statsResponse struct {
 	Name       string      `json:"name"`
 	ServiceURL string      `json:"serviceUrl"`
+	Onion      string      `json:"onion"`
+	Tor        bool        `json:"tor"`
 	Ingested   uint64      `json:"ingested"`
 	Authors    int         `json:"authors"`
 	Relays     int         `json:"relays"`
@@ -157,6 +160,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, statsResponse{
 		Name: s.conf().RelayInfo.Name, ServiceURL: s.conf().ServiceURL,
+		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled,
 		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
 		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
 		Delivered: events, Stored: stored, DBBytes: dirSize(s.dataDir),
@@ -283,6 +287,19 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, map[string]string{"status": "applied", "note": "applied live · disabling Tor or changing the bind address still needs a restart"})
+}
+
+// onionAddr reads the Tor hidden-service hostname file, if configured.
+func (s *Server) onionAddr() string {
+	path := s.conf().Tor.OnionFile
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func tierDays(tiers []config.RetentionTier, kind, def int) int {

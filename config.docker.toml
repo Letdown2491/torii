@@ -1,28 +1,56 @@
-# torii config for the Docker/compose deployment.
-# Bind inside the container; the compose file decides what's exposed to the host.
 listen_addr = "0.0.0.0:3334"
 data_dir = "/data"
-service_url = ""          # set to "ws://<your-onion>.onion" once you know it (optional)
+service_url = ""
 max_query_limit = 500
 map_size_gb = 10
 
 [relay_info]
-name = "torii"
-description = "private outbox aggregator (not a public relay)"
+  name = "torii"
+  description = "private outbox aggregator (not a public relay)"
+  icon = ""
+  contact = ""
 
-# Add your trusted npub(s). At least your own, or reads are rejected.
 [[members]]
-pubkey = "npub1m2jphmdkskgnvwl5gplksl9e0zwv2sldqf9mwlpz6tyymz84g9fsqr3wgu"
-ingest = true
+  pubkey = "npub1m2jphmdkskgnvwl5gplksl9e0zwv2sldqf9mwlpz6tyymz84g9fsqr3wgu"
+  ingest = true
+
+[retention]
+  default_days = 90
+  global_max_gb = 10
+  gc_interval_minutes = 60
+
+  [[retention.tiers]]
+    days = 30
+    kinds = [1, 6, 16, 1111]
+
+  [[retention.tiers]]
+    days = 90
+    kinds = [20, 21, 22, 34235, 34236]
+
+  [[retention.tiers]]
+    days = 365
+    kinds = [9802, 1337, 30023, 30818, 30402]
 
 [tor]
-# Route outbound source-relay connections (incl. .onion) through the tor sidecar.
-enabled = true
-socks5 = "tor:9050"
+  enabled = true
+  socks5 = "tor:9050"
+  onion_file = "/share/onion"
 
-[dashboard]
-# No token needed if you only publish the host port on 127.0.0.1 (see compose).
-# token = "choose-a-long-random-string"
+[wot]
+  enabled = false
+  max_hops = 1
 
 [discovery]
-relays = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"]
+  relays = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"]
+
+[ingest]
+  kinds = [0, 3, 10002, 1, 6, 16, 1111, 20, 21, 22, 34235, 34236, 9802, 1337, 30023, 30818, 30402]
+  refresh_minutes = 15
+  initial_lookback_hours = 6
+  backfill_page_size = 200
+  backfill_max_pages = 20
+  negentropy_sync = true
+  reconcile_hours = 3
+
+[dashboard]
+  token = ""

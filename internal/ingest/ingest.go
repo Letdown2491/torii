@@ -84,7 +84,9 @@ func (e *Engine) Run(ctx context.Context) {
 	// relays. warmup re-resolves every couple of minutes (as the SDK's outbox
 	// cache expires) while routing still looks degraded, so the full relay set
 	// converges in minutes rather than waiting for the first periodic refresh.
-	e.startStream(ctx, e.resolveAuthors(ctx), false)
+	authors := e.resolveAuthors(ctx)
+	go e.prefetchRelayLists(ctx, authors) // batched NIP-65 fetch so we can fan out
+	e.startStream(ctx, authors, false)
 	go e.warmup(ctx)
 
 	refresh := time.NewTicker(time.Duration(e.conf().Ingest.RefreshMinutes) * time.Minute)
@@ -261,6 +263,29 @@ func (e *Engine) fallbackRelays() []string {
 		return d
 	}
 	return []string{"wss://relay.primal.net", "wss://nos.lol"}
+}
+
+// prefetchRelayLists fetches everyone's NIP-65 (kind:10002) and profiles (kind:0)
+// in a single batched query per discovery relay, rather than one trickled lookup
+// per author. Receiving them populates the SDK hint DB, so the next resolve can
+// fan out to each follow's real write relays instead of the fallback — this is
+// what makes outbox routing actually converge, especially over Tor.
+func (e *Engine) prefetchRelayLists(ctx context.Context, authors []nostr.PubKey) {
+	disc := e.fallbackRelays()
+	if len(disc) == 0 || len(authors) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	filter := nostr.Filter{Authors: authors, Kinds: []nostr.Kind{10002, 0}}
+	n := 0
+	for ev := range e.sys.Pool.FetchMany(ctx, disc, filter,
+		nostr.SubscriptionOptions{Label: "torii-relaylists"}) {
+		_ = e.sys.Publisher.Publish(ctx, ev.Event)
+		n++
+	}
+	e.log.Printf("ingest: prefetched %d relay-list/profile events for outbox routing", n)
 }
 
 // resolveAuthors is the union of each ingesting member and their follows.

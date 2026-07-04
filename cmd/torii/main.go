@@ -112,6 +112,17 @@ func main() {
 		}
 	}()
 
+	// When routing over Tor, wait for a working circuit before the first
+	// resolution so it doesn't race Tor's bootstrap and cache empty results.
+	if cfg.Tor.Enabled {
+		log.Printf("tor: waiting for a circuit before resolving the follow graph...")
+		if torx.WaitReady(cfg.Tor.Socks5, 120*time.Second) {
+			log.Printf("tor: circuit ready")
+		} else {
+			log.Printf("tor: WARNING no circuit after 120s — resolution may be degraded")
+		}
+	}
+
 	go eng.Run(ingestCtx)
 	go gc.Run(ingestCtx, time.Duration(cfg.Retention.GCIntervalMinutes)*time.Minute)
 

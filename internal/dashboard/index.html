@@ -33,8 +33,13 @@
   .mark{width:29px;height:25px;flex:none}.mark rect{fill:var(--shu)}
   .brand b{font-family:var(--sans);font-weight:640;font-size:16.5px;letter-spacing:.01em;display:block;line-height:1.1}
   .brand span{font-size:10.5px;color:var(--dim);letter-spacing:.04em}
-  .onion{margin-left:auto;display:flex;align-items:center;gap:.5rem;font-size:11px;color:var(--ink-2);background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:.32rem .78rem;max-width:100%;overflow:hidden}
-  .onion .k{color:var(--faint)}.onion b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .addr{margin-left:auto;display:flex;gap:.45rem;align-items:center;min-width:0}
+  .chip{display:flex;align-items:center;gap:.4rem;font-family:var(--mono);font-size:11px;color:var(--ink-2);background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:.3rem .7rem;max-width:min(44vw,240px);overflow:hidden;cursor:pointer;transition:border-color .15s}
+  .chip:hover{border-color:var(--shu)}
+  .chip:focus-visible{outline:2px solid var(--shu);outline-offset:2px}
+  .chip .k{color:var(--faint);flex:none}
+  .chip b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .copied{color:var(--jade)!important}
   .dot{width:7px;height:7px;border-radius:99px;background:var(--jade);flex:none}
   @media (prefers-reduced-motion:no-preference){.dot{animation:pulse 2.8s ease-out infinite}}
   @keyframes pulse{0%{box-shadow:0 0 0 0 var(--jade-soft)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}
@@ -100,6 +105,7 @@
   .pill.live{background:var(--jade-soft);color:var(--jade)}
   .pill.dead{color:var(--faint);border:1px solid var(--line)}
   .neg-y{color:var(--jade)}.neg-n{color:var(--faint)}
+  .efast{color:var(--jade)}.eslow{color:#c98a2e}
   .kbar{display:flex;height:12px;border-radius:4px;overflow:hidden;margin-bottom:.85rem}
   .kbar span{height:100%}
   .kchips{display:flex;flex-wrap:wrap;gap:.5rem}
@@ -146,9 +152,12 @@
   <header>
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
     <div class="brand"><b>torii</b><span>private outbox aggregator</span></div>
-    <div class="onion" title="your relay's address"><span class="k">relay</span><b id="onion">local</b></div>
+    <div class="addr">
+      <button class="chip" id="localchip" title="local address — click to copy"><span class="k">local</span><b id="local">—</b></button>
+      <button class="chip" id="onionchip" title="onion address — click to copy" hidden><span class="k">onion</span><b id="onion">—</b></button>
+    </div>
     <span class="dot" title="ingesting"></span><span class="clock" id="clock">—</span>
-    <button class="iconbtn" id="gear" title="Settings" aria-label="Settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg></button>
+    <button class="iconbtn" id="gear" title="Settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V15z"/></svg></button>
   </header>
 
   <section class="rail" id="rail"></section>
@@ -234,9 +243,14 @@ const host=u=>(u||'').replace(/^wss?:\/\//,'');
 async function tick(){
   let d; try{ d=await (await fetch(withTok('/api/stats'))).json(); }catch(e){ return; }
   $('clock').textContent=new Date().toLocaleTimeString();
-  $('onion').textContent=d.serviceUrl?host(d.serviceUrl):'local';
+  $('local').textContent=location.host;
+  if(d.onion){ $('onionchip').hidden=false; $('onion').textContent=d.onion; }
+  else { $('onionchip').hidden = !d.tor; if(d.tor) $('onion').textContent='resolving…'; }
   renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
 }
+function copyChip(btn,text){ if(navigator.clipboard)navigator.clipboard.writeText(text); const b=btn.querySelector('b'),old=b.textContent; b.classList.add('copied'); b.textContent='copied'; setTimeout(()=>{b.classList.remove('copied');b.textContent=old;},1000); }
+document.getElementById('localchip').onclick=()=>copyChip(document.getElementById('localchip'),location.host);
+document.getElementById('onionchip').onclick=()=>copyChip(document.getElementById('onionchip'),document.getElementById('onion').textContent);
 function renderRail(d){
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
   $('rail').innerHTML=[
@@ -265,14 +279,16 @@ function renderSpark(d){
 function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);
   $('relaycount').textContent=`${live.length} live · ${d.dead} dead (hidden)`;
-  $('rows').innerHTML=live.map(r=>`<tr><td title="${host(r.url)}">${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${r.eoseMs?r.eoseMs+'ms':'—'}</td><td class="r">${r.lastEventAgo}</td><td><span class="pill live">live</span></td><td>${r.neg==='yes'?'<span class="neg-y">✓</span>':(r.neg==='no'?'<span class="neg-n">✗</span>':'—')}</td></tr>`).join('')||'<tr><td colspan="7" style="color:var(--faint)">resolving…</td></tr>';
+  const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'—';
+  $('rows').innerHTML=live.map(r=>`<tr><td title="${host(r.url)}">${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td><span class="pill live">live</span></td><td>${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'—')}</td></tr>`).join('')||'<tr><td colspan="7" style="color:var(--faint)">resolving…</td></tr>';
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
+const KNAME={0:'profiles',1:'notes',3:'follows',6:'reposts',16:'reposts',20:'pictures',21:'video',22:'video',34235:'video',34236:'video',1111:'comments',9802:'highlights',1337:'code',10002:'relay lists',30023:'articles',30818:'wiki',30402:'classifieds',7:'reactions',9735:'zaps'};
 function renderKinds(d){
   const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
   $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;
-  $('kbar').innerHTML=ks.map((k,i)=>`<span style="width:${100*k.count/tot}%;background:${KCOL[i%KCOL.length]}" title="kind ${k.kind}: ${fmt(k.count)}"></span>`).join('');
-  $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip"><i style="background:${KCOL[i%KCOL.length]}"></i>kind ${k.kind} <b>${fmt(k.count)}</b></span>`).join('');
+  $('kbar').innerHTML=ks.map((k,i)=>`<span style="width:${100*k.count/tot}%;background:${KCOL[i%KCOL.length]}" title="kind ${k.kind}${KNAME[k.kind]?' · '+KNAME[k.kind]:''}: ${fmt(k.count)}"></span>`).join('');
+  $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip" title="${KNAME[k.kind]||'kind '+k.kind}"><i style="background:${KCOL[i%KCOL.length]}"></i>${KNAME[k.kind]||'kind '+k.kind} <b>${fmt(k.count)}</b></span>`).join('');
 }
 tick(); setInterval(tick,3000);
 

@@ -4,10 +4,17 @@ services:
     restart: unless-stopped
     volumes:
       - tor-data:/var/lib/tor
+      - onion-share:/share   # publishes the .onion hostname for torii to read
     networks: [torii-net]
 
   torii:
-    build: .
+    build:
+      context: .
+      # Match the container user to your host user so the bind-mounted config is
+      # writable (dashboard Settings). Override with UID=/GID= in a .env if needed.
+      args:
+        UID: "${UID:-1000}"
+        GID: "${GID:-1000}"
     restart: unless-stopped
     depends_on: [tor]
     # Publish the dashboard + local client access to localhost only. Remove this
@@ -16,14 +23,16 @@ services:
       - "127.0.0.1:3334:3334"
     volumes:
       - torii-data:/data
-      # Your config (members, etc.), writable so the dashboard's Settings can
-      # persist changes back to it (applied on the next restart).
+      # Your config (members, etc.), writable so the dashboard's Settings persist.
       - ./config.docker.toml:/etc/torii/config.toml
+      # Read the published .onion hostname so the dashboard can show it.
+      - onion-share:/share:ro
     networks: [torii-net]
 
 volumes:
   tor-data:
   torii-data:
+  onion-share:
 
 networks:
   torii-net:

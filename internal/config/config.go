@@ -81,8 +81,9 @@ var defaultRetentionTiers = []RetentionTier{
 
 // Tor routes outbound source-relay connections through a SOCKS5 proxy (Phase 6).
 type Tor struct {
-	Enabled bool   `toml:"enabled"`
-	Socks5  string `toml:"socks5"`
+	Enabled   bool   `toml:"enabled"`
+	Socks5    string `toml:"socks5"`
+	OnionFile string `toml:"onion_file"` // path to the hidden-service hostname file, to display the .onion
 }
 
 // WoT gates peripheral/discovery ingestion by web-of-trust distance (Phase 8).

@@ -10,12 +10,17 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/torii ./cmd/torii
 
 # ---- runtime (needs glibc; not scratch) ----
 FROM debian:bookworm-slim
+# Match the container user to the host user (default 1000) so bind-mounted files
+# (the config the dashboard writes) and the data volume are writable without a chmod.
+ARG UID=1000
+ARG GID=1000
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -m -d /home/torii torii \
+    && groupadd -g ${GID} torii 2>/dev/null || true \
+    && useradd -u ${UID} -g ${GID} -m -d /home/torii torii \
     && mkdir -p /data /etc/torii \
-    && chown -R torii:torii /data
+    && chown -R ${UID}:${GID} /data
 COPY --from=build /out/torii /usr/local/bin/torii
 COPY config.docker.toml /etc/torii/config.toml
 USER torii
