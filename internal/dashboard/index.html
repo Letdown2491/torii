@@ -41,10 +41,19 @@
   .chip .k{color:var(--faint);flex:none}
   .chip b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .copied{color:var(--jade)!important}
-  .dot{width:7px;height:7px;border-radius:99px;background:var(--jade);flex:none}
-  .dot.stale{background:#c98a2e}
-  .whoami{font-size:11px;color:var(--dim);font-family:var(--mono);white-space:nowrap;cursor:pointer}
-  .whoami:hover{color:var(--ink-2)}
+  .ident{position:relative;flex:none}
+  .avatar{width:30px;height:30px;border-radius:50%;padding:0;border:none;background:var(--panel-2);cursor:pointer;position:relative;display:block;box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--jade);transition:box-shadow .3s}
+  .avatar.stale{box-shadow:0 0 0 2px var(--bg),0 0 0 4px #c98a2e}
+  .avatar:focus-visible{outline:2px solid var(--shu);outline-offset:5px}
+  .avimg{width:100%;height:100%;border-radius:50%;object-fit:cover;display:block}
+  .avfb{position:absolute;inset:0;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--sans);font-size:12px;font-weight:600;color:#fff;letter-spacing:.02em}
+  .idmenu{position:absolute;top:calc(100% + 10px);right:0;min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.4rem;z-index:45;box-shadow:0 8px 26px rgba(0,0,0,.28)}
+  .idhead{padding:.4rem .55rem .55rem;border-bottom:1px solid var(--hair);margin-bottom:.35rem;display:flex;flex-direction:column;gap:.1rem}
+  .idhead b{font-family:var(--sans);font-size:12.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .idnpub{font-family:var(--mono);font-size:10.5px;color:var(--faint)}
+  .idopt{display:flex;align-items:center;gap:.55rem;width:100%;text-align:left;background:none;border:none;border-radius:7px;padding:.5rem .55rem;font-family:var(--sans);font-size:12.5px;color:var(--ink-2);cursor:pointer}
+  .idopt svg{color:var(--dim);flex:none}
+  .idopt:hover{background:var(--shu-soft);color:var(--ink)}.idopt:hover svg{color:var(--shu-ink)}
   .login{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:var(--bg);padding:1.5rem}
   .login-card{max-width:380px;width:100%;text-align:center;display:flex;flex-direction:column;align-items:center;gap:.5rem}
   .login-card .mark{width:44px;height:auto;fill:var(--shu);margin-bottom:.3rem}
@@ -53,8 +62,6 @@
   .btn.big{padding:.7rem 1.3rem;font-size:.95rem;margin-top:.2rem}
   .loginmsg{font-size:.82rem;min-height:1.1em;color:var(--shu-ink)}
   .login-card .fine{color:var(--faint);font-size:.72rem;line-height:1.5;margin-top:.8rem}
-  @media (prefers-reduced-motion:no-preference){.dot:not(.stale){animation:pulse 2.8s ease-out infinite}}
-  @keyframes pulse{0%{box-shadow:0 0 0 0 var(--jade-soft)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}
   .empty{background:var(--panel);border:1px solid var(--shu);border-radius:12px;padding:1rem 1.15rem;margin:0 0 1.6rem;display:flex;align-items:center;gap:.8rem;font-size:13px}
   .empty b{color:var(--shu-ink)}
   .empty .btn{margin-left:auto;flex:none}
@@ -173,9 +180,14 @@
       <button class="chip" id="localchip" title="local address — click to copy"><b>local</b></button>
       <button class="chip" id="onionchip" title="onion address — click to copy" hidden><b>onion</b></button>
     </div>
-    <span class="dot" id="dot" title="live — ingesting"></span>
-    <span class="whoami" id="whoami" hidden></span>
-    <button class="iconbtn" id="gear" title="Settings" aria-label="Settings" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V15z"/></svg></button>
+    <div class="ident" id="ident" hidden>
+      <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
+      <div class="idmenu" id="idmenu" hidden>
+        <div class="idhead"><b id="idname">—</b><span class="idnpub" id="idnpub"></span></div>
+        <button class="idopt" id="opt_settings" hidden>Settings</button>
+        <button class="idopt" id="opt_logout">Log out</button>
+      </div>
+    </div>
   </header>
 
   <div class="empty" id="empty" hidden>
@@ -285,7 +297,7 @@ async function tick(){
     if(!r.ok) return;
     d=await r.json();
   }catch(e){ return; }
-  lastD=d; lastSync=Date.now(); $('dot').classList.remove('stale');
+  lastD=d; lastSync=Date.now(); $('avatar').classList.remove('stale');
   const lc=$('localchip'); lc.dataset.full=location.host; lc.title=location.host+' — click to copy';
   const oc=$('onionchip');
   if(d.onion){ oc.hidden=false; oc.dataset.full=d.onion; oc.title=d.onion+' — click to copy'; }
@@ -298,7 +310,7 @@ $('localchip').onclick=()=>copyChip($('localchip'));
 $('onionchip').onclick=()=>copyChip($('onionchip'));
 $('emptycta').onclick=()=>openSettings();
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
-setInterval(()=>{ $('dot').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
+setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
 document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
 function renderRail(d){
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
@@ -342,21 +354,36 @@ function renderKinds(d){
   $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip" title="${KNAME[k.kind]||'kind '+k.kind}"><i style="background:${KCOL[i%KCOL.length]}"></i>${KNAME[k.kind]||'kind '+k.kind} <b>${fmt(k.count)}</b></span>`).join('');
 }
 // ---- nostr sign-in (NIP-07 / NIP-98) ----
+let myPub=null;
 function showLogin(){ if(pollTimer){clearInterval(pollTimer);pollTimer=null;} $('login').hidden=false; }
 function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } }
-function applyRole(r){
-  role=r;
-  $('gear').hidden = r!=='owner';
+function applyIdentity(r,pubkey){
+  role=r; myPub=pubkey||null;
   $('ownerctl').hidden = r!=='owner';
-  const w=$('whoami');
-  if(r==='owner'||r==='member'){ w.hidden=false; w.textContent=(r==='owner'?'owner':'read-only'); w.title='signed in — click to sign out'; }
-  else { w.hidden=true; }
+  const id=$('ident');
+  if((r==='owner'||r==='member') && pubkey){
+    id.hidden=false;
+    $('opt_settings').hidden = r!=='owner';
+    const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
+    $('avfb').style.background='hsl('+hue+' 50% 42%)';
+    $('avfb').textContent=pubkey.slice(0,2).toUpperCase();
+    $('avfb').hidden=false; $('avimg').hidden=true;
+    $('idname').textContent=(r==='owner'?'Owner':'Member · read-only');
+    $('idnpub').textContent=pubkey.slice(0,8)+'…'+pubkey.slice(-4);
+  } else { id.hidden=true; }
+}
+async function loadProfile(){
+  if(!myPub) return;
+  let p; try{ p=await (await fetch('/api/profile')).json(); }catch(e){ return; }
+  if(p.name) $('idname').textContent=p.name;
+  if(p.npub) $('idnpub').textContent=p.npub;
+  if(p.picture){ const img=$('avimg'); img.onload=()=>{img.hidden=false;$('avfb').hidden=true;}; img.onerror=()=>{img.hidden=true;$('avfb').hidden=false;}; img.src=p.picture; }
 }
 async function boot(){
   let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
-  applyRole(s.role);
+  applyIdentity(s.role, s.pubkey);
   if(s.role==='none' && s.gated){ showLogin(); return; }
-  startDashboard();
+  startDashboard(); loadProfile();
 }
 async function signIn(){
   const msg=$('loginmsg'); msg.textContent='';
@@ -369,14 +396,20 @@ async function signIn(){
     const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
     if(!r.ok){ msg.textContent=(await r.text())||'sign-in rejected'; $('signin').disabled=false; return; }
     const j=await r.json();
-    applyRole(j.role); startDashboard();
+    applyIdentity(j.role, j.pubkey); startDashboard(); loadProfile();
   }catch(e){ msg.textContent='Sign-in cancelled or failed.'; }
   $('signin').disabled=false;
 }
 async function signOut(){ try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+// account dropdown
+const idmenu=$('idmenu');
+function toggleMenu(force){ const open=force===undefined?idmenu.hidden:force; idmenu.hidden=!open; $('avatar').setAttribute('aria-expanded',open); }
+$('avatar').onclick=e=>{ e.stopPropagation(); toggleMenu(); };
+document.addEventListener('click',()=>{ if(!idmenu.hidden) toggleMenu(false); });
+$('opt_settings').onclick=()=>{ toggleMenu(false); openSettings(); };
+$('opt_logout').onclick=signOut;
 $('signin').onclick=signIn;
 $('signout').onclick=signOut;
-$('whoami').onclick=signOut;
 boot();
 
 // controls
@@ -401,7 +434,7 @@ async function openSettings(){
   $('savenote').textContent='';drawer.classList.add('open');scrim.classList.add('open');
 }
 function shut(){drawer.classList.remove('open');scrim.classList.remove('open');}
-$('gear').onclick=openSettings;$('close').onclick=shut;$('cancel').onclick=shut;scrim.onclick=shut;
+$('close').onclick=shut;$('cancel').onclick=shut;scrim.onclick=shut;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
 $('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
 $('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)t.classList.toggle('on');});

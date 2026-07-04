@@ -147,6 +147,14 @@ func (e *Engine) recordStore() {
 // Ingested reports the number of new events stored since startup.
 func (e *Engine) Ingested() uint64 { return e.ingested.Load() }
 
+// Profile returns display metadata (picture, name, short npub) for a pubkey,
+// resolving from the SDK's cache/local store and fetching from the network if
+// needed. Used by the dashboard to show the signed-in user's avatar.
+func (e *Engine) Profile(ctx context.Context, pk nostr.PubKey) (picture, name, npub string) {
+	pm := e.sys.FetchProfileMetadata(ctx, pk)
+	return pm.Picture, pm.ShortName(), pm.NpubShort()
+}
+
 // IngestSeries returns per-minute stored counts for the ingestion sparkline.
 func (e *Engine) IngestSeries() []int {
 	e.seriesMu.Lock()

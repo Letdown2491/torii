@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -126,6 +127,15 @@ func (s *Server) roleFor(pk nostr.PubKey) role {
 	}
 }
 
+// currentPubkey returns the signed-in pubkey from the session cookie, if any.
+func (s *Server) currentPubkey(r *http.Request) (nostr.PubKey, bool) {
+	ck, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return nostr.PubKey{}, false
+	}
+	return s.sess.lookup(ck.Value)
+}
+
 // requestRole resolves the effective role of an incoming request. Before any
 // member exists the dashboard is open (owner). Otherwise the role comes from the
 // session cookie, re-checked against the live config so a revoked member loses
@@ -235,9 +245,28 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSession is the whoami endpoint the frontend uses to decide what to show.
+// It's cheap (no network); the avatar/profile is fetched separately.
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{
+	m := map[string]any{
 		"role":  s.requestRole(r).String(),
 		"gated": s.conf().DashboardGated(),
-	})
+	}
+	if pk, ok := s.currentPubkey(r); ok {
+		m["pubkey"] = pk.Hex()
+	}
+	writeJSON(w, m)
+}
+
+// handleProfile resolves the signed-in user's avatar/name for the header. It may
+// hit the network (via the SDK), so it's separate from the fast session check.
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		writeJSON(w, map[string]any{})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	picture, name, npub := s.eng.Profile(ctx, pk)
+	writeJSON(w, map[string]any{"pubkey": pk.Hex(), "picture": picture, "name": name, "npub": npub})
 }
