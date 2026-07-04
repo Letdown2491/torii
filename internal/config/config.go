@@ -77,8 +77,9 @@ type Discovery struct {
 
 // Ingest controls what the aggregator pulls and how often it re-resolves the graph.
 type Ingest struct {
-	Kinds          []int `toml:"kinds"`           // event kinds to aggregate; empty = DefaultIngestKinds
-	RefreshMinutes int   `toml:"refresh_minutes"` // follow-graph re-resolve interval
+	Kinds                []int `toml:"kinds"`                  // event kinds to aggregate; empty = DefaultIngestKinds
+	RefreshMinutes       int   `toml:"refresh_minutes"`        // follow-graph re-resolve interval
+	InitialLookbackHours int   `toml:"initial_lookback_hours"` // first-paint history window for live subs
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -112,7 +113,7 @@ func Default() *Config {
 		Retention: Retention{DefaultDays: 60, GlobalMaxGB: 10},
 		Tor:       Tor{Socks5: "127.0.0.1:9050"},
 		WoT:       WoT{MaxHops: 1},
-		Ingest:    Ingest{RefreshMinutes: 15},
+		Ingest:    Ingest{RefreshMinutes: 15, InitialLookbackHours: 6},
 	}
 }
 
@@ -140,6 +141,9 @@ func (c *Config) resolve() error {
 	}
 	if c.Ingest.RefreshMinutes <= 0 {
 		c.Ingest.RefreshMinutes = 15
+	}
+	if c.Ingest.InitialLookbackHours <= 0 {
+		c.Ingest.InitialLookbackHours = 6
 	}
 	seen := make(map[nostr.PubKey]bool, len(c.Members))
 	for _, m := range c.Members {

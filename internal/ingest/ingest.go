@@ -125,25 +125,76 @@ func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
 func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 	e.stopStream()
 
+	// Group authors by their write relays so each relay gets ONE batched
+	// subscription instead of one-per-author (which rate-limits popular relays).
+	routing := e.buildRouting(ctx, authors)
+	if len(routing) == 0 {
+		e.log.Printf("ingest: no write relays resolved for %d authors", len(authors))
+		return
+	}
+
 	streamCtx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	e.genCancel = cancel
 	e.current = authors
 	e.mu.Unlock()
 
-	ch, err := e.sys.StreamLiveFeed(streamCtx, authors, e.cfg.IngestKinds())
-	if err != nil {
-		e.log.Printf("ingest: StreamLiveFeed error: %v", err)
-		cancel()
-		return
+	since := nostr.Timestamp(time.Now().
+		Add(-time.Duration(e.cfg.Ingest.InitialLookbackHours) * time.Hour).Unix())
+	kinds := e.cfg.IngestKinds()
+
+	// One subscription per relay, each carrying the batch of authors who write there.
+	for relayURL, batch := range routing {
+		filter := nostr.Filter{Authors: batch, Kinds: kinds, Since: since}
+		go func(url string, f nostr.Filter) {
+			ch := e.sys.Pool.SubscribeMany(streamCtx, []string{url}, f,
+				nostr.SubscriptionOptions{Label: "torii-ingest"})
+			for ev := range ch {
+				// Persistence, dedup, and broadcast all happen in the publisher.
+				_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
+			}
+		}(relayURL, filter)
 	}
 
-	// Persistence and broadcast happen in the publisher; we drain the returned
-	// channel so the SDK's per-relay goroutines don't block.
-	go func() {
-		for range ch {
+	e.log.Printf("ingest: live feed across %d relays covering %d authors (one batched REQ per relay)",
+		len(routing), len(authors))
+}
+
+// buildRouting maps each write relay to the set of authors who publish there,
+// resolving outbox relays concurrently (bounded) from each author's kind:10002.
+func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[string][]nostr.PubKey {
+	var mu sync.Mutex
+	grouped := make(map[string]map[nostr.PubKey]struct{})
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 24) // cap concurrent outbox lookups
+	for _, author := range authors {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(a nostr.PubKey) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			for _, relayURL := range e.sys.FetchOutboxRelays(ctx, a, 2) {
+				mu.Lock()
+				if grouped[relayURL] == nil {
+					grouped[relayURL] = make(map[nostr.PubKey]struct{})
+				}
+				grouped[relayURL][a] = struct{}{}
+				mu.Unlock()
+			}
+		}(author)
+	}
+	wg.Wait()
+
+	routing := make(map[string][]nostr.PubKey, len(grouped))
+	for relayURL, set := range grouped {
+		batch := make([]nostr.PubKey, 0, len(set))
+		for pk := range set {
+			batch = append(batch, pk)
 		}
-	}()
+		routing[relayURL] = batch
+	}
+	return routing
 }
 
 func (e *Engine) stopStream() {

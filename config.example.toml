@@ -62,6 +62,9 @@ max_hops = 1
 [ingest]
 # How often to re-resolve the aggregated follow graph.
 refresh_minutes = 15
+# First-paint history window for live subscriptions (events newer than this are
+# pulled on start so the feed isn't empty). Deeper history comes from backfill (Phase 3).
+initial_lookback_hours = 6
 # Event kinds to aggregate. Empty = the "content feed" default set (profiles,
 # follows, relay lists, notes, comments, reposts, pictures, videos, highlights,
 # code, articles, wiki, classifieds). Add 7 (reactions) / 9735 (zaps) to opt in.
