@@ -78,7 +78,14 @@ func (e *Engine) Run(ctx context.Context) {
 	e.runCtx = ctx
 	e.mu.Unlock()
 
-	e.refresh(ctx)
+	// Initial resolution + a warm-up pass. On a cold or flaky start — notably
+	// over Tor, where the follow-list and per-follow kind:10002 lookups are slow
+	// and sometimes come back thin — the routing can resolve to only a handful of
+	// relays. warmup re-resolves every couple of minutes (as the SDK's outbox
+	// cache expires) while routing still looks degraded, so the full relay set
+	// converges in minutes rather than waiting for the first periodic refresh.
+	e.startStream(ctx, e.resolveAuthors(ctx), false)
+	go e.warmup(ctx)
 
 	refresh := time.NewTicker(time.Duration(e.conf().Ingest.RefreshMinutes) * time.Minute)
 	defer refresh.Stop()
@@ -166,7 +173,7 @@ func (e *Engine) TriggerResolve() {
 	ctx := e.runCtx
 	e.mu.Unlock()
 	if ctx != nil {
-		go e.startStream(ctx, e.resolveAuthors(ctx))
+		go e.startStream(ctx, e.resolveAuthors(ctx), true)
 	}
 }
 
@@ -219,7 +226,41 @@ func (e *Engine) refresh(ctx context.Context) {
 	}
 
 	e.log.Printf("ingest: (re)starting live feed for %d authors across their write relays", len(authors))
-	e.startStream(ctx, authors)
+	e.startStream(ctx, authors, true)
+}
+
+// RelayCount is the number of source relays currently in the routing table.
+func (e *Engine) RelayCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.routing)
+}
+
+// warmup re-resolves early while routing still looks thin, so the full relay set
+// converges within a few minutes on a cold or Tor-flaky start.
+func (e *Engine) warmup(ctx context.Context) {
+	for i := 0; i < 5; i++ {
+		select {
+		case <-time.After(2 * time.Minute):
+		case <-ctx.Done():
+			return
+		}
+		if e.RelayCount() >= 10 {
+			break // routing looks healthy
+		}
+		e.log.Printf("ingest: routing still thin (%d relays) — re-resolving", e.RelayCount())
+		e.startStream(ctx, e.resolveAuthors(ctx), false)
+	}
+	e.TriggerBackfill()
+}
+
+// fallbackRelays is where authors with no resolvable outbox (kind:10002) get
+// routed — the user's own discovery relays, never a hardcoded default.
+func (e *Engine) fallbackRelays() []string {
+	if d := e.conf().Discovery.Relays; len(d) > 0 {
+		return d
+	}
+	return []string{"wss://relay.primal.net", "wss://nos.lol"}
 }
 
 // resolveAuthors is the union of each ingesting member and their follows.
@@ -239,7 +280,7 @@ func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
 	return out
 }
 
-func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
+func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBackfill bool) {
 	e.stopStream()
 
 	// Group authors by their write relays so each relay gets ONE batched
@@ -289,7 +330,9 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 
 	// Fill history behind the live window in the background, store-only so old
 	// events don't spam connected clients as if they were new.
-	go e.backfill(streamCtx, routing, since)
+	if doBackfill {
+		go e.backfill(streamCtx, routing, since)
+	}
 }
 
 // backfill pages backward per relay from the live window down to the retention
@@ -362,7 +405,14 @@ func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[s
 		go func(a nostr.PubKey) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			for _, relayURL := range e.sys.FetchOutboxRelays(ctx, a, 2) {
+			relays := e.sys.FetchOutboxRelays(ctx, a, 2)
+			// When the author's outbox can't be resolved (no kind:10002 / no
+			// seen-on hints), the SDK returns a hardcoded default; route to the
+			// user's own discovery relays instead.
+			if len(e.sys.Hints.TopN(a, 1)) == 0 {
+				relays = e.fallbackRelays()
+			}
+			for _, relayURL := range relays {
 				mu.Lock()
 				if grouped[relayURL] == nil {
 					grouped[relayURL] = make(map[nostr.PubKey]struct{})

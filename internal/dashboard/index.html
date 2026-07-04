@@ -51,11 +51,10 @@
   h3 .sub{font-family:var(--mono);font-size:11px;color:var(--dim);font-weight:400;letter-spacing:0}
   .cap{font-size:12px;color:var(--dim);margin:0 0 1.2rem;line-height:1.6}
   .cap b{color:var(--shu-ink);font-weight:600}
-  .grid{display:grid;grid-template-columns:1.6fr 1fr;gap:2rem;align-items:stretch}
-  @media (max-width:800px){.grid{grid-template-columns:1fr;gap:1.8rem}}
-  .rightcol{display:flex;flex-direction:column;gap:1.9rem;min-height:0}
-  .block.grow{flex:1;display:flex;flex-direction:column;min-height:0}
-  .block.grow .spark{flex:1;min-height:140px;display:flex}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:2rem;align-items:stretch}
+  @media (max-width:800px){.grid2{grid-template-columns:1fr;gap:1.8rem}}
+  .block.ing{display:flex;flex-direction:column;min-height:0}
+  .block.ing .spark{flex:1;min-height:150px;display:flex}
   .bars{display:flex;flex-direction:column;gap:.8rem}
   .bar{display:grid;grid-template-columns:118px 1fr auto;align-items:center;gap:.8rem;font-size:12px}
   .bar .rn{color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -154,24 +153,18 @@
 
   <section class="rail" id="rail"></section>
 
-  <div class="grid">
+  <div class="grid2">
     <div class="block">
-      <h3>Source relay productivity</h3>
-      <p class="cap" id="deadcap">resolving source relays…</p>
-      <div class="bars" id="bars"></div>
+      <h3>Fleet <span class="sub">source relay health</span></h3>
+      <div class="fleet">
+        <div class="ring" id="ring"><div class="c"><span class="big" id="prodpct">—</span><span class="small">delivering</span></div></div>
+        <div class="legend" id="legend"></div>
+      </div>
+      <p class="cap" id="deadcap" style="margin:1.3rem 0 0">resolving source relays…</p>
     </div>
-    <div class="rightcol">
-      <div class="block">
-        <h3>Fleet <span class="sub">delivering</span></h3>
-        <div class="fleet">
-          <div class="ring" id="ring"><div class="c"><span class="big" id="prodpct">—</span><span class="small">delivering</span></div></div>
-          <div class="legend" id="legend"></div>
-        </div>
-      </div>
-      <div class="block grow">
-        <h3>Ingestion <span class="sub">events / min · 30 min</span></h3>
-        <div class="spark" id="spark"></div>
-      </div>
+    <div class="block ing">
+      <h3>Ingestion <span class="sub">events / min · 30 min</span></h3>
+      <div class="spark" id="spark"></div>
     </div>
   </div>
 
@@ -242,7 +235,7 @@ async function tick(){
   let d; try{ d=await (await fetch(withTok('/api/stats'))).json(); }catch(e){ return; }
   $('clock').textContent=new Date().toLocaleTimeString();
   $('onion').textContent=d.serviceUrl?host(d.serviceUrl):'local';
-  renderRail(d); renderBars(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
+  renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
 }
 function renderRail(d){
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
@@ -253,20 +246,14 @@ function renderRail(d){
     ['ingested',fmt(d.ingested),false,'this session'],['db size',bytes(d.dbBytes),false,'']
   ].map(([l,v,k,s])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl">${l}</div>${s?`<div class="s">${s}</div>`:''}</div>`).join('');
 }
-function renderBars(d){
-  const live=(d.relayRows||[]).filter(r=>r.events>0).slice(0,9);
-  const dpct=d.relays?Math.round(100*d.dead/d.relays):0;
-  $('deadcap').innerHTML=`<b>${d.dead} of ${d.relays} relays (${dpct}%) deliver ~0 events</b> for your feed — torii collapses that fan-out into a single local query, and the dead weight falls away.`;
-  if(!live.length){$('bars').innerHTML='<span style="color:var(--faint)">no events yet…</span>';return;}
-  const mx=Math.max(...live.map(r=>r.events));
-  $('bars').innerHTML=live.map(r=>`<div class="bar"><span class="rn" title="${host(r.url)}">${host(r.url)}</span><div class="track"><div class="fill" style="transform:scaleX(${r.events/mx})"></div></div><span class="rv"><b>${fmt(r.events)}</b> · ${r.eoseMs?r.eoseMs+'ms':'—'}</span></div>`).join('');
-}
 function renderRing(d){
   const frac=d.relays?d.productive/d.relays:0,r=48,c=54,circ=2*Math.PI*r;
   $('ring').querySelector('svg')?.remove();
   $('ring').insertAdjacentHTML('afterbegin',`<svg width="108" height="108" viewBox="0 0 108 108"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--panel-2)" stroke-width="7"/><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--shu)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${(frac*circ).toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/></svg>`);
   $('prodpct').textContent=Math.round(100*frac)+'%';
   $('legend').innerHTML=[['var(--shu)','delivering',d.productive],['var(--faint)','dead weight',d.dead],['var(--line)','idle',d.idle]].map(([col,l,v])=>`<div class="row"><span class="sw" style="background:${col}"></span><span>${l}</span><b>${v}</b></div>`).join('');
+  const dpct=d.relays?Math.round(100*d.dead/d.relays):0;
+  $('deadcap').innerHTML=`<b>${d.dead} of ${d.relays} relays (${dpct}%) deliver ~0 events</b> for your feed — torii collapses that fan-out into a single local query, and the dead weight falls away.`;
 }
 function renderSpark(d){
   const s=d.series&&d.series.length?d.series:[0],w=1000,h=100,pad=8,mx=Math.max(1,...s);
@@ -276,8 +263,9 @@ function renderSpark(d){
   $('spark').innerHTML=`<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--shu)" stop-opacity=".22"/><stop offset="1" stop-color="var(--shu)" stop-opacity="0"/></linearGradient></defs><path d="${path} L ${ex} ${h} L ${X(0)} ${h} Z" fill="url(#ag)"/><path d="${path}" fill="none" stroke="var(--shu)" stroke-width="2" vector-effect="non-scaling-stroke"/><circle cx="${ex}" cy="${ey}" r="3" fill="var(--shu-ink)"/></svg>`;
 }
 function renderTable(d){
-  $('relaycount').textContent=`${d.relays} total · ${d.productive} live · ${d.dead} dead`;
-  $('rows').innerHTML=(d.relayRows||[]).map(r=>`<tr class="${r.dead?'dead':''}"><td title="${host(r.url)}">${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${r.eoseMs?r.eoseMs+'ms':'—'}</td><td class="r">${r.lastEventAgo}</td><td>${r.dead?'<span class="pill dead">dead</span>':'<span class="pill live">live</span>'}</td><td>${r.neg==='yes'?'<span class="neg-y">✓</span>':(r.neg==='no'?'<span class="neg-n">✗</span>':'—')}</td></tr>`).join('');
+  const live=(d.relayRows||[]).filter(r=>!r.dead);
+  $('relaycount').textContent=`${live.length} live · ${d.dead} dead (hidden)`;
+  $('rows').innerHTML=live.map(r=>`<tr><td title="${host(r.url)}">${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${r.eoseMs?r.eoseMs+'ms':'—'}</td><td class="r">${r.lastEventAgo}</td><td><span class="pill live">live</span></td><td>${r.neg==='yes'?'<span class="neg-y">✓</span>':(r.neg==='no'?'<span class="neg-n">✗</span>':'—')}</td></tr>`).join('')||'<tr><td colspan="7" style="color:var(--faint)">resolving…</td></tr>';
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
 function renderKinds(d){
