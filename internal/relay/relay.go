@@ -1,0 +1,53 @@
+// Package relay builds the khatru relay surface (NIP-01/11/42) from config.
+package relay
+
+import (
+	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/khatru"
+	"fiatjaf.com/nostr/nip11"
+
+	"torii/internal/config"
+)
+
+// Version is reported in the NIP-11 document.
+const Version = "0.0.1-phase0"
+
+// New constructs the relay: NIP-11 info, storage wiring, and the landing page.
+//
+// Access control (NIP-42 AUTH + allowlist enforcement) is added in Phase 1;
+// the NIP-11 document already advertises the intended private posture.
+func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
+	relay := khatru.NewRelay()
+
+	relay.Info.Name = cfg.RelayInfo.Name
+	relay.Info.Description = cfg.RelayInfo.Description
+	relay.Info.Icon = cfg.RelayInfo.Icon
+	relay.Info.Contact = cfg.RelayInfo.Contact
+	relay.Info.Software = "https://github.com/Letdown2491/torii"
+	relay.Info.Version = Version
+	// NIP-01 (core), NIP-11 (info), NIP-42 (auth). Negentropy (77) lands in Phase 5.
+	relay.Info.SupportedNIPs = []any{1, 11, 42}
+	// Advertise the private posture: auth required to read, writes restricted.
+	// This is a read-aggregator, not a public write target, so it should never be
+	// listed in anyone's kind:10002.
+	relay.Info.Limitation = &nip11.RelayLimitationDocument{
+		AuthRequired:     true,
+		RestrictedWrites: true,
+		MaxLimit:         cfg.MaxQueryLimit,
+	}
+
+	if cfg.ServiceURL != "" {
+		relay.ServiceURL = cfg.ServiceURL
+	}
+
+	// Wire storage. UseEventstore routes replaceable (0,3,1xxxx) and addressable
+	// (3xxxx) kinds through store.ReplaceEvent, giving coordinate-collapse
+	// (kind:pubkey:d, newest wins) for events written through the relay.
+	relay.UseEventstore(store, cfg.MaxQueryLimit)
+
+	// Minimal landing page for now; the full operational dashboard is Phase 7.
+	mux := relay.Router()
+	mux.HandleFunc("/", landingHandler(cfg))
+
+	return relay
+}

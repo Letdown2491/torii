@@ -1,0 +1,53 @@
+# torii — private outbox aggregator relay
+# Copy to config.toml and edit. Run: torii -config config.toml
+
+# Bind address. Private by default (localhost only). Expose to your other
+# devices via Tailscale, or a Tor hidden service (Phase 6), not the open internet.
+listen_addr = "127.0.0.1:3334"
+
+# Where the LMDB event store is written.
+data_dir = "./data"
+
+# Public wss:// URL clients reach this relay at. Used to build NIP-42 auth
+# challenges. Leave empty when testing locally.
+service_url = ""
+
+# Max events returned per REQ.
+max_query_limit = 500
+
+# LMDB maximum map size in GiB. Must be larger than the data will ever grow;
+# LMDB pre-reserves address space, not disk, so being generous is cheap.
+map_size_gb = 10
+
+[relay_info]
+name = "torii"
+description = "private outbox aggregator (not a public relay)"
+icon = ""
+contact = ""
+
+# Trusted group. Each member (npub or hex) may read via NIP-42 AUTH.
+# ingest = true (default) means this member's kind:3 follow graph feeds ingestion,
+# so their whole feed is available locally. Set ingest = false for a read-only
+# member whose follows you don't want to pull.
+#
+# [[members]]
+# pubkey = "npub1youraccount..."
+#
+# [[members]]
+# pubkey = "npub1trustedfriend..."
+# ingest = false
+
+[retention]
+# Bounded retention (enforced in Phase 3). Kind-tiered policy added there.
+default_days = 60
+global_max_gb = 10
+
+[tor]
+# Route outbound source-relay connections (incl. .onion) through Tor (Phase 6).
+enabled = false
+socks5 = "127.0.0.1:9050"
+
+[wot]
+# Gate peripheral/discovery ingestion by web-of-trust distance (Phase 8).
+enabled = false
+max_hops = 1

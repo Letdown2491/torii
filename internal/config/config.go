@@ -1,0 +1,166 @@
+// Package config loads and validates torii's TOML configuration.
+package config
+
+import (
+	"fmt"
+	"strings"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
+	"github.com/BurntSushi/toml"
+)
+
+// Config is the fully-parsed relay configuration.
+type Config struct {
+	ListenAddr    string `toml:"listen_addr"`     // default 127.0.0.1:3334 (private: localhost)
+	DataDir       string `toml:"data_dir"`        // where the LMDB store lives
+	ServiceURL    string `toml:"service_url"`     // public wss:// URL, used for NIP-42 challenges
+	MaxQueryLimit int    `toml:"max_query_limit"` // cap on events returned per REQ
+	MapSizeGB     int    `toml:"map_size_gb"`     // LMDB max map size (must exceed on-disk size)
+
+	RelayInfo RelayInfo `toml:"relay_info"`
+	Members   []Member  `toml:"members"`
+	Retention Retention `toml:"retention"`
+	Tor       Tor       `toml:"tor"`
+	WoT       WoT       `toml:"wot"`
+
+	members []ResolvedMember // resolved from Members during Load
+}
+
+// RelayInfo populates the NIP-11 document.
+type RelayInfo struct {
+	Name        string `toml:"name"`
+	Description string `toml:"description"`
+	Icon        string `toml:"icon"`
+	Contact     string `toml:"contact"`
+}
+
+// Member is a trusted npub allowed to read via NIP-42 AUTH.
+type Member struct {
+	Pubkey string `toml:"pubkey"` // npub1... or 64-char hex
+	Ingest *bool  `toml:"ingest"` // drive ingestion from this member's follow graph (default true)
+}
+
+// ResolvedMember is a Member with its pubkey decoded to bytes.
+type ResolvedMember struct {
+	Pubkey nostr.PubKey
+	Ingest bool
+}
+
+// Retention bounds storage growth (enforced in Phase 3).
+type Retention struct {
+	DefaultDays int `toml:"default_days"`
+	GlobalMaxGB int `toml:"global_max_gb"`
+}
+
+// Tor routes outbound source-relay connections through a SOCKS5 proxy (Phase 6).
+type Tor struct {
+	Enabled bool   `toml:"enabled"`
+	Socks5  string `toml:"socks5"`
+}
+
+// WoT gates peripheral/discovery ingestion by web-of-trust distance (Phase 8).
+type WoT struct {
+	Enabled bool `toml:"enabled"`
+	MaxHops int  `toml:"max_hops"`
+}
+
+// Default returns a Config with sane defaults for a private, single-box relay.
+func Default() *Config {
+	return &Config{
+		ListenAddr:    "127.0.0.1:3334",
+		DataDir:       "./data",
+		MaxQueryLimit: 500,
+		MapSizeGB:     10,
+		RelayInfo: RelayInfo{
+			Name:        "torii",
+			Description: "private outbox aggregator (not a public relay)",
+		},
+		Retention: Retention{DefaultDays: 60, GlobalMaxGB: 10},
+		Tor:       Tor{Socks5: "127.0.0.1:9050"},
+		WoT:       WoT{MaxHops: 1},
+	}
+}
+
+// Load reads and validates the TOML config at path.
+func Load(path string) (*Config, error) {
+	c := Default()
+	if _, err := toml.DecodeFile(path, c); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if err := c.resolve(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Config) resolve() error {
+	if c.MaxQueryLimit <= 0 {
+		c.MaxQueryLimit = 500
+	}
+	if c.MapSizeGB <= 0 {
+		c.MapSizeGB = 10
+	}
+	seen := make(map[nostr.PubKey]bool, len(c.Members))
+	for _, m := range c.Members {
+		pk, err := parsePubKey(m.Pubkey)
+		if err != nil {
+			return fmt.Errorf("member %q: %w", m.Pubkey, err)
+		}
+		if seen[pk] {
+			continue
+		}
+		seen[pk] = true
+		ingest := true
+		if m.Ingest != nil {
+			ingest = *m.Ingest
+		}
+		c.members = append(c.members, ResolvedMember{Pubkey: pk, Ingest: ingest})
+	}
+	return nil
+}
+
+// MapSize returns the configured LMDB map size in bytes.
+func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }
+
+// ResolvedMembers returns the decoded member list.
+func (c *Config) ResolvedMembers() []ResolvedMember { return c.members }
+
+// AllowedReaders is the set of pubkeys permitted to read via NIP-42 AUTH.
+func (c *Config) AllowedReaders() map[nostr.PubKey]bool {
+	m := make(map[nostr.PubKey]bool, len(c.members))
+	for _, rm := range c.members {
+		m[rm.Pubkey] = true
+	}
+	return m
+}
+
+// IngestPubkeys returns members whose follow graph should drive ingestion.
+func (c *Config) IngestPubkeys() []nostr.PubKey {
+	out := make([]nostr.PubKey, 0, len(c.members))
+	for _, rm := range c.members {
+		if rm.Ingest {
+			out = append(out, rm.Pubkey)
+		}
+	}
+	return out
+}
+
+func parsePubKey(s string) (nostr.PubKey, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nostr.PubKey{}, fmt.Errorf("empty pubkey")
+	}
+	if strings.HasPrefix(s, "npub1") {
+		_, v, err := nip19.Decode(s)
+		if err != nil {
+			return nostr.PubKey{}, err
+		}
+		pk, ok := v.(nostr.PubKey)
+		if !ok {
+			return nostr.PubKey{}, fmt.Errorf("expected npub, decoded %T", v)
+		}
+		return pk, nil
+	}
+	return nostr.PubKeyFromHex(s)
+}
