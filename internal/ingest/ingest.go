@@ -5,6 +5,7 @@ package ingest
 import (
 	"context"
 	"log"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,7 @@ type Engine struct {
 	store eventstore.Store
 	pub   *publisher
 	prof  *profile.Profiler
+	rep   *Reputation
 
 	mu        sync.Mutex
 	current   []nostr.PubKey
@@ -43,12 +45,13 @@ type Engine struct {
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
-func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger *log.Logger) *Engine {
+func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDir string, logger *log.Logger) *Engine {
 	sys := sdk.NewSystem()
 	sys.Store = store // FetchFeedPage/loaders query the local store first
 
 	e := &Engine{sys: sys, relay: relay, log: logger, store: store,
-		prof: profile.New(), series: make([]int, 30)}
+		prof: profile.New(), series: make([]int, 30),
+		rep: LoadReputation(filepath.Join(dataDir, "relay-reputation.json"))}
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence
@@ -95,6 +98,8 @@ func (e *Engine) Run(ctx context.Context) {
 	defer reconcile.Stop()
 	minute := time.NewTicker(time.Minute)
 	defer minute.Stop()
+	sample := time.NewTicker(3 * time.Minute) // feed the per-relay reputation profile
+	defer sample.Stop()
 
 	// Kick an initial negentropy reconcile once live + backfill have populated.
 	if e.conf().Ingest.NegentropySync {
@@ -121,6 +126,11 @@ func (e *Engine) Run(ctx context.Context) {
 			e.seriesMu.Lock()
 			e.series = append(e.series[1:], 0) // advance the ingestion sparkline
 			e.seriesMu.Unlock()
+		case <-sample.C:
+			for _, st := range e.prof.Snapshot() {
+				e.rep.Sample(st.URL, st.Events)
+			}
+			e.rep.Save()
 		}
 	}
 }
@@ -206,9 +216,10 @@ func (e *Engine) Reload(nc *config.Config) {
 	e.TriggerResolve()
 }
 
-// Close stops the live feed and releases SDK resources.
+// Close stops the live feed, persists the reputation profile, and releases SDK resources.
 func (e *Engine) Close() {
 	e.stopStream()
+	e.rep.Save()
 	e.sys.Close()
 }
 
@@ -254,6 +265,34 @@ func (e *Engine) warmup(ctx context.Context) {
 		e.startStream(ctx, e.resolveAuthors(ctx), false)
 	}
 	e.TriggerBackfill()
+}
+
+// pickLiveRelays keeps up to n of an author's write relays, dropping those the
+// reputation profile has proven to be dead weight. If all of them are dead, it
+// keeps the first n anyway — so the author is never dropped, and those relays get
+// re-sampled (for recovery) rather than silently abandoned.
+func (e *Engine) pickLiveRelays(relays []string, n int) []string {
+	take := func(rs []string) []string {
+		if len(rs) > n {
+			return rs[:n]
+		}
+		return rs
+	}
+	if !e.conf().Ingest.AvoidDeadRelays {
+		return take(relays)
+	}
+	live := make([]string, 0, n)
+	for _, r := range relays {
+		if !e.rep.IsEmpty(r) {
+			if live = append(live, r); len(live) >= n {
+				return live
+			}
+		}
+	}
+	if len(live) == 0 {
+		return take(relays)
+	}
+	return live
 }
 
 // fallbackRelays is where authors with no resolvable outbox (kind:10002) get
@@ -442,14 +481,16 @@ func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[s
 		go func(a nostr.PubKey) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			relays := e.sys.FetchOutboxRelays(ctx, a, 2)
+			// Fetch a few of the author's write relays, then keep up to 2 that
+			// aren't known dead weight (see pickLiveRelays).
+			relays := e.sys.FetchOutboxRelays(ctx, a, 4)
 			// When the author's outbox can't be resolved (no kind:10002 / no
 			// seen-on hints), the SDK returns a hardcoded default; route to the
 			// user's own discovery relays instead.
 			if len(e.sys.Hints.TopN(a, 1)) == 0 {
 				relays = e.fallbackRelays()
 			}
-			for _, relayURL := range relays {
+			for _, relayURL := range e.pickLiveRelays(relays, 2) {
 				mu.Lock()
 				if grouped[relayURL] == nil {
 					grouped[relayURL] = make(map[nostr.PubKey]struct{})

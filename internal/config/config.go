@@ -110,6 +110,7 @@ type Ingest struct {
 	NegentropySync       bool  `toml:"negentropy_sync"`        // NIP-77 gap-fill against capable relays
 	ReconcileHours       int   `toml:"reconcile_hours"`        // negentropy reconcile interval
 	MaxAuthorsPerReq     int   `toml:"max_authors_per_req"`    // split big per-relay author batches so queries aren't capped-thin
+	AvoidDeadRelays      bool  `toml:"avoid_dead_relays"`      // stop routing to relays that have proven to deliver ~nothing
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -155,6 +156,7 @@ func Default() *Config {
 			BackfillMaxPages:     20,
 			NegentropySync:       true,
 			ReconcileHours:       3,
+			AvoidDeadRelays:      true,
 		},
 	}
 }

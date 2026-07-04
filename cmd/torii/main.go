@@ -71,7 +71,7 @@ func main() {
 	// Ingestion engine + retention GC (both feed the dashboard).
 	ingestCtx, stopIngest := context.WithCancel(context.Background())
 	eventsDir := filepath.Join(cfg.DataDir, "events")
-	eng := ingest.New(cfg, rl, db, log.Default())
+	eng := ingest.New(cfg, rl, db, cfg.DataDir, log.Default())
 	gc := retention.New(db, eventsDir,
 		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
 
