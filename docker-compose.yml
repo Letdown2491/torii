@@ -1,6 +1,8 @@
 services:
   tor:
     build: ./tor
+    image: torii-tor
+    container_name: torii-tor
     restart: unless-stopped
     volumes:
       - tor-data:/var/lib/tor
@@ -15,6 +17,8 @@ services:
       args:
         UID: "${UID:-1000}"
         GID: "${GID:-1000}"
+    image: torii
+    container_name: torii
     restart: unless-stopped
     depends_on: [tor]
     # Publish the dashboard + local client access to localhost only. Remove this
@@ -27,7 +31,11 @@ services:
       - ./config.docker.toml:/etc/torii/config.toml
       # Read the published .onion hostname so the dashboard can show it.
       - onion-share:/share:ro
-    networks: [torii-net]
+    # torii-net reaches the tor sidecar; nostr-shared lets a co-located client
+    # (e.g. Satori) reach torii by name at ws://torii:3334 without exposing it to
+    # the LAN. Create it once: `docker network create nostr-shared`, then join the
+    # same external network from the client's compose.
+    networks: [torii-net, nostr-shared]
 
 volumes:
   tor-data:
@@ -36,3 +44,5 @@ volumes:
 
 networks:
   torii-net:
+  nostr-shared:
+    external: true

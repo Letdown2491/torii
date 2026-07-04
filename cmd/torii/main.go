@@ -75,11 +75,21 @@ func main() {
 	gc := retention.New(db, eventsDir,
 		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
 
-	// Outbox blaster: a member's own signed events, published to torii, get
-	// re-published to that member's NIP-65 write relays. OnEventSaved fires only
-	// for client writes (ingestion bypasses it), so this only catches real
-	// member publishes, never the millions of events torii aggregates.
-	rl.OnEventSaved = func(_ context.Context, evt nostr.Event) { eng.Blast(evt) }
+	// Outbox blaster: re-publish a member's own signed events to their NIP-65
+	// write relays. We hook OnEvent (the write gate) rather than OnEventSaved so
+	// blasting fires for every *accepted* client publish — including one torii
+	// already has in its store (khatru returns OK on a store-dup but skips
+	// OnEventSaved, and "we already have it" doesn't mean it's on your other
+	// write relays). OnEvent only fires for client writes; ingestion bypasses it.
+	if gate := rl.OnEvent; gate != nil {
+		rl.OnEvent = func(ctx context.Context, evt nostr.Event) (bool, string) {
+			reject, msg := gate(ctx, evt)
+			if !reject {
+				eng.Blast(evt)
+			}
+			return reject, msg
+		}
+	}
 
 	// Mount the operational dashboard on the relay's HTTP mux (browsers get the
 	// dashboard at /; nostr clients still get NIP-11 / websockets there).
