@@ -16,6 +16,7 @@ import (
 	"torii/internal/config"
 	"torii/internal/ingest"
 	"torii/internal/relay"
+	"torii/internal/retention"
 	"torii/internal/store"
 )
 
@@ -55,6 +56,11 @@ func main() {
 	ingestCtx, stopIngest := context.WithCancel(context.Background())
 	eng := ingest.New(cfg, rl, db, log.Default())
 	go eng.Run(ingestCtx)
+
+	// Bounded retention: kind-tiered age pruning + global-size backstop.
+	gc := retention.New(db, filepath.Join(cfg.DataDir, "events"),
+		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
+	go gc.Run(ingestCtx, time.Duration(cfg.Retention.GCIntervalMinutes)*time.Minute)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

@@ -1,0 +1,67 @@
+package retention
+
+import (
+	"context"
+	"io"
+	"log"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/lmdb"
+)
+
+func TestAgePruneRegularKeepsAddressable(t *testing.T) {
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("lmdb init: %v", err)
+	}
+	defer db.Close()
+
+	sk := nostr.Generate()
+	now := time.Now()
+	mk := func(kind nostr.Kind, ageDays int, tags nostr.Tags) nostr.Event {
+		evt := nostr.Event{
+			Kind:      kind,
+			CreatedAt: nostr.Timestamp(now.AddDate(0, 0, -ageDays).Unix()),
+			Tags:      tags,
+			Content:   "x",
+		}
+		if err := evt.Sign(sk); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return evt
+	}
+
+	oldNote := mk(1, 100, nil)   // regular, well past a 30d window
+	freshNote := mk(1, 1, nil)   // regular, inside the window
+	oldArticle := mk(30023, 400, nostr.Tags{{"d", "a"}}) // addressable, must survive regardless of age
+
+	for _, e := range []nostr.Event{oldNote, freshNote} {
+		if err := db.SaveEvent(e); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	}
+	if _, err := db.ReplaceEvent(oldArticle); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+
+	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365, 0, log.New(io.Discard, "", 0))
+	gc.Once(context.Background())
+
+	count := func(kind nostr.Kind) int {
+		n := 0
+		for range db.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{kind}, Authors: []nostr.PubKey{sk.Public()}}, 100) {
+			n++
+		}
+		return n
+	}
+
+	if got := count(1); got != 1 {
+		t.Fatalf("kind:1 after GC = %d, want 1 (old pruned, fresh kept)", got)
+	}
+	if got := count(30023); got != 1 {
+		t.Fatalf("kind:30023 after GC = %d, want 1 (addressable must never be age-pruned)", got)
+	}
+}

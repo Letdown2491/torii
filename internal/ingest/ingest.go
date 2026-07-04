@@ -25,6 +25,8 @@ type Engine struct {
 	relay *khatru.Relay
 	log   *log.Logger
 
+	pub *publisher
+
 	mu        sync.Mutex
 	current   []nostr.PubKey
 	genCancel context.CancelFunc
@@ -42,9 +44,10 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 	// Every ingested event flows through this sink: replace-aware persistence
 	// (coordinate-collapse for replaceable/addressable kinds) plus a live
 	// broadcast to connected clients for anything genuinely new.
-	sys.Publisher = &publisher{store: store, relay: relay, onStored: func(nostr.Event) {
+	e.pub = &publisher{store: store, relay: relay, onStored: func(nostr.Event) {
 		e.ingested.Add(1)
 	}}
+	sys.Publisher = e.pub
 
 	// Optional override of the discovery ("phone book") relays.
 	if len(cfg.Discovery.Relays) > 0 {
@@ -158,6 +161,65 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 
 	e.log.Printf("ingest: live feed across %d relays covering %d authors (one batched REQ per relay)",
 		len(routing), len(authors))
+
+	// Fill history behind the live window in the background, store-only so old
+	// events don't spam connected clients as if they were new.
+	go e.backfill(streamCtx, routing, since)
+}
+
+// backfill pages backward per relay from the live window down to the retention
+// horizon, reusing the relay-grouped routing table (one batched REQ per page per
+// relay). Events are stored but not broadcast.
+func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey, from nostr.Timestamp) {
+	horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -e.cfg.MaxRetentionDays()).Unix())
+	if from <= horizon {
+		return
+	}
+	kinds := e.cfg.IngestKinds()
+
+	var wg sync.WaitGroup
+	var total atomic.Uint64
+	sem := make(chan struct{}, 8) // cap concurrently-backfilling relays
+	for relayURL, batch := range routing {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(url string, authors []nostr.PubKey) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			until := from
+			for page := 0; page < e.cfg.Ingest.BackfillMaxPages; page++ {
+				if until <= horizon || ctx.Err() != nil {
+					return
+				}
+				filter := nostr.Filter{
+					Authors: authors,
+					Kinds:   kinds,
+					Until:   until,
+					Limit:   e.cfg.Ingest.BackfillPageSize,
+				}
+				oldest := until
+				got := 0
+				for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, filter,
+					nostr.SubscriptionOptions{Label: "torii-backfill"}) {
+					if stored, _ := e.pub.save(ev.Event); stored {
+						total.Add(1)
+					}
+					if ev.CreatedAt < oldest {
+						oldest = ev.CreatedAt
+					}
+					got++
+				}
+				if got == 0 || oldest >= until {
+					return // relay has nothing older
+				}
+				until = oldest - 1
+			}
+		}(relayURL, batch)
+	}
+	wg.Wait()
+	if n := total.Load(); n > 0 {
+		e.log.Printf("ingest: backfill added %d historical events", n)
+	}
 }
 
 // buildRouting maps each write relay to the set of authors who publish there,

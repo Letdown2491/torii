@@ -49,10 +49,27 @@ type ResolvedMember struct {
 	Ingest bool
 }
 
-// Retention bounds storage growth (enforced in Phase 3).
+// Retention bounds storage growth via kind-tiered age windows plus a global cap.
+// Only regular kinds are age-pruned; replaceable/addressable kinds are naturally
+// bounded (one current version per coordinate) and always kept.
 type Retention struct {
-	DefaultDays int `toml:"default_days"`
-	GlobalMaxGB int `toml:"global_max_gb"`
+	DefaultDays       int             `toml:"default_days"`        // fallback window for regular kinds not in a tier
+	GlobalMaxGB       int             `toml:"global_max_gb"`       // 0 = no cap
+	GCIntervalMinutes int             `toml:"gc_interval_minutes"` // how often the prune job runs
+	Tiers             []RetentionTier `toml:"tiers"`
+}
+
+// RetentionTier assigns a retention window (in days) to a set of kinds.
+type RetentionTier struct {
+	Days  int   `toml:"days"`
+	Kinds []int `toml:"kinds"`
+}
+
+// defaultRetentionTiers: high-volume 30d, media 90d, long-form/regular 365d.
+var defaultRetentionTiers = []RetentionTier{
+	{Days: 30, Kinds: []int{1, 6, 16, 1111}},                // notes, reposts, comments
+	{Days: 90, Kinds: []int{20, 21, 22, 34235, 34236}},      // pictures, videos
+	{Days: 365, Kinds: []int{9802, 1337, 30023, 30818, 30402}}, // highlights, code, articles, wiki, classifieds
 }
 
 // Tor routes outbound source-relay connections through a SOCKS5 proxy (Phase 6).
@@ -80,6 +97,8 @@ type Ingest struct {
 	Kinds                []int `toml:"kinds"`                  // event kinds to aggregate; empty = DefaultIngestKinds
 	RefreshMinutes       int   `toml:"refresh_minutes"`        // follow-graph re-resolve interval
 	InitialLookbackHours int   `toml:"initial_lookback_hours"` // first-paint history window for live subs
+	BackfillPageSize     int   `toml:"backfill_page_size"`     // events per historical page, per relay
+	BackfillMaxPages     int   `toml:"backfill_max_pages"`     // max pages to walk back, per relay
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -110,10 +129,20 @@ func Default() *Config {
 			Name:        "torii",
 			Description: "private outbox aggregator (not a public relay)",
 		},
-		Retention: Retention{DefaultDays: 60, GlobalMaxGB: 10},
-		Tor:       Tor{Socks5: "127.0.0.1:9050"},
-		WoT:       WoT{MaxHops: 1},
-		Ingest:    Ingest{RefreshMinutes: 15, InitialLookbackHours: 6},
+		Retention: Retention{
+			DefaultDays:       90,
+			GlobalMaxGB:       10,
+			GCIntervalMinutes: 60,
+			Tiers:             defaultRetentionTiers,
+		},
+		Tor: Tor{Socks5: "127.0.0.1:9050"},
+		WoT: WoT{MaxHops: 1},
+		Ingest: Ingest{
+			RefreshMinutes:       15,
+			InitialLookbackHours: 6,
+			BackfillPageSize:     200,
+			BackfillMaxPages:     20,
+		},
 	}
 }
 
@@ -145,6 +174,24 @@ func (c *Config) resolve() error {
 	if c.Ingest.InitialLookbackHours <= 0 {
 		c.Ingest.InitialLookbackHours = 6
 	}
+	if c.Ingest.BackfillPageSize <= 0 {
+		c.Ingest.BackfillPageSize = 200
+	}
+	if c.Ingest.BackfillMaxPages <= 0 {
+		c.Ingest.BackfillMaxPages = 20
+	}
+	if c.Retention.DefaultDays <= 0 {
+		c.Retention.DefaultDays = 90
+	}
+	if c.Retention.GCIntervalMinutes <= 0 {
+		c.Retention.GCIntervalMinutes = 60
+	}
+	if c.Retention.GlobalMaxGB < 0 {
+		c.Retention.GlobalMaxGB = 0
+	}
+	if len(c.Retention.Tiers) == 0 {
+		c.Retention.Tiers = defaultRetentionTiers
+	}
 	seen := make(map[nostr.PubKey]bool, len(c.Members))
 	for _, m := range c.Members {
 		pk, err := parsePubKey(m.Pubkey)
@@ -166,6 +213,43 @@ func (c *Config) resolve() error {
 
 // MapSize returns the configured LMDB map size in bytes.
 func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }
+
+// RetentionWindows maps each regular ingest kind to its retention window in days.
+// Replaceable/addressable kinds are omitted (never age-pruned).
+func (c *Config) RetentionWindows() map[nostr.Kind]int {
+	m := make(map[nostr.Kind]int)
+	for _, t := range c.Retention.Tiers {
+		for _, k := range t.Kinds {
+			kk := nostr.Kind(k)
+			if kk.IsRegular() {
+				m[kk] = t.Days
+			}
+		}
+	}
+	for _, k := range c.Ingest.Kinds {
+		kk := nostr.Kind(k)
+		if kk.IsRegular() {
+			if _, ok := m[kk]; !ok {
+				m[kk] = c.Retention.DefaultDays
+			}
+		}
+	}
+	return m
+}
+
+// MaxRetentionDays is the largest configured window; backfill goes no deeper.
+func (c *Config) MaxRetentionDays() int {
+	max := c.Retention.DefaultDays
+	for _, t := range c.Retention.Tiers {
+		if t.Days > max {
+			max = t.Days
+		}
+	}
+	return max
+}
+
+// GlobalMaxBytes returns the global size cap in bytes (0 = uncapped).
+func (c *Config) GlobalMaxBytes() int64 { return int64(c.Retention.GlobalMaxGB) << 30 }
 
 // IngestKinds returns the configured ingest kinds as nostr.Kind values.
 func (c *Config) IngestKinds() []nostr.Kind {
