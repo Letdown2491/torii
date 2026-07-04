@@ -15,11 +15,30 @@ and it never advertises itself as a write target.
 - **LMDB** event store (`eventstore/lmdb`), negentropy-capable
 - Thin, dependency-light; server-rendered dashboard (no npm)
 
-## Build & run
+## Run with Docker (recommended)
+
+Brings up torii plus a Tor sidecar that provides both an outbound SOCKS5 proxy
+and an inbound `.onion` hidden service — no manual Tor setup.
+
+```sh
+# add your npub(s) to config.docker.toml first, then:
+docker compose up -d --build
+
+# your relay's onion address (reachable over Tor):
+docker compose exec tor cat /var/lib/tor/torii/hostname
+
+# dashboard (localhost): http://127.0.0.1:3334/
+```
+
+The dashboard and local clients reach it on `127.0.0.1:3334`; anyone you trust
+reaches it over the `.onion`. Add its URL to your client (e.g. Satori) — it's a
+plain nostr relay.
+
+## Run from source
 
 ```sh
 go build ./cmd/torii
-cp config.example.toml config.toml   # then edit
+cp config.example.toml config.toml   # then edit (add your npub as a member)
 ./torii -config config.toml
 ```
 
@@ -28,6 +47,11 @@ Check the NIP-11 document:
 ```sh
 curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 ```
+
+A bare-metal systemd unit is in `deploy/torii.service`. A future
+[Start9](https://start9.com) package fits naturally: StartOS provides Tor per
+service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
+`/healthz`), so the packaging is mostly a manifest.
 
 ## NIP compliance
 
@@ -52,14 +76,14 @@ Target advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`
 
 | Phase | Delivers |
 |------:|----------|
-| **0** | Scaffold, config, khatru + LMDB serving NIP-11 + landing page — **done ✓** |
-| 1 | NIP-42 AUTH + trusted-group allowlist (private read surface) |
-| 2 | Follow-graph resolver + live ingestion + replace-aware dedup |
-| 3 | Backfill (until-cursor) + retention/GC |
-| 4 | Relay profiler + seen-relays + NIP-66 source discovery + dashboard stub |
-| 5 | Negentropy (NIP-77) sync + NIP-67 completeness hints |
-| 6 | Tor in/out + write-mirror + ops |
-| 7 | Full operational dashboard + NIP-86 management API |
+| **0** | Scaffold, config, khatru + LMDB serving NIP-11 — **done ✓** |
+| **1** | NIP-42 AUTH + trusted-group allowlist — **done ✓** |
+| **2** | Follow-graph resolver + relay-grouped live ingestion + replace-aware dedup — **done ✓** |
+| **3** | Backfill (until-cursor) + kind-tiered retention/GC — **done ✓** |
+| **4** | Relay profiler + seen-relays + operational dashboard — **done ✓** |
+| **5** | Negentropy (NIP-77): serve to clients + gap-fill from sources — **done ✓** |
+| **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops — **done ✓** |
+| 7 | Dashboard polish + NIP-86 management API + NIP-67 completeness hints |
 | 8 | *(optional)* Web-of-Trust ingestion gating |
 | 9 | *(optional)* NIP-17/59 gift-wrapped DM inbox zone |
-| — | *(deferred)* NIP-50 full-text search over the local feed |
+| — | *(deferred)* NIP-50 full-text search; NIP-66 source discovery |

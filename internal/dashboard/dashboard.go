@@ -34,6 +34,17 @@ func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, dataDir
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/healthz", s.handleHealth)
+}
+
+// handleHealth is an unauthenticated liveness probe for Docker/Start9 health checks.
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("content-type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":   "ok",
+		"authors":  s.eng.AuthorCount(),
+		"ingested": s.eng.Ingested(),
+	})
 }
 
 func (s *Server) authorized(r *http.Request) bool {

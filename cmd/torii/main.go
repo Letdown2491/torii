@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,21 +15,45 @@ import (
 	"syscall"
 	"time"
 
+	"fiatjaf.com/nostr"
+
 	"torii/internal/config"
 	"torii/internal/dashboard"
 	"torii/internal/ingest"
 	"torii/internal/relay"
 	"torii/internal/retention"
 	"torii/internal/store"
+	"torii/internal/torx"
 )
 
 func main() {
 	configPath := flag.String("config", "config.toml", "path to the TOML config file")
+	verbose := flag.Bool("verbose", false, "keep the SDK's info-level logs (noisy)")
+	health := flag.Bool("health", false, "probe /healthz and exit 0/1 (for container healthchecks)")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+
+	// Health probe: hit /healthz over HTTP and exit, without touching the store
+	// (LMDB is single-writer — the running process holds it).
+	if *health {
+		os.Exit(healthProbe(cfg.ListenAddr))
+	}
+
+	// Quiet the SDK's per-event info spam unless asked for it.
+	if !*verbose {
+		nostr.InfoLogger.SetOutput(io.Discard)
+	}
+
+	// Route outbound source-relay connections (incl. .onion) through Tor.
+	if cfg.Tor.Enabled {
+		if err := torx.Enable(cfg.Tor.Socks5); err != nil {
+			log.Fatalf("tor: %v", err)
+		}
+		log.Printf("tor: outbound connections routed through SOCKS5 %s", cfg.Tor.Socks5)
 	}
 	if len(cfg.ResolvedMembers()) == 0 {
 		log.Printf("WARNING: no [[members]] configured — every read will be rejected " +
@@ -79,4 +105,25 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
+}
+
+// healthProbe GETs /healthz on the local listener and returns a process exit code.
+func healthProbe(listenAddr string) int {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	c := &http.Client{Timeout: 3 * time.Second}
+	resp, err := c.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
 }

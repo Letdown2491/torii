@@ -5,6 +5,7 @@ go 1.26.4
 require (
 	fiatjaf.com/nostr v0.0.0-20260701134336-94cc8043858a
 	github.com/BurntSushi/toml v1.6.0
+	golang.org/x/net v0.41.0
 )
 
 require (
@@ -46,7 +47,6 @@ require (
 	github.com/x448/float16 v0.8.4 // indirect
 	golang.org/x/crypto v0.39.0 // indirect
 	golang.org/x/exp v0.0.0-20250305212735-054e65f0b394 // indirect
-	golang.org/x/net v0.41.0 // indirect
 	golang.org/x/sync v0.15.0 // indirect
 	golang.org/x/sys v0.35.0 // indirect
 )

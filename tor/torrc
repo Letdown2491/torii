@@ -1,0 +1,11 @@
+# SOCKS5 proxy for torii's outbound source-relay connections (internal network only).
+SocksPort 0.0.0.0:9050
+
+# Inbound hidden service: publishes a .onion that maps to the torii relay.
+# Read the address after first start with:
+#   docker compose exec tor cat /var/lib/tor/torii/hostname
+HiddenServiceDir /var/lib/tor/torii
+HiddenServicePort 80 torii:3334
+
+# Keep logs quiet; we only need notices.
+Log notice stdout

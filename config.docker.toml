@@ -1,0 +1,24 @@
+# torii config for the Docker/compose deployment.
+# Bind inside the container; the compose file decides what's exposed to the host.
+listen_addr = "0.0.0.0:3334"
+data_dir = "/data"
+service_url = ""          # set to "ws://<your-onion>.onion" once you know it (optional)
+max_query_limit = 500
+map_size_gb = 10
+
+[relay_info]
+name = "torii"
+description = "private outbox aggregator (not a public relay)"
+
+# Add your trusted npub(s). At least your own, or reads are rejected.
+# [[members]]
+# pubkey = "npub1youraccount..."
+
+[tor]
+# Route outbound source-relay connections (incl. .onion) through the tor sidecar.
+enabled = true
+socks5 = "tor:9050"
+
+[dashboard]
+# No token needed if you only publish the host port on 127.0.0.1 (see compose).
+# token = "choose-a-long-random-string"

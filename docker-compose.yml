@@ -1,0 +1,28 @@
+services:
+  tor:
+    build: ./tor
+    restart: unless-stopped
+    volumes:
+      - tor-data:/var/lib/tor
+    networks: [torii-net]
+
+  torii:
+    build: .
+    restart: unless-stopped
+    depends_on: [tor]
+    # Publish the dashboard + local client access to localhost only. Remove this
+    # block to be reachable exclusively over the .onion (fully private).
+    ports:
+      - "127.0.0.1:3334:3334"
+    volumes:
+      - torii-data:/data
+      # Your edited config (members, etc.). Remove to use the image's baked config.
+      - ./config.docker.toml:/etc/torii/config.toml:ro
+    networks: [torii-net]
+
+volumes:
+  tor-data:
+  torii-data:
+
+networks:
+  torii-net:
