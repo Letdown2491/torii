@@ -327,6 +327,10 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 		Add(-time.Duration(e.conf().Ingest.InitialLookbackHours) * time.Hour).Unix())
 	kinds := e.conf().IngestKinds()
 
+	// Start a new profiler generation so the fleet reflects this routing, not
+	// relays left over from previous (possibly different) resolutions.
+	e.prof.StartGeneration()
+
 	// One subscription per relay per author-chunk. Batching authors avoids a REQ
 	// storm, but too many authors in one query gets capped-thin by the relay's
 	// per-response limit — so split large batches into chunks.

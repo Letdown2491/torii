@@ -17,6 +17,7 @@ type RelayStat struct {
 	LastEventAt time.Time
 	EOSEMillis  int64 // first-EOSE latency
 	eosed       bool
+	gen         int // routing generation this relay belongs to
 
 	NegChecked   bool  // a negentropy reconcile has been attempted
 	NegSupported bool  // relay speaks NIP-77
@@ -29,13 +30,25 @@ func (s RelayStat) DeadWeight() bool {
 	return s.Authors > 0 && s.Events == 0 && time.Since(s.SubbedAt) > 20*time.Second
 }
 
-// Profiler accumulates per-relay stats across the ingestion lifetime.
+// Profiler tracks per-relay stats for the current routing generation. A relay is
+// only counted while it's part of the live routing (its gen matches the current
+// one), so the fleet reflects the actual current fan-out, not every relay ever
+// touched.
 type Profiler struct {
 	mu     sync.Mutex
 	relays map[string]*RelayStat
+	gen    int
 }
 
 func New() *Profiler { return &Profiler{relays: make(map[string]*RelayStat)} }
+
+// StartGeneration marks the beginning of a new routing table; relays not
+// re-subscribed under it stop counting toward the fleet.
+func (p *Profiler) StartGeneration() {
+	p.mu.Lock()
+	p.gen++
+	p.mu.Unlock()
+}
 
 func (p *Profiler) OnSubscribe(url string, authors int) {
 	p.mu.Lock()
@@ -48,6 +61,7 @@ func (p *Profiler) OnSubscribe(url string, authors int) {
 	s.Authors = authors
 	s.SubbedAt = time.Now()
 	s.eosed = false
+	s.gen = p.gen
 }
 
 func (p *Profiler) OnEvent(url string) {
@@ -91,7 +105,9 @@ func (p *Profiler) Snapshot() []RelayStat {
 	defer p.mu.Unlock()
 	out := make([]RelayStat, 0, len(p.relays))
 	for _, s := range p.relays {
-		out = append(out, *s)
+		if s.gen == p.gen {
+			out = append(out, *s)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Events > out[j].Events })
 	return out
@@ -103,6 +119,9 @@ func (p *Profiler) Totals() (relays, productive, dead int, events int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, s := range p.relays {
+		if s.gen != p.gen {
+			continue
+		}
 		relays++
 		events += s.Events
 		if s.Events > 0 {
