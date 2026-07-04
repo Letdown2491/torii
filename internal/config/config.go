@@ -23,6 +23,8 @@ type Config struct {
 	Retention Retention `toml:"retention"`
 	Tor       Tor       `toml:"tor"`
 	WoT       WoT       `toml:"wot"`
+	Discovery Discovery `toml:"discovery"`
+	Ingest    Ingest    `toml:"ingest"`
 
 	members []ResolvedMember // resolved from Members during Load
 }
@@ -65,6 +67,37 @@ type WoT struct {
 	MaxHops int  `toml:"max_hops"`
 }
 
+// Discovery overrides the "phone book" relays used to look up kind:0/3/10002
+// (profiles, follow lists, relay lists). Empty = use the SDK's sensible defaults.
+// These are only consulted to discover where authors publish; feed events are
+// ingested from each author's own write relays, not from these.
+type Discovery struct {
+	Relays []string `toml:"relays"`
+}
+
+// Ingest controls what the aggregator pulls and how often it re-resolves the graph.
+type Ingest struct {
+	Kinds          []int `toml:"kinds"`           // event kinds to aggregate; empty = DefaultIngestKinds
+	RefreshMinutes int   `toml:"refresh_minutes"` // follow-graph re-resolve interval
+}
+
+// DefaultIngestKinds is the "content feed" set: infrastructure kinds
+// (profiles, follow lists, relay lists) plus browsable content. Reactions and
+// zaps are intentionally excluded by default; add them to [ingest].kinds to opt in.
+var DefaultIngestKinds = []int{
+	0, 3, 10002, // infra: profiles, follow lists, relay lists
+	1,                    // short text notes
+	6, 16,                // reposts / generic reposts
+	1111,                 // comments
+	20,                   // pictures
+	21, 22, 34235, 34236, // videos (incl. addressable)
+	9802,  // highlights
+	1337,  // code snippets
+	30023, // long-form articles
+	30818, // wiki
+	30402, // classifieds
+}
+
 // Default returns a Config with sane defaults for a private, single-box relay.
 func Default() *Config {
 	return &Config{
@@ -79,6 +112,7 @@ func Default() *Config {
 		Retention: Retention{DefaultDays: 60, GlobalMaxGB: 10},
 		Tor:       Tor{Socks5: "127.0.0.1:9050"},
 		WoT:       WoT{MaxHops: 1},
+		Ingest:    Ingest{RefreshMinutes: 15},
 	}
 }
 
@@ -101,6 +135,12 @@ func (c *Config) resolve() error {
 	if c.MapSizeGB <= 0 {
 		c.MapSizeGB = 10
 	}
+	if len(c.Ingest.Kinds) == 0 {
+		c.Ingest.Kinds = append([]int(nil), DefaultIngestKinds...)
+	}
+	if c.Ingest.RefreshMinutes <= 0 {
+		c.Ingest.RefreshMinutes = 15
+	}
 	seen := make(map[nostr.PubKey]bool, len(c.Members))
 	for _, m := range c.Members {
 		pk, err := parsePubKey(m.Pubkey)
@@ -122,6 +162,15 @@ func (c *Config) resolve() error {
 
 // MapSize returns the configured LMDB map size in bytes.
 func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }
+
+// IngestKinds returns the configured ingest kinds as nostr.Kind values.
+func (c *Config) IngestKinds() []nostr.Kind {
+	ks := make([]nostr.Kind, len(c.Ingest.Kinds))
+	for i, k := range c.Ingest.Kinds {
+		ks[i] = nostr.Kind(k)
+	}
+	return ks
+}
 
 // ResolvedMembers returns the decoded member list.
 func (c *Config) ResolvedMembers() []ResolvedMember { return c.members }

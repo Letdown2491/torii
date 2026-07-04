@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"torii/internal/config"
+	"torii/internal/ingest"
 	"torii/internal/relay"
 	"torii/internal/store"
 )
@@ -50,11 +51,18 @@ func main() {
 		}
 	}()
 
+	// Start outbox ingestion of the aggregated follow graph.
+	ingestCtx, stopIngest := context.WithCancel(context.Background())
+	eng := ingest.New(cfg, rl, db, log.Default())
+	go eng.Run(ingestCtx)
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 
 	log.Println("shutting down...")
+	stopIngest()
+	eng.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
