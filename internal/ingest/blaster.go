@@ -62,13 +62,27 @@ func (e *Engine) blastable(evt nostr.Event) bool {
 	return true
 }
 
+const maxBlastRecipients = 8 // cap tagged inboxes notified per event, to bound fan-out
+
+// notifyKind reports whether an event's p-tags mean "notify this person" — i.e.
+// it should also reach each tagged user's inbox (read) relays, per the outbox
+// model's publish rule. Kinds like 3 (follow list) and 0/10002 also carry p-tags
+// but must NOT be routed to those people's inboxes.
+func notifyKind(k nostr.Kind) bool {
+	switch k {
+	case 1, 1111, 6, 16, 7, 9802: // notes/replies, comments, reposts, reactions, highlights
+		return true
+	}
+	return false
+}
+
 func (e *Engine) blast(evt nostr.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	relays := e.blastTargets(ctx, evt.PubKey)
+	relays := e.blastTargets(ctx, evt)
 	if len(relays) == 0 {
-		e.log.Printf("outbox: no write relays for %s — not blasting %s (kind %d)",
+		e.log.Printf("outbox: no relays for %s — not blasting %s (kind %d)",
 			evt.PubKey.Hex()[:8], evt.ID.Hex()[:8], evt.Kind)
 		return
 	}
@@ -82,7 +96,7 @@ func (e *Engine) blast(evt nostr.Event) {
 	}
 
 	e.recordBlast(evt, ok, failed)
-	e.log.Printf("outbox: blasted %s (kind %d) to %d/%d write relays",
+	e.log.Printf("outbox: blasted %s (kind %d) to %d/%d relays",
 		evt.ID.Hex()[:8], evt.Kind, len(ok), len(ok)+len(failed))
 }
 
@@ -98,12 +112,60 @@ func (e *Engine) publishAll(ctx context.Context, urls []string, evt nostr.Event)
 	return ok, failed
 }
 
-// blastTargets returns the author's *declared* NIP-65 write relays — parsed from
-// their kind:10002 — minus torii itself. We deliberately use the literal list,
-// not sys.FetchOutboxRelays (which returns hint-ranked relays augmented with
-// where torii has *seen* the author's events): an outbox relay should publish
-// exactly where the author chose, not to relays they never listed.
-func (e *Engine) blastTargets(ctx context.Context, pk nostr.PubKey) []string {
+// blastTargets returns where a member's event should be published, per the outbox
+// model's rule: the author's own write relays (their outbox) always, plus — for
+// events that tag people (replies, mentions, reactions, reposts) — each tagged
+// recipient's inbox (read) relays, so the note actually reaches their inbox and
+// not just wherever the author happens to publish.
+func (e *Engine) blastTargets(ctx context.Context, evt nostr.Event) []string {
+	self := e.conf().ServiceURL
+	selfHost := strings.TrimPrefix(strings.TrimPrefix(self, "wss://"), "ws://")
+	seen := map[string]bool{}
+	var out []string
+	add := func(urls []string) {
+		for _, r := range urls {
+			n := nostr.NormalizeURL(r)
+			if n == "" || seen[n] {
+				continue
+			}
+			if selfHost != "" && strings.Contains(n, selfHost) {
+				continue // don't re-publish to ourselves
+			}
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+
+	// 1. the author's declared outbox (their write relays).
+	add(e.declaredWriteRelays(ctx, evt.PubKey))
+
+	// 2. for a note that tags people, each tagged recipient's inbox (read) relays.
+	if notifyKind(evt.Kind) {
+		p := map[nostr.PubKey]bool{evt.PubKey: true}
+		n := 0
+		for t := range evt.Tags.FindAll("p") {
+			if len(t) < 2 {
+				continue
+			}
+			pk, err := nostr.PubKeyFromHex(t[1])
+			if err != nil || p[pk] {
+				continue
+			}
+			p[pk] = true
+			add(e.sys.FetchInboxRelays(ctx, pk, 4))
+			if n++; n >= maxBlastRecipients {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// declaredWriteRelays returns the author's literal NIP-65 write relays (from their
+// kind:10002), not the SDK's hint-augmented set — an outbox relay should publish
+// exactly where the author chose. Falls back to outbox resolution if we have no
+// kind:10002 for them yet.
+func (e *Engine) declaredWriteRelays(ctx context.Context, pk nostr.PubKey) []string {
 	var write []string
 	for evt := range e.store.QueryEvents(nostr.Filter{
 		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10002}, Limit: 1,
@@ -111,19 +173,9 @@ func (e *Engine) blastTargets(ctx context.Context, pk nostr.PubKey) []string {
 		_, write = nip65.ParseRelayList(evt)
 	}
 	if len(write) == 0 {
-		// No kind:10002 in the store yet — fall back to resolving the outbox.
 		write = e.sys.FetchOutboxRelays(ctx, pk, 10)
 	}
-
-	self := e.conf().ServiceURL
-	out := make([]string, 0, len(write))
-	for _, r := range write {
-		if self != "" && strings.Contains(r, strings.TrimPrefix(strings.TrimPrefix(self, "wss://"), "ws://")) {
-			continue // don't re-publish to ourselves
-		}
-		out = append(out, r)
-	}
-	return out
+	return write
 }
 
 func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {

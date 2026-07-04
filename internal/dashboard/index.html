@@ -197,8 +197,12 @@
   .panefoot .savenote{margin-right:auto}
   .relayrow{display:flex;align-items:center;gap:.7rem;padding:.5rem .6rem;border:1px solid var(--hair);border-radius:8px;margin-bottom:.45rem;font-size:12px}
   .relayrow .rurl{flex:1;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
-  .rtog{display:flex;align-items:center;gap:.3rem;color:var(--dim);font-size:11px;cursor:pointer;user-select:none;flex:none}
-  .relayrow .rrm{color:var(--faint);cursor:pointer;background:none;border:none;font-size:14px;flex:none}
+  .rtog{display:flex;align-items:center;justify-content:center;cursor:pointer;user-select:none;flex:none;width:52px}
+  .relayrow .rrm{color:var(--faint);cursor:pointer;background:none;border:none;font-size:14px;flex:none;width:16px}
+  .relayhead{display:flex;align-items:center;gap:.7rem;padding:0 .6rem .3rem;font-family:var(--sans);font-size:9.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--dim)}
+  .relayhead .rcol{width:52px;text-align:center;flex:none}
+  .relayhead .rsp{width:16px;flex:none}
+  .relayhead .rurl{flex:1}
   .relayrow .rrm:hover{color:var(--shu)}
   @media (max-width:640px){.setmain{flex-direction:column;padding-bottom:0}.settabs{width:auto;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--hair);padding:.5rem 0}.setpanes{padding:1.2rem 0}}
   .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
@@ -318,8 +322,9 @@
     </nav>
     <div class="setpanes">
       <section class="setpane" data-pane="relays">
-        <h3 class="paneh">Your relays <span class="sub">NIP-65 · where you publish and receive</span></h3>
-        <p class="cap">torii is the source of truth for your relay list. <b>Read</b> relays are where people reach you; <b>write</b> relays are where torii publishes your notes. Saving signs a new list with your key and publishes it to your write relays + indexers.</p>
+        <h3 class="paneh">Your relays <span class="sub">NIP-65 · your inbox &amp; outbox</span></h3>
+        <p class="cap"><b>Outbox</b> (write) — where torii publishes your notes and where your followers read you. <b>Inbox</b> (read) — where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
+        <div class="relayhead"><span class="rurl">relay</span><span class="rcol">outbox</span><span class="rcol">inbox</span><span class="rsp"></span></div>
         <div id="relaylist"></div>
         <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
@@ -599,7 +604,7 @@ TABLOADERS.aggregator=async function(){
 };
 
 // ---- relays tab (NIP-65 editor) ----
-function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog"><input type="checkbox" class="rread"${read?' checked':''}> read</label><label class="rtog"><input type="checkbox" class="rwrite"${write?' checked':''}> write</label><button class="rrm" title="remove">✕</button></div>`;}
+function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox — torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox — people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
 TABLOADERS.relays=async function(){
   let list; try{ const r=await fetch('/api/relays'); if(!r.ok){ if(r.status===401)showLogin(); return; } list=await r.json(); }catch(e){ return; }
   $('relaylist').innerHTML=(list&&list.length)?list.map(r=>relayRow(r.url,r.read,r.write)).join(''):'<p class="hint">No relays yet — add your first below.</p>';
