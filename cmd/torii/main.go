@@ -60,7 +60,7 @@ func main() {
 			"as unauthorized. Add at least your own npub to config.")
 	}
 
-	db, err := store.OpenLMDB(filepath.Join(cfg.DataDir, "events"), cfg.MapSize())
+	db, err := store.OpenHandle(filepath.Join(cfg.DataDir, "events"), cfg.MapSize(), log.Default())
 	if err != nil {
 		log.Fatalf("store: %v", err)
 	}
@@ -130,6 +130,21 @@ func main() {
 
 	go eng.Run(ingestCtx)
 	go gc.Run(ingestCtx, time.Duration(cfg.Retention.GCIntervalMinutes)*time.Minute)
+
+	// Reclaim dead LMDB pages without a restart: periodically compact the store
+	// in place when it has bloated past its live size (a no-op below the floor).
+	go func() {
+		t := time.NewTicker(6 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ingestCtx.Done():
+				return
+			case <-t.C:
+				db.MaybeCompact(log.Default())
+			}
+		}
+	}()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
