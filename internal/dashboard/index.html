@@ -200,6 +200,22 @@
   @media (max-width:640px){.setmain{flex-direction:column;padding-bottom:0}.settabs{width:auto;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--hair);padding:.5rem 0}.setpanes{padding:1.2rem 0}}
   .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
   .btn.p{background:var(--shu);border-color:var(--shu);color:#fff}
+  .toptabs{display:flex;gap:.15rem;margin-left:1.3rem}
+  .toptab{background:none;border:none;border-radius:8px;padding:.42rem .85rem;font-family:var(--sans);font-size:13px;color:var(--dim);cursor:pointer}
+  .toptab:hover{color:var(--ink-2)}
+  .toptab.active{color:var(--ink);background:var(--panel);font-weight:500}
+  .ident{margin-left:auto}
+  .toppane[hidden]{display:none}
+  .n11{display:flex;flex-direction:column;gap:.55rem;font-size:12px}
+  .n11 .row{display:flex;gap:.7rem;align-items:baseline}
+  .n11 .k{color:var(--dim);flex:none;width:82px;font-family:var(--sans);font-size:10.5px;letter-spacing:.04em;text-transform:uppercase}
+  .n11 .v{color:var(--ink-2);word-break:break-word}
+  .n11 .v.mono{font-family:var(--mono);font-size:11px}
+  .addrlist{display:flex;flex-direction:column;gap:.7rem}
+  .addrline{display:flex;align-items:center;gap:.6rem;font-size:12px}
+  .addrline .k{color:var(--dim);width:48px;flex:none;font-family:var(--sans);font-size:10.5px;letter-spacing:.04em;text-transform:uppercase}
+  .addrline .v{font-family:var(--mono);color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+  .addrline .cp{flex:none;padding:.25rem .55rem;font-size:11px}
 </style>
 </head>
 <body>
@@ -207,18 +223,15 @@
   <header>
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
     <div class="brand"><b>torii</b><span>private outbox aggregator</span></div>
-    <div class="addr" id="addr">
-      <button class="iconbtn" id="addrbtn" title="Copy relay address" aria-haspopup="true" aria-expanded="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
-      <div class="addrmenu" id="addrmenu" hidden>
-        <button class="idopt" id="copy_local">Copy local address</button>
-        <button class="idopt" id="copy_onion">Copy onion address</button>
-      </div>
-    </div>
+    <nav class="toptabs" id="toptabs" hidden>
+      <button class="toptab active" data-top="overview">Overview</button>
+      <button class="toptab" data-top="activity">Activity</button>
+      <button class="toptab" data-top="settings" id="toptab-settings" hidden>Settings</button>
+    </nav>
     <div class="ident" id="ident" hidden>
       <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
       <div class="idmenu" id="idmenu" hidden>
         <div class="idhead"><b id="idname">—</b><span class="idnpub" id="idnpub"></span></div>
-        <button class="idopt" id="opt_settings" hidden>Settings</button>
         <button class="idopt" id="opt_logout">Log out</button>
       </div>
     </div>
@@ -229,6 +242,20 @@
     <button class="btn p" id="emptycta">Open Settings</button>
   </div>
 
+  <section class="toppane" id="pane-overview">
+    <section class="rail" id="orail"></section>
+    <div class="block ing" style="margin:0 0 2.2rem">
+      <h3>Ingestion <span class="sub">last 30 min</span></h3>
+      <div class="ingnow"><span class="v ingnow-v">0</span><span class="u">events/min · peak <b class="ingnow-peak">0</b></span></div>
+      <div class="spark"></div>
+    </div>
+    <div class="grid2">
+      <div class="block"><h3>Relay <span class="sub">NIP-11</span></h3><div class="n11" id="nip11"><span class="hint">loading…</span></div></div>
+      <div class="block"><h3>Addresses <span class="sub">point your client here</span></h3><div class="addrlist" id="addresses"></div></div>
+    </div>
+  </section>
+
+  <section class="toppane" id="pane-activity" hidden>
   <section class="rail" id="rail"></section>
 
   <div class="grid2">
@@ -242,8 +269,8 @@
     </div>
     <div class="block ing">
       <h3>Ingestion <span class="sub">last 30 min</span></h3>
-      <div class="ingnow"><span class="v" id="ingnow">0</span><span class="u">events/min · peak <b id="ingpeak">0</b></span></div>
-      <div class="spark" id="spark"></div>
+      <div class="ingnow"><span class="v ingnow-v">0</span><span class="u">events/min · peak <b class="ingnow-peak">0</b></span></div>
+      <div class="spark"></div>
     </div>
   </div>
 
@@ -266,6 +293,7 @@
   <h2>Stored by kind <span class="sub" id="kindtotal"></span></h2>
   <div class="kbar" id="kbar"></div>
   <div class="kchips" id="kchips"></div>
+  </section>
 
   <footer>
     <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
@@ -377,14 +405,11 @@ async function tick(){
     d=await r.json();
   }catch(e){ return; }
   lastD=d; lastSync=Date.now(); $('avatar').classList.remove('stale');
-  localAddr='ws://'+location.host;
-  onionAddr=d.onion?'ws://'+d.onion:'';
-  $('copy_onion').hidden=!onionAddr;
   $('empty').hidden = d.members>0 || d.authors>0;
-  renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
+  renderOverview(d); renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
 }
-let localAddr='ws://'+location.host,onionAddr='';
-function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='Copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
+function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
+$('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
 // A header dropdown: toggle on button click, close on any outside click.
 function makeDropdown(btnId,menuId){
   const menu=$(menuId),btn=$(btnId);
@@ -393,9 +418,13 @@ function makeDropdown(btnId,menuId){
   document.addEventListener('click',()=>{ if(!menu.hidden) toggle(false); });
   return toggle;
 }
-makeDropdown('addrbtn','addrmenu');
-$('copy_local').onclick=e=>{ e.stopPropagation(); copyAddr($('copy_local'),localAddr); };
-$('copy_onion').onclick=e=>{ e.stopPropagation(); copyAddr($('copy_onion'),onionAddr); };
+// top-level tabs (Overview / Activity / Settings)
+function showTop(name){
+  if(name==='settings'){ openSettings(); return; }
+  document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
+  document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
+}
+document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
 $('emptycta').onclick=()=>openSettings();
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
@@ -424,7 +453,8 @@ function renderSpark(d){
   // read more honestly than a line — and one tall bar looks intentional, not broken.
   const s=d.series&&d.series.length?d.series:[0];
   const mx=Math.max(1,...s),now=s[s.length-1]||0,peak=Math.max(0,...s);
-  $('ingnow').textContent=fmt(now);$('ingpeak').textContent=fmt(peak);
+  document.querySelectorAll('.ingnow-v').forEach(el=>el.textContent=fmt(now));
+  document.querySelectorAll('.ingnow-peak').forEach(el=>el.textContent=fmt(peak));
   const w=1000,h=100,pad=6,n=s.length,slot=(w-2*pad)/n,bw=Math.max(1,slot-3);
   let bars='';
   s.forEach((v,i)=>{
@@ -432,7 +462,31 @@ function renderSpark(d){
     const x=pad+i*slot+(slot-bw)/2,y=h-pad-bh,cur=i===n-1;
     if(bh>0)bars+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="var(--shu)" opacity="${cur?1:.5}"/>`;
   });
-  $('spark').innerHTML=`<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><line x1="${pad}" y1="${h-pad}" x2="${w-pad}" y2="${h-pad}" stroke="var(--hair)" stroke-width="1" vector-effect="non-scaling-stroke"/>${bars}</svg>`;
+  const svg=`<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><line x1="${pad}" y1="${h-pad}" x2="${w-pad}" y2="${h-pad}" stroke="var(--hair)" stroke-width="1" vector-effect="non-scaling-stroke"/>${bars}</svg>`;
+  document.querySelectorAll('.spark').forEach(el=>el.innerHTML=svg);
+}
+// ---- overview pane ----
+function renderOverview(d){
+  $('orail').innerHTML=[
+    ['events stored',fmt(d.stored),true],['authors',fmt(d.authors),false],
+    ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'—',false],
+    ['db size',bytes(d.dbBytes),false]
+  ].map(([l,v,k])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl">${l}</div></div>`).join('');
+  const rows=[['local','ws://'+location.host]];
+  if(d.onion) rows.push(['onion','ws://'+d.onion]);
+  $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(v)}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
+}
+async function fetchNip11(){
+  let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
+  const lim=n.limitation||{};
+  const rows=[
+    ['name',n.name||'torii'],['about',n.description||''],
+    ['software',((n.software||'torii')+' '+(n.version||'')).trim()],
+    ['nips',(n.supported_nips||[]).join(', ')],
+    ['access',(lim.auth_required?'auth required':'open')+(lim.restricted_writes?' · restricted writes':'')],
+    ['contact',n.contact||'']
+  ].filter(([,v])=>v&&(''+v).trim());
+  $('nip11').innerHTML=rows.map(([k,v])=>`<div class="row"><span class="k">${k}</span><span class="v${k==='nips'||k==='contact'?' mono':''}">${esc(v)}</span></div>`).join('');
 }
 function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);
@@ -459,21 +513,22 @@ function showLogin(setup){
   $('signin').hidden=s; $('signinfine').hidden=s; $('setupmsg').hidden=!s;
   $('loginsub').textContent=s?'No members are configured yet.':'This relay is private. Sign in with your nostr key to continue.';
 }
-function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } }
+function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); }
 function applyIdentity(r,pubkey){
   role=r; myPub=pubkey||null;
   $('ownerctl').hidden = r!=='owner';
   const id=$('ident');
   if((r==='owner'||r==='member') && pubkey){
     id.hidden=false;
-    $('opt_settings').hidden = r!=='owner';
+    $('toptabs').hidden=false;
+    $('toptab-settings').hidden = r!=='owner';
     const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
     $('avfb').style.background='hsl('+hue+' 50% 42%)';
     $('avfb').textContent=pubkey.slice(0,2).toUpperCase();
     $('avfb').hidden=false; $('avimg').hidden=true;
     $('idname').textContent=(r==='owner'?'Owner':'Member · read-only');
     $('idnpub').textContent=pubkey.slice(0,8)+'…'+pubkey.slice(-4);
-  } else { id.hidden=true; }
+  } else { id.hidden=true; $('toptabs').hidden=true; }
 }
 async function loadProfile(){
   if(!myPub) return;
@@ -506,7 +561,6 @@ async function signIn(){
 async function signOut(){ try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
-$('opt_settings').onclick=()=>{ toggleMenu(false); openSettings(); };
 $('opt_logout').onclick=signOut;
 $('signin').onclick=signIn;
 $('signout').onclick=signOut;
