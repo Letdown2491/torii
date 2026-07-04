@@ -38,6 +38,12 @@ type Engine struct {
 	genCancel context.CancelFunc
 	runCtx    context.Context
 
+	// follows maps each member to the set of pubkeys they follow (plus themselves).
+	// It backs per-member read isolation: a member may only read events by accounts
+	// they follow, their own posts, and events that tag them. Rebuilt every resolve.
+	followMu sync.RWMutex
+	follows  map[nostr.PubKey]map[nostr.PubKey]struct{}
+
 	ingested atomic.Uint64
 
 	seriesMu sync.Mutex
@@ -346,18 +352,39 @@ func (e *Engine) prefetchRelayLists(ctx context.Context, authors []nostr.PubKey)
 	e.log.Printf("ingest: prefetched %d relay-list/profile events for outbox routing", n)
 }
 
-// resolveAuthors is the union of each ingesting member and their follows.
+// resolveAuthors is the union of each ingesting member and their follows. As a
+// side effect it rebuilds the per-member follow sets that back read isolation:
+// every member's follow list is fetched (cheap — one kind:3 each) so their reads
+// can be scoped, but only *ingesting* members' follows feed the ingestion union.
 func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
-	set := make(map[nostr.PubKey]struct{})
-	for _, member := range e.conf().IngestPubkeys() {
-		set[member] = struct{}{} // include the member's own posts
+	ingesting := make(map[nostr.PubKey]bool)
+	for _, m := range e.conf().IngestPubkeys() {
+		ingesting[m] = true
+	}
+
+	union := make(map[nostr.PubKey]struct{})
+	perMember := make(map[nostr.PubKey]map[nostr.PubKey]struct{})
+	for _, member := range memberPubkeys(e.conf()) {
+		fs := map[nostr.PubKey]struct{}{member: {}} // a member always sees their own posts
 		fl := e.sys.FetchFollowList(ctx, member)
 		for _, item := range fl.Items {
-			set[item.Pubkey] = struct{}{}
+			fs[item.Pubkey] = struct{}{}
+			if ingesting[member] {
+				union[item.Pubkey] = struct{}{}
+			}
+		}
+		perMember[member] = fs
+		if ingesting[member] {
+			union[member] = struct{}{}
 		}
 	}
-	out := make([]nostr.PubKey, 0, len(set))
-	for pk := range set {
+
+	e.followMu.Lock()
+	e.follows = perMember
+	e.followMu.Unlock()
+
+	out := make([]nostr.PubKey, 0, len(union))
+	for pk := range union {
 		out = append(out, pk)
 	}
 	return out

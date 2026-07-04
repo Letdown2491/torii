@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"iter"
 	"log"
 	"net"
 	"net/http"
@@ -89,6 +90,25 @@ func main() {
 				eng.Blast(evt)
 			}
 			return reject, msg
+		}
+	}
+
+	// Per-member read isolation: scope every REQ/NEG query to the events the
+	// authenticated member is entitled to see — their own posts, their follows'
+	// posts, and events that tag them. Members share one store but never read
+	// each other's feed or inbox. Internal lookups (deletion/expiration) bypass;
+	// an unauthenticated query (should be blocked by readGate already) yields
+	// nothing rather than the whole store.
+	if inner := rl.QueryStored; inner != nil {
+		rl.QueryStored = func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+			if khatru.IsInternalCall(ctx) {
+				return inner(ctx, filter)
+			}
+			who, ok := khatru.GetAuthed(ctx)
+			if !ok {
+				return func(yield func(nostr.Event) bool) {}
+			}
+			return eng.ScopeRead(ctx, who, filter, inner)
 		}
 	}
 

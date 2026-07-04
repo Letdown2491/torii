@@ -1,0 +1,93 @@
+package ingest
+
+import (
+	"context"
+	"iter"
+	"testing"
+
+	"fiatjaf.com/nostr"
+)
+
+func TestEntitled(t *testing.T) {
+	me, friend, stranger := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	e := engineWithMember(t, me.Public())
+	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
+		me.Public(): {me.Public(): {}, friend.Public(): {}},
+	}
+
+	pTag := func(pk nostr.PubKey) nostr.Event {
+		return nostr.Event{PubKey: stranger.Public(), Kind: 1,
+			Tags: nostr.Tags{{"p", pk.Hex()}}}
+	}
+	cases := []struct {
+		name string
+		evt  nostr.Event
+		want bool
+	}{
+		{"own post", nostr.Event{PubKey: me.Public(), Kind: 1}, true},
+		{"followed author", nostr.Event{PubKey: friend.Public(), Kind: 1}, true},
+		{"stranger", nostr.Event{PubKey: stranger.Public(), Kind: 1}, false},
+		{"stranger reply tagging me (inbox)", pTag(me.Public()), true},
+		{"stranger tagging someone else", pTag(friend.Public()), false},
+	}
+	for _, c := range cases {
+		if got := e.entitled(me.Public(), &c.evt); got != c.want {
+			t.Errorf("%s: entitled = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	// A member with no resolved follow set still sees their own posts + inbox.
+	if !e.entitled(friend.Public(), &nostr.Event{PubKey: friend.Public(), Kind: 1}) {
+		t.Error("unknown member should still see their own post")
+	}
+	if e.entitled(friend.Public(), &nostr.Event{PubKey: me.Public(), Kind: 1}) {
+		t.Error("unknown member must not see another member's post")
+	}
+}
+
+func TestScopeReadFiltersAndPassesById(t *testing.T) {
+	me, friend, stranger := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	e := engineWithMember(t, me.Public())
+	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
+		me.Public(): {me.Public(): {}, friend.Public(): {}},
+	}
+
+	all := []nostr.Event{
+		{PubKey: friend.Public(), Kind: 1},  // entitled (followed)
+		{PubKey: stranger.Public(), Kind: 1}, // not entitled
+		{PubKey: me.Public(), Kind: 1},       // entitled (own)
+	}
+	source := func(_ context.Context, _ nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			for _, ev := range all {
+				if !yield(ev) {
+					return
+				}
+			}
+		}
+	}
+
+	// A normal query drops the stranger's event.
+	var got []nostr.Event
+	for ev := range e.ScopeRead(context.Background(), me.Public(), nostr.Filter{Kinds: []nostr.Kind{1}}, source) {
+		got = append(got, ev)
+	}
+	if len(got) != 2 {
+		t.Fatalf("scoped query returned %d events, want 2 (stranger filtered)", len(got))
+	}
+	for _, ev := range got {
+		if ev.PubKey == stranger.Public() {
+			t.Error("stranger's event leaked through scoping")
+		}
+	}
+
+	// A by-id query passes through untouched (thread/quote hydration).
+	var byID []nostr.Event
+	f := nostr.Filter{IDs: []nostr.ID{{0x01}}}
+	for ev := range e.ScopeRead(context.Background(), me.Public(), f, source) {
+		byID = append(byID, ev)
+	}
+	if len(byID) != len(all) {
+		t.Fatalf("by-id query returned %d, want %d (must bypass scoping)", len(byID), len(all))
+	}
+}
