@@ -84,9 +84,15 @@
   button.act:focus-visible{outline:2px solid var(--shu);outline-offset:2px}
   button.act .g{color:var(--shu-ink);font-size:13px}
   .tblwrap{overflow-x:auto}
-  table{border-collapse:collapse;width:100%;font-size:12px;min-width:620px}
-  th,td{text-align:left;padding:.58rem .3rem;white-space:nowrap}
+  table{border-collapse:collapse;width:100%;font-size:12px;table-layout:fixed;min-width:480px}
+  th,td{text-align:left;padding:.58rem .3rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   th:first-child,td:first-child{padding-left:.1rem}
+  th:nth-child(2),td:nth-child(2){width:70px}
+  th:nth-child(3),td:nth-child(3){width:82px}
+  th:nth-child(4),td:nth-child(4){width:74px}
+  th:nth-child(5),td:nth-child(5){width:56px}
+  th:nth-child(6),td:nth-child(6){width:64px}
+  th:nth-child(7),td:nth-child(7){width:62px}
   thead th{color:var(--dim);font-weight:500;font-family:var(--sans);font-size:10px;letter-spacing:.07em;text-transform:uppercase;border-bottom:1px solid var(--line)}
   tbody tr{border-bottom:1px solid var(--hair)}tbody tr:last-child{border-bottom:none}
   tbody tr.dead td{color:var(--faint)}
@@ -271,7 +277,7 @@ function renderSpark(d){
 }
 function renderTable(d){
   $('relaycount').textContent=`${d.relays} total · ${d.productive} live · ${d.dead} dead`;
-  $('rows').innerHTML=(d.relayRows||[]).map(r=>`<tr class="${r.dead?'dead':''}"><td>${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${r.eoseMs?r.eoseMs+'ms':'—'}</td><td class="r">${r.lastEventAgo}</td><td>${r.dead?'<span class="pill dead">dead</span>':'<span class="pill live">live</span>'}</td><td>${r.neg==='yes'?'<span class="neg-y">✓</span>':(r.neg==='no'?'<span class="neg-n">✗</span>':'—')}</td></tr>`).join('');
+  $('rows').innerHTML=(d.relayRows||[]).map(r=>`<tr class="${r.dead?'dead':''}"><td title="${host(r.url)}">${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${r.eoseMs?r.eoseMs+'ms':'—'}</td><td class="r">${r.lastEventAgo}</td><td>${r.dead?'<span class="pill dead">dead</span>':'<span class="pill live">live</span>'}</td><td>${r.neg==='yes'?'<span class="neg-y">✓</span>':(r.neg==='no'?'<span class="neg-n">✗</span>':'—')}</td></tr>`).join('');
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
 function renderKinds(d){
