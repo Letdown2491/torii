@@ -109,6 +109,7 @@ type Ingest struct {
 	BackfillMaxPages     int   `toml:"backfill_max_pages"`     // max pages to walk back, per relay
 	NegentropySync       bool  `toml:"negentropy_sync"`        // NIP-77 gap-fill against capable relays
 	ReconcileHours       int   `toml:"reconcile_hours"`        // negentropy reconcile interval
+	MaxAuthorsPerReq     int   `toml:"max_authors_per_req"`    // split big per-relay author batches so queries aren't capped-thin
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -205,6 +206,9 @@ func (c *Config) resolve() error {
 	}
 	if c.Ingest.ReconcileHours <= 0 {
 		c.Ingest.ReconcileHours = 3
+	}
+	if c.Ingest.MaxAuthorsPerReq <= 0 {
+		c.Ingest.MaxAuthorsPerReq = 50
 	}
 	if c.Retention.DefaultDays <= 0 {
 		c.Retention.DefaultDays = 90

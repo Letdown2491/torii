@@ -327,27 +327,32 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 		Add(-time.Duration(e.conf().Ingest.InitialLookbackHours) * time.Hour).Unix())
 	kinds := e.conf().IngestKinds()
 
-	// One subscription per relay, each carrying the batch of authors who write there.
+	// One subscription per relay per author-chunk. Batching authors avoids a REQ
+	// storm, but too many authors in one query gets capped-thin by the relay's
+	// per-response limit — so split large batches into chunks.
+	maxAuthors := e.conf().Ingest.MaxAuthorsPerReq
 	for relayURL, batch := range routing {
-		filter := nostr.Filter{Authors: batch, Kinds: kinds, Since: since}
 		e.prof.OnSubscribe(relayURL, len(batch))
-		go func(url string, f nostr.Filter) {
-			start := time.Now()
-			events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(streamCtx, []string{url}, f,
-				nostr.SubscriptionOptions{Label: "torii-ingest"})
-			go func() {
-				select {
-				case <-eosed:
-					e.prof.OnEOSE(url, time.Since(start))
-				case <-streamCtx.Done():
+		for _, chunk := range chunkAuthors(batch, maxAuthors) {
+			filter := nostr.Filter{Authors: chunk, Kinds: kinds, Since: since}
+			go func(url string, f nostr.Filter) {
+				start := time.Now()
+				events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(streamCtx, []string{url}, f,
+					nostr.SubscriptionOptions{Label: "torii-ingest"})
+				go func() {
+					select {
+					case <-eosed:
+						e.prof.OnEOSE(url, time.Since(start))
+					case <-streamCtx.Done():
+					}
+				}()
+				for ev := range events {
+					// Persistence, dedup, and broadcast all happen in the publisher.
+					_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
+					e.prof.OnEvent(url)
 				}
-			}()
-			for ev := range events {
-				// Persistence, dedup, and broadcast all happen in the publisher.
-				_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
-				e.prof.OnEvent(url)
-			}
-		}(relayURL, filter)
+			}(relayURL, filter)
+		}
 	}
 
 	e.log.Printf("ingest: live feed across %d relays covering %d authors (one batched REQ per relay)",
@@ -372,43 +377,46 @@ func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey
 
 	var wg sync.WaitGroup
 	var total atomic.Uint64
-	sem := make(chan struct{}, 8) // cap concurrently-backfilling relays
+	maxAuthors := e.conf().Ingest.MaxAuthorsPerReq
+	sem := make(chan struct{}, 8) // cap concurrently-backfilling chunks
 	for relayURL, batch := range routing {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(url string, authors []nostr.PubKey) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			until := from
-			for page := 0; page < e.conf().Ingest.BackfillMaxPages; page++ {
-				if until <= horizon || ctx.Err() != nil {
-					return
-				}
-				filter := nostr.Filter{
-					Authors: authors,
-					Kinds:   kinds,
-					Until:   until,
-					Limit:   e.conf().Ingest.BackfillPageSize,
-				}
-				oldest := until
-				got := 0
-				for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, filter,
-					nostr.SubscriptionOptions{Label: "torii-backfill"}) {
-					if stored, _ := e.pub.Store(ev.Event); stored {
-						total.Add(1)
+		for _, chunk := range chunkAuthors(batch, maxAuthors) {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(url string, authors []nostr.PubKey) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				until := from
+				for page := 0; page < e.conf().Ingest.BackfillMaxPages; page++ {
+					if until <= horizon || ctx.Err() != nil {
+						return
 					}
-					e.prof.OnEvent(url) // attribute delivery to this relay
-					if ev.CreatedAt < oldest {
-						oldest = ev.CreatedAt
+					filter := nostr.Filter{
+						Authors: authors,
+						Kinds:   kinds,
+						Until:   until,
+						Limit:   e.conf().Ingest.BackfillPageSize,
 					}
-					got++
+					oldest := until
+					got := 0
+					for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, filter,
+						nostr.SubscriptionOptions{Label: "torii-backfill"}) {
+						if stored, _ := e.pub.Store(ev.Event); stored {
+							total.Add(1)
+						}
+						e.prof.OnEvent(url) // attribute delivery to this relay
+						if ev.CreatedAt < oldest {
+							oldest = ev.CreatedAt
+						}
+						got++
+					}
+					if got == 0 || oldest >= until {
+						return // relay has nothing older
+					}
+					until = oldest - 1
 				}
-				if got == 0 || oldest >= until {
-					return // relay has nothing older
-				}
-				until = oldest - 1
-			}
-		}(relayURL, batch)
+			}(relayURL, chunk)
+		}
 	}
 	wg.Wait()
 	if n := total.Load(); n > 0 {
@@ -467,6 +475,23 @@ func (e *Engine) stopStream() {
 		e.genCancel = nil
 	}
 	e.mu.Unlock()
+}
+
+// chunkAuthors splits an author batch into groups of at most size, so a single
+// relay query isn't capped-thin by the relay's per-response event limit.
+func chunkAuthors(authors []nostr.PubKey, size int) [][]nostr.PubKey {
+	if size <= 0 || len(authors) <= size {
+		return [][]nostr.PubKey{authors}
+	}
+	out := make([][]nostr.PubKey, 0, (len(authors)+size-1)/size)
+	for i := 0; i < len(authors); i += size {
+		end := i + size
+		if end > len(authors) {
+			end = len(authors)
+		}
+		out = append(out, authors[i:end])
+	}
+	return out
 }
 
 func samePubkeys(a, b []nostr.PubKey) bool {

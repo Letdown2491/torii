@@ -92,6 +92,9 @@ backfill_max_pages = 20
 # REQ backfill above. Runs on startup and every reconcile_hours.
 negentropy_sync = true
 reconcile_hours = 3
+# Split a relay's author batch into sub-queries of at most this many authors, so a
+# single query is not capped-thin by the relay's per-response event limit.
+max_authors_per_req = 50
 
 [dashboard]
 # The operational dashboard is served at http://<listen_addr>/ in a browser
