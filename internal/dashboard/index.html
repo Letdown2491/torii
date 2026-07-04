@@ -98,8 +98,8 @@
   .fleet{display:flex;align-items:center;gap:1.3rem}
   .ring{position:relative;width:108px;height:108px;flex:none}
   .ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
-  .ring .c .big{font-size:23px;font-weight:550;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
-  .ring .c .small{font-size:9.5px;color:var(--dim);font-family:var(--mono);margin-top:3px;white-space:nowrap}
+  .ring .c .big{font-size:23px;font-weight:550;font-variant-numeric:tabular-nums}
+  .ring .c .small{font-size:9px;color:var(--dim);letter-spacing:.13em;text-transform:uppercase;font-family:var(--sans);margin-top:2px}
   .legend{display:flex;flex-direction:column;gap:.65rem;font-size:12px;flex:1}
   .legend .row{display:flex;align-items:center;gap:.6rem}
   .legend .sw{width:9px;height:9px;border-radius:2px;flex:none}
@@ -208,7 +208,7 @@
     <div class="block">
       <h3>Relay health <span class="sub">delivering vs dead weight</span></h3>
       <div class="fleet">
-        <div class="ring" id="ring"><div class="c"><span class="big" id="ringbig">—</span><span class="small" id="ringsub">one query</span></div></div>
+        <div class="ring" id="ring"><div class="c"><span class="big" id="ringbig">—</span><span class="small" id="ringsub">delivering</span></div></div>
         <div class="legend" id="legend"></div>
       </div>
       <p class="cap" id="deadcap" style="margin:1.3rem 0 0">resolving source relays…</p>
@@ -337,8 +337,8 @@ function renderRing(d){
   const frac=d.relays?d.productive/d.relays:0,r=48,c=54,circ=2*Math.PI*r;
   $('ring').querySelector('svg')?.remove();
   $('ring').insertAdjacentHTML('afterbegin',`<svg width="108" height="108" viewBox="0 0 108 108"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--line)" stroke-width="7"/><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--shu)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${(frac*circ).toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/></svg>`);
-  $('ringbig').textContent=d.relays?`${d.relays}→1`:'—';
-  $('ringsub').textContent='relays → query';
+  $('ringbig').textContent=d.relays?Math.round(100*frac)+'%':'—';
+  $('ringsub').textContent='delivering';
   $('legend').innerHTML=[['var(--shu)','delivering',d.productive],['var(--faint)','dead weight',d.dead],['var(--line)','idle',d.idle]].map(([col,l,v])=>`<div class="row"><span class="sw" style="background:${col}"></span><span>${l}</span><b>${v}</b></div>`).join('');
   const dpct=d.relays?Math.round(100*d.dead/d.relays):0;
   $('deadcap').innerHTML=`<b>${d.dead} of ${d.relays} relays (${dpct}%) deliver ~0 events</b> for your feed — torii collapses that fan-out into one local query, and the dead weight falls away.`;
