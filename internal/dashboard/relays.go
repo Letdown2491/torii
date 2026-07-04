@@ -1,0 +1,107 @@
+package dashboard
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"fiatjaf.com/nostr"
+)
+
+// relayEntry is one line of the signed-in user's NIP-65 relay list, with its
+// read/write markers, for the Relays editor.
+type relayEntry struct {
+	URL   string `json:"url"`
+	Read  bool   `json:"read"`
+	Write bool   `json:"write"`
+}
+
+// handleRelays reads or updates the signed-in member's NIP-65 relay list. GET
+// returns the current list (parsed from their kind:10002 in the store). POST
+// accepts a NIP-07-signed kind:10002 — torii never signs — and publishes it to
+// the declared write relays + indexers. Self-scoped: you only ever see or change
+// your own list.
+func (s *Server) handleRelays(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if err != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+		var evt nostr.Event
+		if err := json.Unmarshal(body, &evt); err != nil {
+			http.Error(w, "malformed event", http.StatusBadRequest)
+			return
+		}
+		if evt.Kind != 10002 {
+			http.Error(w, "not a kind:10002 relay list", http.StatusBadRequest)
+			return
+		}
+		if evt.PubKey != pk {
+			http.Error(w, "you can only publish your own relay list", http.StatusForbidden)
+			return
+		}
+		if !evt.CheckID() || !evt.VerifySignature() {
+			http.Error(w, "invalid signature", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+		defer cancel()
+		okRelays, failed := s.eng.PublishRelayList(ctx, evt)
+		writeJSON(w, map[string]any{
+			"published": len(okRelays), "failed": len(failed),
+			"ok": okRelays, "failedRelays": failed,
+		})
+		return
+	}
+
+	// GET: current relay list, parsed per-relay from the newest kind:10002.
+	entries := make([]relayEntry, 0)
+	for evt := range s.store.QueryEvents(nostr.Filter{
+		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10002}, Limit: 1,
+	}, 1) {
+		for _, tag := range evt.Tags {
+			if len(tag) < 2 || tag[0] != "r" {
+				continue
+			}
+			e := relayEntry{URL: tag[1], Read: true, Write: true}
+			if len(tag) >= 3 {
+				switch tag[2] {
+				case "read":
+					e.Write = false
+				case "write":
+					e.Read = false
+				}
+			}
+			entries = append(entries, e)
+		}
+		break
+	}
+	writeJSON(w, entries)
+}
+
+// handleBlasts returns the signed-in member's recent outbox publishes for the
+// Outbox tab. Self-scoped: only your own events.
+func (s *Server) handleBlasts(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	hex := pk.Hex()
+	out := make([]any, 0)
+	for _, b := range s.eng.BlastRecords() {
+		if b.Pubkey == hex {
+			out = append(out, b)
+		}
+	}
+	writeJSON(w, out)
+}

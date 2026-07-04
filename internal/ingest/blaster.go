@@ -145,6 +145,36 @@ func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {
 	e.blastMu.Unlock()
 }
 
+// relayListIndexers are well-known relays that index kind:10002 relay lists;
+// publishing there makes an author's outbox/inbox discoverable network-wide.
+var relayListIndexers = []string{
+	"wss://purplepag.es",
+	"wss://relay.nostr.band",
+	"wss://relay.damus.io",
+}
+
+// PublishRelayList stores a member's signed kind:10002 as the local source of
+// truth and publishes it to their declared write relays plus the well-known
+// indexers, so the network learns their relay list. torii never signs — the
+// event arrives already signed by the member's browser (NIP-07).
+func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
+	_, _ = e.store.ReplaceEvent(evt)
+	_, write := nip65.ParseRelayList(evt)
+	seen := map[string]bool{}
+	var targets []string
+	for _, r := range append(append([]string{}, write...), relayListIndexers...) {
+		n := nostr.NormalizeURL(r)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		targets = append(targets, n)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return e.publishAll(pctx, targets, evt)
+}
+
 // BlastRecords returns the recent outbox publishes, most recent first.
 func (e *Engine) BlastRecords() []BlastRecord {
 	e.blastMu.Lock()

@@ -177,6 +177,27 @@
   .netmode span{grid-column:2;color:var(--dim);font-size:11px}
   .dfoot{margin-top:auto;padding:1rem 1.2rem;border-top:1px solid var(--hair);display:flex;gap:.6rem;align-items:center}
   .savenote{font-size:11px;color:var(--jade);margin-right:auto}
+  .settings{position:fixed;inset:0;z-index:60;background:var(--bg);display:flex;flex-direction:column;overflow:hidden}
+  .sethead{display:flex;align-items:center;gap:.7rem;padding:1.1rem clamp(1.1rem,4vw,2.2rem);border-bottom:1px solid var(--hair)}
+  .sethead .mark{width:24px;height:20px}
+  .sethead b{font-family:var(--sans);font-size:15px;font-weight:600}
+  .sethead .x{margin-left:auto}
+  .setmain{flex:1;display:flex;min-height:0;max-width:1020px;width:100%;margin:0 auto;padding:0 clamp(1.1rem,4vw,2.2rem)}
+  .settabs{flex:none;width:150px;padding:1.5rem 0;display:flex;flex-direction:column;gap:.2rem;border-right:1px solid var(--hair)}
+  .settab{text-align:left;background:none;border:none;border-radius:8px;padding:.55rem .7rem;font-family:var(--sans);font-size:13px;color:var(--dim);cursor:pointer}
+  .settab:hover{color:var(--ink-2);background:var(--panel)}
+  .settab.active{color:var(--ink);background:var(--panel);font-weight:500}
+  .setpanes{flex:1;min-width:0;overflow-y:auto;padding:1.5rem 0 1.5rem 1.8rem}
+  .setpane{display:flex;flex-direction:column;gap:1.3rem;max-width:580px}
+  .paneh{margin:0}
+  .panefoot{display:flex;align-items:center;gap:.7rem;margin-top:.4rem}
+  .panefoot .savenote{margin-right:auto}
+  .relayrow{display:flex;align-items:center;gap:.7rem;padding:.5rem .6rem;border:1px solid var(--hair);border-radius:8px;margin-bottom:.45rem;font-size:12px}
+  .relayrow .rurl{flex:1;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+  .rtog{display:flex;align-items:center;gap:.3rem;color:var(--dim);font-size:11px;cursor:pointer;user-select:none;flex:none}
+  .relayrow .rrm{color:var(--faint);cursor:pointer;background:none;border:none;font-size:14px;flex:none}
+  .relayrow .rrm:hover{color:var(--shu)}
+  @media (max-width:640px){.setmain{flex-direction:column;padding-bottom:0}.settabs{width:auto;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--hair);padding:.5rem 0}.setpanes{padding:1.2rem 0}}
   .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
   .btn.p{background:var(--shu);border-color:var(--shu);color:#fff}
 </style>
@@ -265,48 +286,78 @@
 </div>
 
 <div class="scrim" id="scrim"></div>
-<aside class="drawer" id="drawer" aria-label="Settings">
-  <div class="dhead"><b>Settings</b><button class="iconbtn x" id="close" aria-label="Close">✕</button></div>
-  <div class="dbody">
-    <div class="sect"><div class="st">members <span class="hint">npubs allowed to read (NIP-42)</span></div>
-      <div id="members"></div>
-      <div class="addrow"><input class="field" id="addnpub" placeholder="npub1… or hex"><button class="btn" id="addbtn">Add</button></div>
-    </div>
-    <div class="sect"><div class="st">ingest kinds <span class="hint">what to aggregate</span></div><div class="kk" id="kindtoggles"></div></div>
-    <div class="sect"><div class="st">retention <span class="hint">days by tier · global cap</span></div>
-      <div class="row2">
-        <div><span class="lab">notes / reposts</span><input class="field" id="r_notes"></div>
-        <div><span class="lab">media</span><input class="field" id="r_media"></div>
-        <div><span class="lab">long-form</span><input class="field" id="r_long"></div>
-        <div><span class="lab">global cap (GB)</span><input class="field" id="r_gb"></div>
-      </div>
-    </div>
-    <div class="sect"><div class="st">tor</div>
-      <div class="toggle-line" style="margin-bottom:.6rem"><span class="tgl" id="tor_en"></span> route outbound over Tor</div>
-      <input class="field" id="tor_socks" aria-label="socks5">
-    </div>
-    <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
-      <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
-    </div>
-    <div class="sect"><div class="st">network access <span class="hint">who can reach torii</span></div>
-      <div class="netmodes" id="netmodes">
-        <label class="netmode"><input type="radio" name="bind" value="127.0.0.1"> <b>Localhost only</b><span>this machine — safest</span></label>
-        <label class="netmode"><input type="radio" name="bind" value="0.0.0.0"> <b>LAN</b><span>any device on your network (ws://&lt;this-ip&gt;:3334)</span></label>
-        <label class="netmode"><input type="radio" name="bind" value="custom"> <b>Specific IP</b><span>e.g. a Tailscale address</span></label>
-      </div>
-      <input class="field" id="bind_custom" placeholder="100.x.y.z" hidden style="margin-top:.5rem">
-      <p class="hint" id="netnote" style="line-height:1.5;margin-top:.5rem"></p>
-      <button class="btn" id="netsave">Apply</button>
-    </div>
-    <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
-      <span class="lab">relay owner (full control)</span>
-      <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">—</div>
-      <p class="hint" style="line-height:1.5">The owner is the first member added. Other members can sign in but see this dashboard read-only. Change the owner by setting <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
-      <button class="btn" id="signout">Sign out</button>
+<div class="settings" id="settings" hidden aria-label="Settings">
+  <header class="sethead">
+    <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
+    <b>Settings</b>
+    <button class="iconbtn x" id="close" aria-label="Close">✕</button>
+  </header>
+  <div class="setmain">
+    <nav class="settabs" id="settabs">
+      <button class="settab active" data-tab="relays">Relays</button>
+      <button class="settab" data-tab="outbox">Outbox</button>
+      <button class="settab" data-tab="aggregator">Aggregator</button>
+      <button class="settab" data-tab="network">Network</button>
+    </nav>
+    <div class="setpanes">
+      <section class="setpane" data-pane="relays">
+        <h3 class="paneh">Your relays <span class="sub">NIP-65 · where you publish and receive</span></h3>
+        <p class="cap">torii is the source of truth for your relay list. <b>Read</b> relays are where people reach you; <b>write</b> relays are where torii publishes your notes. Saving signs a new list with your key and publishes it to your write relays + indexers.</p>
+        <div id="relaylist"></div>
+        <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
+        <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
+      </section>
+      <section class="setpane" data-pane="outbox" hidden>
+        <h3 class="paneh">Outbox <span class="sub">notes torii fanned out for you</span></h3>
+        <p class="cap">When you publish through torii, it re-publishes to your write relays with retries. Recent activity:</p>
+        <div class="tblwrap"><table><thead><tr><th>event</th><th style="text-align:right">kind</th><th style="text-align:right">relays</th><th style="text-align:right">when</th></tr></thead><tbody id="blastrows"><tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr></tbody></table></div>
+      </section>
+      <section class="setpane" data-pane="aggregator" hidden>
+        <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
+        <div class="sect"><div class="st">members <span class="hint">npubs allowed to read (NIP-42)</span></div>
+          <div id="members"></div>
+          <div class="addrow"><input class="field" id="addnpub" placeholder="npub1… or hex"><button class="btn" id="addbtn">Add</button></div>
+        </div>
+        <div class="sect"><div class="st">ingest kinds <span class="hint">what to aggregate</span></div><div class="kk" id="kindtoggles"></div></div>
+        <div class="sect"><div class="st">retention <span class="hint">days by tier · global cap</span></div>
+          <div class="row2">
+            <div><span class="lab">notes / reposts</span><input class="field" id="r_notes"></div>
+            <div><span class="lab">media</span><input class="field" id="r_media"></div>
+            <div><span class="lab">long-form</span><input class="field" id="r_long"></div>
+            <div><span class="lab">global cap (GB)</span><input class="field" id="r_gb"></div>
+          </div>
+        </div>
+        <div class="sect"><div class="st">tor</div>
+          <div class="toggle-line" style="margin-bottom:.6rem"><span class="tgl" id="tor_en"></span> route outbound over Tor</div>
+          <input class="field" id="tor_socks" aria-label="socks5">
+        </div>
+        <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
+          <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
+        </div>
+        <div class="panefoot"><span class="savenote" id="savenote"></span><button class="btn p" id="save">Save &amp; reload</button></div>
+      </section>
+      <section class="setpane" data-pane="network" hidden>
+        <h3 class="paneh">Network &amp; access</h3>
+        <div class="sect"><div class="st">network access <span class="hint">who can reach torii</span></div>
+          <div class="netmodes" id="netmodes">
+            <label class="netmode"><input type="radio" name="bind" value="127.0.0.1"> <b>Localhost only</b><span>this machine — safest</span></label>
+            <label class="netmode"><input type="radio" name="bind" value="0.0.0.0"> <b>LAN</b><span>any device on your network (ws://&lt;this-ip&gt;:3334)</span></label>
+            <label class="netmode"><input type="radio" name="bind" value="custom"> <b>Specific IP</b><span>e.g. a Tailscale address</span></label>
+          </div>
+          <input class="field" id="bind_custom" placeholder="100.x.y.z" hidden style="margin-top:.5rem">
+          <p class="hint" id="netnote" style="line-height:1.5;margin-top:.5rem"></p>
+          <button class="btn" id="netsave">Apply</button>
+        </div>
+        <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
+          <span class="lab">relay owner (full control)</span>
+          <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">—</div>
+          <p class="hint" style="line-height:1.5">The owner is the first member added. Other members can sign in but see this dashboard read-only. Change the owner by setting <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
+          <button class="btn" id="signout">Sign out</button>
+        </div>
+      </section>
     </div>
   </div>
-  <div class="dfoot"><span class="savenote" id="savenote"></span><button class="btn" id="cancel">Close</button><button class="btn p" id="save">Save &amp; reload</button></div>
-</aside>
+</div>
 
 <script nonce="{{NONCE}}">
 const $=id=>document.getElementById(id);
@@ -469,10 +520,22 @@ document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',as
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));
 
-// settings drawer
-const drawer=$('drawer'),scrim=$('scrim');
+// settings (tabbed full-page)
+const settings=$('settings');
+const TABLOADERS={};
+function showTab(name){
+  document.querySelectorAll('.settab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
+  document.querySelectorAll('.setpane').forEach(p=>p.hidden=p.dataset.pane!==name);
+  (TABLOADERS[name]||(()=>{}))();
+}
+function openSettings(){ settings.hidden=false; showTab('relays'); }
+function shut(){ settings.hidden=true; }
+$('close').onclick=shut;
+document.querySelectorAll('.settab').forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
+
+// ---- aggregator tab ----
 function memRow(m){const pk=esc(m.pubkey);return `<div class="mem" data-pk="${pk}"><span class="tgl${m.ingest?' on':''}" data-t title="ingest this member's follows"></span><span class="id">${pk}</span><button class="rm" title="remove">✕</button></div>`;}
-async function openSettings(){
+TABLOADERS.aggregator=async function(){
   let c; try{ const r=await fetch('/api/config'); if(!r.ok){ if(r.status===401)showLogin(); return; } c=await r.json(); }catch(e){ return; }
   $('members').innerHTML=(c.members||[]).map(memRow).join('');
   const on=new Set(c.kinds||[]);const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i);
@@ -480,11 +543,48 @@ async function openSettings(){
   $('r_notes').value=c.retention.notes;$('r_media').value=c.retention.media;$('r_long').value=c.retention.longform;$('r_gb').value=c.retention.globalGB;
   $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
   $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
-  $('savenote').textContent='';drawer.classList.add('open');scrim.classList.add('open');
-  loadNetwork();
-}
-function shut(){drawer.classList.remove('open');scrim.classList.remove('open');}
-$('close').onclick=shut;$('cancel').onclick=shut;scrim.onclick=shut;
+  $('savenote').textContent='';
+};
+
+// ---- relays tab (NIP-65 editor) ----
+function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog"><input type="checkbox" class="rread"${read?' checked':''}> read</label><label class="rtog"><input type="checkbox" class="rwrite"${write?' checked':''}> write</label><button class="rrm" title="remove">✕</button></div>`;}
+TABLOADERS.relays=async function(){
+  let list; try{ const r=await fetch('/api/relays'); if(!r.ok){ if(r.status===401)showLogin(); return; } list=await r.json(); }catch(e){ return; }
+  $('relaylist').innerHTML=(list&&list.length)?list.map(r=>relayRow(r.url,r.read,r.write)).join(''):'<p class="hint">No relays yet — add your first below.</p>';
+  $('relaynote').textContent='';
+};
+function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^wss?:\/\//.test(u))u='wss://'+u; return u.replace(/\/+$/,''); }
+$('addrelaybtn').onclick=()=>{
+  const u=normRelay($('addrelay').value); if(!u)return;
+  if([...document.querySelectorAll('#relaylist .relayrow')].some(r=>r.dataset.url===u)){ $('addrelay').value=''; return; }
+  const ph=$('relaylist').querySelector('.hint'); if(ph)ph.remove();
+  $('relaylist').insertAdjacentHTML('beforeend',relayRow(u,true,true)); $('addrelay').value='';
+};
+$('relaylist').addEventListener('click',e=>{ const rm=e.target.closest('.rrm'); if(rm)rm.closest('.relayrow').remove(); });
+$('relaysave').onclick=async()=>{
+  const note=$('relaynote');
+  if(!window.nostr){ note.textContent='Need a NIP-07 extension to sign.'; note.style.color='var(--shu-ink)'; return; }
+  const tags=[...document.querySelectorAll('#relaylist .relayrow')].map(row=>{
+    const url=row.dataset.url, read=row.querySelector('.rread').checked, write=row.querySelector('.rwrite').checked;
+    if(read&&write)return['r',url]; if(read)return['r',url,'read']; if(write)return['r',url,'write']; return null;
+  }).filter(Boolean);
+  note.textContent='Signing…'; note.style.color='var(--dim)';
+  try{
+    const signed=await window.nostr.signEvent({kind:10002,created_at:Math.floor(Date.now()/1000),tags,content:''});
+    const r=await fetch('/api/relays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''}`; note.style.color='var(--jade)'; }
+    else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
+  }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
+};
+
+// ---- outbox tab ----
+const kindName=k=>({0:'profile',1:'note',3:'follows',6:'repost',7:'reaction',16:'repost',1111:'comment',10002:'relays',30023:'article'}[k]||('kind '+k));
+const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
+TABLOADERS.outbox=async function(){
+  let list; try{ list=await (await fetch('/api/blasts')).json(); }catch(e){ return; }
+  $('blastrows').innerHTML=(list&&list.length)?list.map(b=>`<tr><td title="${esc(b.id)}">${esc(b.id.slice(0,10))}…</td><td class="r">${kindName(b.kind)}</td><td class="r">${b.ok}/${b.ok+b.failed}</td><td class="r">${agoShort(b.at)} ago</td></tr>`).join(''):'<tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr>';
+};
+TABLOADERS.network=()=>loadNetwork();
 
 // ---- network access ----
 async function loadNetwork(){
