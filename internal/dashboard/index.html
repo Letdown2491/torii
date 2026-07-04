@@ -260,7 +260,7 @@ async function tick(){
   $('local').textContent=location.host; $('localchip').dataset.full=location.host;
   if(d.onion){ $('onionchip').hidden=false; $('onion').textContent=shortOnion(d.onion); $('onionchip').dataset.full=d.onion; }
   else { $('onionchip').hidden=!d.tor; if(d.tor){ $('onion').textContent='resolving…'; $('onionchip').dataset.full=''; } }
-  $('empty').hidden = d.members>0;
+  $('empty').hidden = d.members>0 || d.authors>0;
   renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
 }
 function copyChip(btn){ const text=btn.dataset.full||''; if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const b=btn.querySelector('b'),old=b.textContent; b.classList.add('copied'); b.textContent='copied'; setTimeout(()=>{b.classList.remove('copied');b.textContent=old;},1000); }
