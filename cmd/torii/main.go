@@ -77,7 +77,7 @@ func main() {
 
 	// Mount the operational dashboard on the relay's HTTP mux (browsers get the
 	// dashboard at /; nostr clients still get NIP-11 / websockets there).
-	dash := dashboard.New(cfg, db, eng, gc, eventsDir, *configPath)
+	dash := dashboard.New(cfg, db, eng, gc, eventsDir, *configPath, relay.Version)
 
 	// Live-apply settings saved from the dashboard, without a restart: swap the
 	// allowlist, retention policy, engine graph/config, and (if newly enabled) Tor.

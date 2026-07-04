@@ -30,11 +30,12 @@ type Server struct {
 	gc         *retention.GC
 	dataDir    string
 	configPath string
+	version    string
 	reload     func() error // applies persisted settings to the running process
 }
 
-func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, gc *retention.GC, dataDir, configPath string) *Server {
-	s := &Server{store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath}
+func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, gc *retention.GC, dataDir, configPath, version string) *Server {
+	s := &Server{store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath, version: version}
 	s.cfg.Store(cfg)
 	return s
 }
@@ -77,7 +78,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// The dashboard is a live app redeployed often; never serve a stale cached copy.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("content-type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(indexHTML))
+	_, _ = w.Write([]byte(strings.ReplaceAll(indexHTML, "{{VERSION}}", s.version)))
 }
 
 type statsResponse struct {

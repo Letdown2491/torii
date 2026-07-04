@@ -191,10 +191,10 @@
 
   <h2>Controls</h2>
   <div class="controls">
-    <button class="act" data-act="backfill"><span class="g">↻</span> Backfill now</button>
-    <button class="act" data-act="reconcile"><span class="g">⇄</span> Negentropy reconcile</button>
-    <button class="act" data-act="resolve"><span class="g">⟳</span> Re-resolve follow graph</button>
-    <button class="act" data-act="prune"><span class="g">⌫</span> Prune now</button>
+    <button class="act" data-act="backfill" title="Fetch older history from each relay, filling in past the live window — makes the feed deeper."><span class="g">↻</span> Backfill now</button>
+    <button class="act" data-act="reconcile" title="Run a NIP-77 negentropy sync against capable relays to efficiently pull any events you're missing."><span class="g">⇄</span> Negentropy reconcile</button>
+    <button class="act" data-act="resolve" title="Re-read your follows' kind:3/kind:10002 and rebuild the relay routing table (picks up new follows / relay changes)."><span class="g">⟳</span> Re-resolve follow graph</button>
+    <button class="act" data-act="prune" title="Run retention now: delete events older than their kind's window and enforce the size cap."><span class="g">⌫</span> Prune now</button>
   </div>
 
   <h2>Source relays <span class="sub" id="relaycount"></span></h2>
@@ -209,7 +209,7 @@
 
   <footer>
     <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
-    <span>self-hosted</span><span class="sep">·</span><span>your keys, your data</span><span class="sep">·</span><span>routed over Tor</span><span class="sep">·</span><span>refreshes every 3s</span>
+    <span>self-hosted</span><span class="sep">·</span><span>your keys, your data</span><span class="sep">·</span><span>routed over Tor</span><span class="sep">·</span><span>refreshes every 3s</span><span class="sep">·</span><span title="dashboard version served by torii">v{{VERSION}}</span>
   </footer>
 </div>
 
