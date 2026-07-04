@@ -28,12 +28,17 @@ type Config struct {
 	Ingest    Ingest    `toml:"ingest"`
 	Dashboard Dashboard `toml:"dashboard"`
 
-	members []ResolvedMember // resolved from Members during Load
+	members  []ResolvedMember // resolved from Members during Load
+	owner    nostr.PubKey     // resolved relay owner (dashboard.owner, else first member)
+	hasOwner bool
 }
 
-// Dashboard configures the built-in operational dashboard.
+// Dashboard configures the built-in operational dashboard. Access is gated by
+// nostr identity (NIP-07 sign-in), not a shared secret: the owner gets full
+// control, other members are read-only, and everyone else is rejected. Until the
+// first member exists the dashboard is open so you can bootstrap.
 type Dashboard struct {
-	Token string `toml:"token"` // if set, required as ?token=... to view (for non-localhost access)
+	Owner string `toml:"owner"` // relay owner npub/hex; blank = the first member
 }
 
 // RelayInfo populates the NIP-11 document.
@@ -240,8 +245,42 @@ func (c *Config) resolve() error {
 		}
 		c.members = append(c.members, ResolvedMember{Pubkey: pk, Ingest: ingest})
 	}
+
+	// Resolve the relay owner: an explicit dashboard.owner wins; otherwise the
+	// first member becomes owner the moment the allowlist is non-empty.
+	if c.Dashboard.Owner != "" {
+		pk, err := parsePubKey(c.Dashboard.Owner)
+		if err != nil {
+			return fmt.Errorf("dashboard owner %q: %w", c.Dashboard.Owner, err)
+		}
+		c.owner, c.hasOwner = pk, true
+	} else if len(c.members) > 0 {
+		c.owner, c.hasOwner = c.members[0].Pubkey, true
+	}
 	return nil
 }
+
+// OwnerPubkey returns the relay owner and whether one is set. The owner is the
+// explicit dashboard.owner if given, else the first member. No owner means no
+// members yet — the dashboard is open for bootstrap.
+func (c *Config) OwnerPubkey() (nostr.PubKey, bool) { return c.owner, c.hasOwner }
+
+// IsOwner reports whether pk is the relay owner.
+func (c *Config) IsOwner(pk nostr.PubKey) bool { return c.hasOwner && pk == c.owner }
+
+// IsMember reports whether pk is on the read allowlist.
+func (c *Config) IsMember(pk nostr.PubKey) bool {
+	for _, m := range c.members {
+		if m.Pubkey == pk {
+			return true
+		}
+	}
+	return false
+}
+
+// DashboardGated reports whether dashboard access requires nostr sign-in. Until
+// the first member exists it's open for bootstrap.
+func (c *Config) DashboardGated() bool { return len(c.members) > 0 }
 
 // MapSize returns the configured LMDB map size in bytes.
 func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }

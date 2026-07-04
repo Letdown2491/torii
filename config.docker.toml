@@ -53,4 +53,8 @@ map_size_gb = 10
   reconcile_hours = 3
 
 [dashboard]
-  token = ""
+  # Dashboard access is gated by nostr sign-in (NIP-07), not a shared secret.
+  # Leave owner blank to let the first member become owner; set it to pin/transfer
+  # ownership (npub or 64-char hex). The owner gets full control; other members
+  # are read-only; non-members are rejected. Open for bootstrap until a member exists.
+  owner = ""

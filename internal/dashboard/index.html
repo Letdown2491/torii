@@ -43,6 +43,16 @@
   .copied{color:var(--jade)!important}
   .dot{width:7px;height:7px;border-radius:99px;background:var(--jade);flex:none}
   .dot.stale{background:#c98a2e}
+  .whoami{font-size:11px;color:var(--dim);font-family:var(--mono);white-space:nowrap;cursor:pointer}
+  .whoami:hover{color:var(--ink-2)}
+  .login{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:var(--bg);padding:1.5rem}
+  .login-card{max-width:380px;width:100%;text-align:center;display:flex;flex-direction:column;align-items:center;gap:.5rem}
+  .login-card .mark{width:44px;height:auto;fill:var(--shu);margin-bottom:.3rem}
+  .login-card h1{font-size:1.6rem;font-weight:600;letter-spacing:-.01em}
+  .login-card .sub{color:var(--ink-2);font-size:.9rem;line-height:1.5;margin-bottom:.6rem}
+  .btn.big{padding:.7rem 1.3rem;font-size:.95rem;margin-top:.2rem}
+  .loginmsg{font-size:.82rem;min-height:1.1em;color:var(--shu-ink)}
+  .login-card .fine{color:var(--faint);font-size:.72rem;line-height:1.5;margin-top:.8rem}
   @media (prefers-reduced-motion:no-preference){.dot:not(.stale){animation:pulse 2.8s ease-out infinite}}
   @keyframes pulse{0%{box-shadow:0 0 0 0 var(--jade-soft)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}
   .empty{background:var(--panel);border:1px solid var(--shu);border-radius:12px;padding:1rem 1.15rem;margin:0 0 1.6rem;display:flex;align-items:center;gap:.8rem;font-size:13px}
@@ -164,7 +174,8 @@
       <button class="chip" id="onionchip" title="onion address — click to copy" hidden><b>onion</b></button>
     </div>
     <span class="dot" id="dot" title="live — ingesting"></span>
-    <button class="iconbtn" id="gear" title="Settings" aria-label="Settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V15z"/></svg></button>
+    <span class="whoami" id="whoami" hidden></span>
+    <button class="iconbtn" id="gear" title="Settings" aria-label="Settings" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V15z"/></svg></button>
   </header>
 
   <div class="empty" id="empty" hidden>
@@ -189,12 +200,14 @@
     </div>
   </div>
 
+  <div id="ownerctl" hidden>
   <h2>Controls</h2>
   <div class="controls">
     <button class="act" data-act="backfill" title="Fetch older history from each relay, filling in past the live window — makes the feed deeper."><span class="g">↻</span> Backfill now</button>
     <button class="act" data-act="reconcile" title="Run a NIP-77 negentropy sync against capable relays to efficiently pull any events you're missing."><span class="g">⇄</span> Negentropy reconcile</button>
     <button class="act" data-act="resolve" title="Re-read your follows' kind:3/kind:10002 and rebuild the relay routing table (picks up new follows / relay changes)."><span class="g">⟳</span> Re-resolve follow graph</button>
     <button class="act" data-act="prune" title="Run retention now: delete events older than their kind's window and enforce the size cap."><span class="g">⌫</span> Prune now</button>
+  </div>
   </div>
 
   <h2>Source relays <span class="sub" id="relaycount"></span></h2>
@@ -211,6 +224,17 @@
     <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
     <span>self-hosted</span><span class="sep">·</span><span>your keys, your data</span><span class="sep">·</span><span>routed over Tor</span><span class="sep">·</span><span>refreshes every 5s</span><span class="sep">·</span><span title="dashboard version served by torii">v{{VERSION}}</span>
   </footer>
+</div>
+
+<div class="login" id="login" hidden>
+  <div class="login-card">
+    <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
+    <h1>torii</h1>
+    <p class="sub">This relay is private. Sign in with your nostr key to continue.</p>
+    <button class="btn p big" id="signin">Sign in with Nostr</button>
+    <p class="loginmsg" id="loginmsg"></p>
+    <p class="fine">Uses your NIP-07 browser extension (nos2x, Alby, …). Only members of this relay can sign in.</p>
+  </div>
 </div>
 
 <div class="scrim" id="scrim"></div>
@@ -237,24 +261,30 @@
     <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
       <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
     </div>
-    <div class="sect"><div class="st">dashboard access</div>
-      <span class="lab">token (blank = localhost only)</span><input class="field" id="token" placeholder="—">
+    <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
+      <span class="lab">relay owner (full control)</span>
+      <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">—</div>
+      <p class="hint" style="line-height:1.5">The owner is the first member added. Other members can sign in but see this dashboard read-only. Change the owner by setting <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
+      <button class="btn" id="signout">Sign out</button>
     </div>
   </div>
   <div class="dfoot"><span class="savenote" id="savenote"></span><button class="btn" id="cancel">Close</button><button class="btn p" id="save">Save &amp; reload</button></div>
 </aside>
 
 <script>
-const qs=location.search;
-const withTok=b=>b+(qs?((b.includes('?')?'&':'?')+qs.slice(1)):'');
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
 const bytes=b=>b<1048576?(b/1024).toFixed(0)+' KiB':b<1073741824?(b/1048576).toFixed(1)+' MiB':(b/1073741824).toFixed(2)+' GiB';
 const host=u=>(u||'').replace(/^wss?:\/\//,'');
 
-let lastD=null,lastSync=0,sortKey='events',sortDir=-1;
+let lastD=null,lastSync=0,sortKey='events',sortDir=-1,role='none',pollTimer=null;
 async function tick(){
-  let d; try{ d=await (await fetch(withTok('/api/stats'))).json(); }catch(e){ return; }
+  let d; try{
+    const r=await fetch('/api/stats');
+    if(r.status===401){ showLogin(); return; }
+    if(!r.ok) return;
+    d=await r.json();
+  }catch(e){ return; }
   lastD=d; lastSync=Date.now(); $('dot').classList.remove('stale');
   const lc=$('localchip'); lc.dataset.full=location.host; lc.title=location.host+' — click to copy';
   const oc=$('onionchip');
@@ -311,12 +341,48 @@ function renderKinds(d){
   $('kbar').innerHTML=ks.map((k,i)=>`<span style="width:${100*k.count/tot}%;background:${KCOL[i%KCOL.length]}" title="kind ${k.kind}${KNAME[k.kind]?' · '+KNAME[k.kind]:''}: ${fmt(k.count)}"></span>`).join('');
   $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip" title="${KNAME[k.kind]||'kind '+k.kind}"><i style="background:${KCOL[i%KCOL.length]}"></i>${KNAME[k.kind]||'kind '+k.kind} <b>${fmt(k.count)}</b></span>`).join('');
 }
-tick(); setInterval(tick,5000);
+// ---- nostr sign-in (NIP-07 / NIP-98) ----
+function showLogin(){ if(pollTimer){clearInterval(pollTimer);pollTimer=null;} $('login').hidden=false; }
+function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } }
+function applyRole(r){
+  role=r;
+  $('gear').hidden = r!=='owner';
+  $('ownerctl').hidden = r!=='owner';
+  const w=$('whoami');
+  if(r==='owner'||r==='member'){ w.hidden=false; w.textContent=(r==='owner'?'owner':'read-only'); w.title='signed in — click to sign out'; }
+  else { w.hidden=true; }
+}
+async function boot(){
+  let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
+  applyRole(s.role);
+  if(s.role==='none' && s.gated){ showLogin(); return; }
+  startDashboard();
+}
+async function signIn(){
+  const msg=$('loginmsg'); msg.textContent='';
+  if(!window.nostr){ msg.textContent='No NIP-07 extension found. Install nos2x or Alby, or open this on the host with your extension.'; return; }
+  $('signin').disabled=true;
+  try{
+    const url=location.origin+'/api/login';
+    const evt={kind:27235,created_at:Math.floor(Date.now()/1000),tags:[['u',url],['method','POST']],content:''};
+    const signed=await window.nostr.signEvent(evt);
+    const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+    if(!r.ok){ msg.textContent=(await r.text())||'sign-in rejected'; $('signin').disabled=false; return; }
+    const j=await r.json();
+    applyRole(j.role); startDashboard();
+  }catch(e){ msg.textContent='Sign-in cancelled or failed.'; }
+  $('signin').disabled=false;
+}
+async function signOut(){ try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+$('signin').onclick=signIn;
+$('signout').onclick=signOut;
+$('whoami').onclick=signOut;
+boot();
 
 // controls
 document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',async()=>{
   const act=b.dataset.act,old=b.innerHTML;b.disabled=true;
-  try{ await fetch(withTok('/api/control?action='+act),{method:'POST'}); b.innerHTML='<span class="g">✓</span> started'; }
+  try{ await fetch('/api/control?action='+act,{method:'POST'}); b.innerHTML='<span class="g">✓</span> started'; }
   catch(e){ b.innerHTML='error'; }
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));
@@ -325,13 +391,13 @@ document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',as
 const drawer=$('drawer'),scrim=$('scrim');
 function memRow(m){return `<div class="mem" data-pk="${m.pubkey}"><span class="tgl${m.ingest?' on':''}" data-t title="ingest this member's follows"></span><span class="id">${m.pubkey}</span><button class="rm" title="remove">✕</button></div>`;}
 async function openSettings(){
-  let c; try{ c=await (await fetch(withTok('/api/config'))).json(); }catch(e){ return; }
+  let c; try{ const r=await fetch('/api/config'); if(!r.ok){ if(r.status===401)showLogin(); return; } c=await r.json(); }catch(e){ return; }
   $('members').innerHTML=(c.members||[]).map(memRow).join('');
   const on=new Set(c.kinds||[]);const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i);
   $('kindtoggles').innerHTML=all.map(k=>`<span class="kt${on.has(k)?' on':''}" data-k="${k}">${k}</span>`).join('');
   $('r_notes').value=c.retention.notes;$('r_media').value=c.retention.media;$('r_long').value=c.retention.longform;$('r_gb').value=c.retention.globalGB;
   $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
-  $('disc').value=(c.discovery||[]).join('\n');$('token').value=c.token||'';
+  $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
   $('savenote').textContent='';drawer.classList.add('open');scrim.classList.add('open');
 }
 function shut(){drawer.classList.remove('open');scrim.classList.remove('open');}
@@ -347,10 +413,9 @@ $('save').onclick=async()=>{
     kinds:[...document.querySelectorAll('#kindtoggles .kt.on')].map(el=>+el.dataset.k),
     retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,globalGB:+$('r_gb').value},
     tor:{enabled:$('tor_en').classList.contains('on'),socks5:$('tor_socks').value.trim()},
-    discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean),
-    token:$('token').value.trim()
+    discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean)
   };
-  try{ const r=await fetch(withTok('/api/config'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json(); $('savenote').textContent=r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status));
     $('savenote').style.color=r.ok?'var(--jade)':'var(--shu-ink)';
   }catch(e){ $('savenote').textContent='Error saving'; $('savenote').style.color='var(--shu-ink)'; }

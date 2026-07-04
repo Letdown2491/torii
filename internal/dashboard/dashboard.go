@@ -31,11 +31,12 @@ type Server struct {
 	dataDir    string
 	configPath string
 	version    string
+	sess       *sessions    // dashboard sign-in sessions (NIP-07 / NIP-98)
 	reload     func() error // applies persisted settings to the running process
 }
 
 func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, gc *retention.GC, dataDir, configPath, version string) *Server {
-	s := &Server{store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath, version: version}
+	s := &Server{store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath, version: version, sess: newSessions()}
 	s.cfg.Store(cfg)
 	return s
 }
@@ -48,12 +49,17 @@ func (s *Server) SetConfig(nc *config.Config) { s.cfg.Store(nc) }
 // SetReload registers the callback that applies persisted settings live.
 func (s *Server) SetReload(fn func() error) { s.reload = fn }
 
-// Register mounts the dashboard on the relay's HTTP mux.
+// Register mounts the dashboard on the relay's HTTP mux. The page shell and the
+// sign-in endpoints are open; data and admin endpoints are role-gated (members
+// read stats, only the owner controls and edits settings).
 func (s *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("/", s.handleIndex)
-	mux.HandleFunc("/api/stats", s.handleStats)
-	mux.HandleFunc("/api/control", s.handleControl)
-	mux.HandleFunc("/api/config", s.handleConfig)
+	mux.HandleFunc("/", s.handleIndex) // shell only; the JS gates on /api/session
+	mux.HandleFunc("/api/login", s.handleLogin)
+	mux.HandleFunc("/api/logout", s.handleLogout)
+	mux.HandleFunc("/api/session", s.handleSession)
+	mux.HandleFunc("/api/stats", s.require(roleMember, s.handleStats))
+	mux.HandleFunc("/api/control", s.require(roleOwner, s.handleControl))
+	mux.HandleFunc("/api/config", s.require(roleOwner, s.handleConfig))
 	mux.HandleFunc("/healthz", s.handleHealth)
 }
 
@@ -62,19 +68,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{"status": "ok", "authors": s.eng.AuthorCount(), "ingested": s.eng.Ingested()})
 }
 
-func (s *Server) authorized(r *http.Request) bool {
-	return s.conf().Dashboard.Token == "" || r.URL.Query().Get("token") == s.conf().Dashboard.Token
-}
-
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
 	}
-	if !s.authorized(r) {
-		http.Error(w, "forbidden: dashboard token required", http.StatusForbidden)
-		return
-	}
+	// The shell carries no data — the login gate and all stats load via role-gated
+	// XHR — so it's served to everyone; the JS shows a sign-in screen when needed.
 	// The dashboard is a live app redeployed often; never serve a stale cached copy.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("content-type", "text/html; charset=utf-8")
@@ -120,11 +120,7 @@ type relayRow struct {
 	NegGained    int64  `json:"negGained"`
 }
 
-func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
+func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 	relays, productive, dead, events := s.eng.Profiler().Totals()
 
 	var negCap, negChk int
@@ -175,8 +171,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 
 // handleControl triggers a one-off ingestion/maintenance action.
 func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
 	switch r.URL.Query().Get("action") {
@@ -216,7 +212,7 @@ type settingsPayload struct {
 		Socks5  string `json:"socks5"`
 	} `json:"tor"`
 	Discovery []string `json:"discovery"`
-	Token     string   `json:"token"`
+	Owner     string   `json:"owner"` // read-only: current relay owner (hex), for display
 }
 
 var (
@@ -226,16 +222,15 @@ var (
 )
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	if r.Method == http.MethodPost {
 		s.saveConfig(w, r)
 		return
 	}
 	// GET: current editable settings
-	p := settingsPayload{Kinds: s.conf().Ingest.Kinds, Discovery: s.conf().Discovery.Relays, Token: s.conf().Dashboard.Token}
+	p := settingsPayload{Kinds: s.conf().Ingest.Kinds, Discovery: s.conf().Discovery.Relays}
+	if owner, ok := s.conf().OwnerPubkey(); ok {
+		p.Owner = owner.Hex()
+	}
 	for _, m := range s.conf().Members {
 		ingest := m.Ingest == nil || *m.Ingest
 		p.Members = append(p.Members, settingsMember{Pubkey: m.Pubkey, Ingest: ingest})
@@ -276,7 +271,6 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		nc.Tor.Socks5 = p.Tor.Socks5
 	}
 	nc.Discovery.Relays = p.Discovery
-	nc.Dashboard.Token = p.Token
 
 	if err := config.Save(&nc, s.configPath); err != nil {
 		http.Error(w, "could not write config: "+err.Error(), http.StatusInternalServerError)
