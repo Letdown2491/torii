@@ -84,6 +84,8 @@
   @media (max-width:800px){.grid2{grid-template-columns:1fr;gap:1.8rem}}
   .block.ing{display:flex;flex-direction:column;min-height:0}
   .block.ing .spark{flex:1;min-height:126px;display:flex}
+  .block.ing.ov{margin:0 0 1.8rem}
+  .block.ing.ov .spark{flex:none;min-height:52px;margin-top:.3rem}
   .ingnow{display:flex;align-items:baseline;gap:.5rem;margin:.1rem 0 .7rem}
   .ingnow .v{font-size:22px;font-weight:500;letter-spacing:-.015em;font-variant-numeric:tabular-nums;color:var(--shu-ink)}
   .ingnow .u{font-size:11px;color:var(--dim)}
@@ -182,12 +184,12 @@
   .sethead .mark{width:24px;height:20px}
   .sethead b{font-family:var(--sans);font-size:15px;font-weight:600}
   .sethead .x{margin-left:auto}
-  .setmain{flex:1;display:flex;min-height:0;max-width:1020px;width:100%;margin:0 auto;padding:0 clamp(1.1rem,4vw,2.2rem)}
+  .setmain{display:flex;min-height:0}
   .settabs{flex:none;width:150px;padding:1.5rem 0;display:flex;flex-direction:column;gap:.2rem;border-right:1px solid var(--hair)}
   .settab{text-align:left;background:none;border:none;border-radius:8px;padding:.55rem .7rem;font-family:var(--sans);font-size:13px;color:var(--dim);cursor:pointer}
   .settab:hover{color:var(--ink-2);background:var(--panel)}
   .settab.active{color:var(--ink);background:var(--panel);font-weight:500}
-  .setpanes{flex:1;min-width:0;overflow-y:auto;padding:1.5rem 0 1.5rem 1.8rem}
+  .setpanes{flex:1;min-width:0;padding:1.5rem 0 1.5rem 1.8rem}
   .setpane{display:flex;flex-direction:column;gap:1.3rem;max-width:580px}
   .paneh{margin:0}
   .panefoot{display:flex;align-items:center;gap:.7rem;margin-top:.4rem}
@@ -244,7 +246,7 @@
 
   <section class="toppane" id="pane-overview">
     <section class="rail" id="orail"></section>
-    <div class="block ing" style="margin:0 0 2.2rem">
+    <div class="block ing ov">
       <h3>Ingestion <span class="sub">last 30 min</span></h3>
       <div class="ingnow"><span class="v ingnow-v">0</span><span class="u">events/min · peak <b class="ingnow-peak">0</b></span></div>
       <div class="spark"></div>
@@ -295,12 +297,6 @@
   <div class="kchips" id="kchips"></div>
   </section>
 
-  <footer>
-    <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
-    <span>self-hosted</span><span class="sep">·</span><span>your keys, your data</span><span class="sep">·</span><span>routed over Tor</span><span class="sep">·</span><span>refreshes every 5s</span><span class="sep">·</span><span title="dashboard version served by torii">v{{VERSION}}</span>
-  </footer>
-</div>
-
 <div class="login" id="login" hidden>
   <div class="login-card">
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
@@ -313,13 +309,7 @@
   </div>
 </div>
 
-<div class="scrim" id="scrim"></div>
-<div class="settings" id="settings" hidden aria-label="Settings">
-  <header class="sethead">
-    <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
-    <b>Settings</b>
-    <button class="iconbtn x" id="close" aria-label="Close">✕</button>
-  </header>
+  <section class="toppane" id="pane-settings" hidden>
   <div class="setmain">
     <nav class="settabs" id="settabs">
       <button class="settab active" data-tab="relays">Relays</button>
@@ -385,6 +375,12 @@
       </section>
     </div>
   </div>
+  </section>
+
+  <footer>
+    <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
+    <span>self-hosted</span><span class="sep">·</span><span>your keys, your data</span><span class="sep">·</span><span>routed over Tor</span><span class="sep">·</span><span>refreshes every 5s</span><span class="sep">·</span><span title="dashboard version served by torii">v{{VERSION}}</span>
+  </footer>
 </div>
 
 <script nonce="{{NONCE}}">
@@ -420,12 +416,12 @@ function makeDropdown(btnId,menuId){
 }
 // top-level tabs (Overview / Activity / Settings)
 function showTop(name){
-  if(name==='settings'){ openSettings(); return; }
   document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
   document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
+  if(name==='settings') showTab('relays');
 }
 document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
-$('emptycta').onclick=()=>openSettings();
+$('emptycta').onclick=()=>showTop('settings');
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
 document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
@@ -574,17 +570,13 @@ document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',as
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));
 
-// settings (tabbed full-page)
-const settings=$('settings');
+// settings sub-tabs (Relays / Outbox / Aggregator / Network)
 const TABLOADERS={};
 function showTab(name){
   document.querySelectorAll('.settab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
   document.querySelectorAll('.setpane').forEach(p=>p.hidden=p.dataset.pane!==name);
   (TABLOADERS[name]||(()=>{}))();
 }
-function openSettings(){ settings.hidden=false; showTab('relays'); }
-function shut(){ settings.hidden=true; }
-$('close').onclick=shut;
 document.querySelectorAll('.settab').forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
 
 // ---- aggregator tab ----
@@ -665,7 +657,6 @@ $('netsave').onclick=async()=>{
     else { $('netnote').textContent='Error: '+((await r.text())||r.status); $('netnote').style.color='var(--shu-ink)'; }
   }catch(e){ $('netnote').textContent='Error saving'; $('netnote').style.color='var(--shu-ink)'; }
 };
-document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
 $('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
 $('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)t.classList.toggle('on');});
 $('kindtoggles').addEventListener('click',e=>{const k=e.target.closest('.kt');if(k)k.classList.toggle('on');});
