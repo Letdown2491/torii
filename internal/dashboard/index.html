@@ -203,11 +203,10 @@
   @media (max-width:640px){.setmain{flex-direction:column;padding-bottom:0}.settabs{width:auto;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--hair);padding:.5rem 0}.setpanes{padding:1.2rem 0}}
   .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
   .btn.p{background:var(--shu);border-color:var(--shu);color:#fff}
-  .toptabs{display:flex;gap:.15rem;margin-left:1.3rem}
+  .toptabs{display:flex;gap:.15rem;margin:0 auto}
   .toptab{background:none;border:none;border-radius:8px;padding:.42rem .85rem;font-family:var(--sans);font-size:13px;color:var(--dim);cursor:pointer}
   .toptab:hover{color:var(--ink-2)}
   .toptab.active{color:var(--ink);background:var(--panel);font-weight:500}
-  .ident{margin-left:auto}
   .toppane[hidden]{display:none}
   .n11{display:flex;flex-direction:column;gap:.55rem;font-size:12px}
   .n11 .row{display:flex;gap:.7rem;align-items:baseline}
@@ -473,18 +472,23 @@ function renderOverview(d){
   const rows=[['local','ws://'+location.host]];
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
+  const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
 }
 async function fetchNip11(){
   let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
   const lim=n.limitation||{};
   const rows=[
-    ['name',n.name||'torii'],['about',n.description||''],
-    ['software',((n.software||'torii')+' '+(n.version||'')).trim()],
-    ['nips',(n.supported_nips||[]).join(', ')],
-    ['access',(lim.auth_required?'auth required':'open')+(lim.restricted_writes?' · restricted writes':'')],
-    ['contact',n.contact||'']
-  ].filter(([,v])=>v&&(''+v).trim());
-  $('nip11').innerHTML=rows.map(([k,v])=>`<div class="row"><span class="k">${k}</span><span class="v${k==='nips'||k==='contact'?' mono':''}">${esc(v)}</span></div>`).join('');
+    {k:'name',v:n.name||'torii'},
+    {k:'about',v:n.description||''},
+    {k:'pubkey',v:'—',id:'n11pubkey',mono:true,keep:true},
+    {k:'software',v:n.software||'torii',mono:true,keep:true},
+    {k:'version',v:n.version||'',mono:true,keep:true},
+    {k:'nips',v:(n.supported_nips||[]).join(', '),mono:true},
+    {k:'access',v:(lim.auth_required?'auth required':'open')+(lim.restricted_writes?' · restricted writes':'')},
+    {k:'contact',v:n.contact||''}
+  ].filter(r=>r.keep||(r.v&&(''+r.v).trim()));
+  $('nip11').innerHTML=rows.map(r=>`<div class="row"><span class="k">${r.k}</span><span class="v${r.mono?' mono':''}"${r.id?` id="${r.id}"`:''} title="${esc(r.v)}">${esc(r.v)}</span></div>`).join('');
+  if(lastD&&lastD.owner) $('n11pubkey').textContent=lastD.owner;
 }
 function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);

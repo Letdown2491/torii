@@ -144,6 +144,7 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 
 type statsResponse struct {
 	Name       string      `json:"name"`
+	Owner      string      `json:"owner"` // relay owner hex, for the Overview (not in the public NIP-11)
 	ServiceURL string      `json:"serviceUrl"`
 	Onion      string      `json:"onion"`
 	Tor        bool        `json:"tor"`
@@ -212,8 +213,12 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 
 	kinds, stored := s.kindCounts()
 
+	owner := ""
+	if pk, ok := s.conf().OwnerPubkey(); ok {
+		owner = pk.Hex()
+	}
 	writeJSON(w, statsResponse{
-		Name: s.conf().RelayInfo.Name, ServiceURL: s.conf().ServiceURL,
+		Name: s.conf().RelayInfo.Name, Owner: owner, ServiceURL: s.conf().ServiceURL,
 		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled, Members: len(s.conf().ResolvedMembers()),
 		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
 		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
