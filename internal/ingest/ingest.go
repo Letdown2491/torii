@@ -423,6 +423,10 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 	e.log.Printf("ingest: live feed across %d relays covering %d authors (one batched REQ per relay)",
 		len(routing), len(authors))
 
+	// Mirror each member's inbox: collect events that tag them from their own
+	// read relays. torii stays invisible in everyone's public relay list.
+	e.startInbox(streamCtx, since)
+
 	// Fill history behind the live window in the background, store-only so old
 	// events don't spam connected clients as if they were new.
 	if doBackfill {
