@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.1.19"
+const Version = "0.1.20"
 
 // New constructs the relay: NIP-11 info, storage wiring, and access control.
 //
@@ -26,8 +26,11 @@ func New(cfg *config.Config, store eventstore.Store) (*khatru.Relay, *Access) {
 	relay.Info.Contact = cfg.RelayInfo.Contact
 	relay.Info.Software = "https://github.com/Letdown2491/torii"
 	relay.Info.Version = Version
-	// NIP-01 (core), NIP-11 (info), NIP-42 (auth). Negentropy (77) lands in Phase 5.
-	relay.Info.SupportedNIPs = []any{1, 11, 42}
+	// Advertise what the relay actually serves to clients: core (1), deletes (9),
+	// info (11), expiration (40), auth (42), COUNT (45), protected (70), negentropy
+	// (77). NIP-86 (management) is appended by wireManagement. NIP-50 (search) and
+	// NIP-67 (completeness) are intentionally absent — unimplemented / blocked upstream.
+	relay.Info.SupportedNIPs = []any{1, 9, 11, 40, 42, 45, 70, 77}
 	// Advertise the private posture: auth required to read, writes restricted.
 	// This is a read-aggregator, not a public write target, so it should never be
 	// listed in anyone's kind:10002.
