@@ -1,8 +1,9 @@
 // Package dashboard serves torii's built-in operational dashboard: the relay
-// profiler table plus ingestion and storage stats.
+// profiler, ingestion/storage stats, control actions, and settings.
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,35 +17,35 @@ import (
 
 	"torii/internal/config"
 	"torii/internal/ingest"
+	"torii/internal/retention"
 )
 
 // Server renders the dashboard from live ingestion and store state.
 type Server struct {
-	cfg     *config.Config
-	store   eventstore.Store
-	eng     *ingest.Engine
-	dataDir string
+	cfg        *config.Config
+	store      eventstore.Store
+	eng        *ingest.Engine
+	gc         *retention.GC
+	dataDir    string
+	configPath string
 }
 
-func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, dataDir string) *Server {
-	return &Server{cfg: cfg, store: store, eng: eng, dataDir: dataDir}
+func New(cfg *config.Config, store eventstore.Store, eng *ingest.Engine, gc *retention.GC, dataDir, configPath string) *Server {
+	return &Server{cfg: cfg, store: store, eng: eng, gc: gc, dataDir: dataDir, configPath: configPath}
 }
 
 // Register mounts the dashboard on the relay's HTTP mux.
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/api/control", s.handleControl)
+	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/healthz", s.handleHealth)
 }
 
 // handleHealth is an unauthenticated liveness probe for Docker/Start9 health checks.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("content-type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":   "ok",
-		"authors":  s.eng.AuthorCount(),
-		"ingested": s.eng.Ingested(),
-	})
+	writeJSON(w, map[string]any{"status": "ok", "authors": s.eng.AuthorCount(), "ingested": s.eng.Ingested()})
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -66,14 +67,20 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 type statsResponse struct {
 	Name       string      `json:"name"`
+	ServiceURL string      `json:"serviceUrl"`
 	Ingested   uint64      `json:"ingested"`
 	Authors    int         `json:"authors"`
 	Relays     int         `json:"relays"`
 	Productive int         `json:"productive"`
 	Dead       int         `json:"dead"`
-	Delivered  int64       `json:"delivered"` // events attributed to relays (live + backfill)
-	Stored     int64       `json:"stored"`    // actual events in the store
+	Idle       int         `json:"idle"`
+	Delivered  int64       `json:"delivered"`
+	Stored     int64       `json:"stored"`
 	DBBytes    int64       `json:"dbBytes"`
+	NegCapable int         `json:"negCapable"`
+	NegChecked int         `json:"negChecked"`
+	NegGained  int64       `json:"negGained"`
+	Series     []int       `json:"series"`
 	Kinds      []kindCount `json:"kinds"`
 	RelayRows  []relayRow  `json:"relayRows"`
 }
@@ -90,7 +97,7 @@ type relayRow struct {
 	EOSEMillis   int64  `json:"eoseMs"`
 	LastEventAgo string `json:"lastEventAgo"`
 	Dead         bool   `json:"dead"`
-	Neg          string `json:"neg"` // "", "yes", "no"
+	Neg          string `json:"neg"`
 	NegGained    int64  `json:"negGained"`
 }
 
@@ -101,6 +108,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	relays, productive, dead, events := s.eng.Profiler().Totals()
 
+	var negCap, negChk int
+	var negGained int64
 	rows := make([]relayRow, 0)
 	for _, st := range s.eng.Profiler().Snapshot() {
 		ago := "—"
@@ -109,12 +118,15 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 		neg := ""
 		if st.NegChecked {
+			negChk++
 			if st.NegSupported {
 				neg = "yes"
+				negCap++
 			} else {
 				neg = "no"
 			}
 		}
+		negGained += st.NegGained
 		rows = append(rows, relayRow{
 			URL: st.URL, Authors: st.Authors, Events: st.Events,
 			EOSEMillis: st.EOSEMillis, LastEventAgo: ago, Dead: st.DeadWeight(),
@@ -131,14 +143,144 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("content-type", "application/json")
-	_ = json.NewEncoder(w).Encode(statsResponse{
-		Name:     s.cfg.RelayInfo.Name,
+	writeJSON(w, statsResponse{
+		Name: s.cfg.RelayInfo.Name, ServiceURL: s.cfg.ServiceURL,
 		Ingested: s.eng.Ingested(), Authors: s.eng.AuthorCount(),
-		Relays: relays, Productive: productive, Dead: dead,
-		Delivered: events, Stored: stored,
-		DBBytes: dirSize(s.dataDir), Kinds: kinds, RelayRows: rows,
+		Relays: relays, Productive: productive, Dead: dead, Idle: relays - productive - dead,
+		Delivered: events, Stored: stored, DBBytes: dirSize(s.dataDir),
+		NegCapable: negCap, NegChecked: negChk, NegGained: negGained,
+		Series: s.eng.IngestSeries(), Kinds: kinds, RelayRows: rows,
 	})
+}
+
+// handleControl triggers a one-off ingestion/maintenance action.
+func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) || r.Method != http.MethodPost {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	switch r.URL.Query().Get("action") {
+	case "backfill":
+		s.eng.TriggerBackfill()
+	case "reconcile":
+		s.eng.TriggerReconcile()
+	case "resolve":
+		s.eng.TriggerResolve()
+	case "prune":
+		go s.gc.Once(context.Background())
+	default:
+		http.Error(w, "unknown action", http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "started"})
+}
+
+// ---- settings ----
+
+type settingsMember struct {
+	Pubkey string `json:"pubkey"`
+	Ingest bool   `json:"ingest"`
+}
+
+type settingsPayload struct {
+	Members   []settingsMember `json:"members"`
+	Kinds     []int            `json:"kinds"`
+	Retention struct {
+		Notes    int `json:"notes"`
+		Media    int `json:"media"`
+		LongForm int `json:"longform"`
+		GlobalGB int `json:"globalGB"`
+	} `json:"retention"`
+	Tor struct {
+		Enabled bool   `json:"enabled"`
+		Socks5  string `json:"socks5"`
+	} `json:"tor"`
+	Discovery []string `json:"discovery"`
+	Token     string   `json:"token"`
+}
+
+var (
+	tierNotes = []int{1, 6, 16, 1111}
+	tierMedia = []int{20, 21, 22, 34235, 34236}
+	tierLong  = []int{9802, 1337, 30023, 30818, 30402}
+)
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodPost {
+		s.saveConfig(w, r)
+		return
+	}
+	// GET: current editable settings
+	p := settingsPayload{Kinds: s.cfg.Ingest.Kinds, Discovery: s.cfg.Discovery.Relays, Token: s.cfg.Dashboard.Token}
+	for _, m := range s.cfg.Members {
+		ingest := m.Ingest == nil || *m.Ingest
+		p.Members = append(p.Members, settingsMember{Pubkey: m.Pubkey, Ingest: ingest})
+	}
+	p.Retention.Notes = tierDays(s.cfg.Retention.Tiers, 1, s.cfg.Retention.DefaultDays)
+	p.Retention.Media = tierDays(s.cfg.Retention.Tiers, 20, s.cfg.Retention.DefaultDays)
+	p.Retention.LongForm = tierDays(s.cfg.Retention.Tiers, 30023, s.cfg.Retention.DefaultDays)
+	p.Retention.GlobalGB = s.cfg.Retention.GlobalMaxGB
+	p.Tor.Enabled = s.cfg.Tor.Enabled
+	p.Tor.Socks5 = s.cfg.Tor.Socks5
+	writeJSON(w, p)
+}
+
+func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
+	var p settingsPayload
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Assemble a fresh config from the running one plus the edited fields, then
+	// persist it. Non-hot-reloadable changes (Tor, bind) take effect on restart.
+	nc := *s.cfg
+	nc.Members = make([]config.Member, 0, len(p.Members))
+	for _, m := range p.Members {
+		ing := m.Ingest
+		nc.Members = append(nc.Members, config.Member{Pubkey: m.Pubkey, Ingest: &ing})
+	}
+	nc.Ingest.Kinds = p.Kinds
+	nc.Retention.Tiers = []config.RetentionTier{
+		{Days: p.Retention.Notes, Kinds: tierNotes},
+		{Days: p.Retention.Media, Kinds: tierMedia},
+		{Days: p.Retention.LongForm, Kinds: tierLong},
+	}
+	nc.Retention.GlobalMaxGB = p.Retention.GlobalGB
+	nc.Tor.Enabled = p.Tor.Enabled
+	if p.Tor.Socks5 != "" {
+		nc.Tor.Socks5 = p.Tor.Socks5
+	}
+	nc.Discovery.Relays = p.Discovery
+	nc.Dashboard.Token = p.Token
+
+	if err := config.Save(&nc, s.configPath); err != nil {
+		http.Error(w, "could not write config: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "saved", "note": "restart torii to apply"})
+}
+
+func tierDays(tiers []config.RetentionTier, kind, def int) int {
+	for _, t := range tiers {
+		for _, k := range t.Kinds {
+			if k == kind {
+				return t.Days
+			}
+		}
+	}
+	return def
+}
+
+// ---- helpers ----
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("content-type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func shortDur(d time.Duration) string {
@@ -152,7 +294,6 @@ func shortDur(d time.Duration) string {
 	}
 }
 
-// dirSize sums actual on-disk block usage (sparse-aware) under dir.
 func dirSize(dir string) int64 {
 	var total int64
 	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {

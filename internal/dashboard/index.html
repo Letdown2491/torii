@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>torii · dashboard</title>
+<style>
+  :root{
+    --bg:#141210; --panel:#1a1613; --panel-2:#201b17; --line:#2a231e; --hair:#221d19;
+    --ink:#ece5db; --ink-2:#c4baad; --dim:#8b8175; --faint:#564e46;
+    --shu:#e0533b; --shu-ink:#ff6a4f; --shu-soft:rgba(224,83,59,.11);
+    --jade:#6cbf93; --jade-soft:rgba(108,191,147,.13);
+    --radius:12px;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:light){:root{
+    --bg:#f0ebe2; --panel:#fbf8f2; --panel-2:#f1eae0; --line:#e4dbcd; --hair:#eae3d7;
+    --ink:#221d18; --ink-2:#4b4239; --dim:#7a7064; --faint:#a89d8d;
+    --shu:#cf4126; --shu-ink:#bd3a20; --shu-soft:rgba(207,65,38,.08);
+    --jade:#2f9d68; --jade-soft:rgba(47,157,104,.1);
+  }}
+  :root[data-theme="dark"]{--bg:#141210;--panel:#1a1613;--panel-2:#201b17;--line:#2a231e;--hair:#221d19;--ink:#ece5db;--ink-2:#c4baad;--dim:#8b8175;--faint:#564e46;--shu:#e0533b;--shu-ink:#ff6a4f;--shu-soft:rgba(224,83,59,.11);--jade:#6cbf93;--jade-soft:rgba(108,191,147,.13);}
+  :root[data-theme="light"]{--bg:#f0ebe2;--panel:#fbf8f2;--panel-2:#f1eae0;--line:#e4dbcd;--hair:#eae3d7;--ink:#221d18;--ink-2:#4b4239;--dim:#7a7064;--faint:#a89d8d;--shu:#cf4126;--shu-ink:#bd3a20;--shu-soft:rgba(207,65,38,.08);--jade:#2f9d68;--jade-soft:rgba(47,157,104,.1);}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--mono);font-size:13.5px;line-height:1.55;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1020px;margin:0 auto;padding:0 clamp(1.1rem,4vw,2.2rem)}
+  .lbl{font-family:var(--sans);font-size:10px;letter-spacing:.15em;text-transform:uppercase;color:var(--dim)}
+  .iconbtn{background:transparent;border:1px solid var(--line);border-radius:8px;width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;color:var(--dim);transition:color .15s,border-color .15s}
+  .iconbtn:hover{color:var(--ink);border-color:var(--shu)}
+  .iconbtn:focus-visible{outline:2px solid var(--shu);outline-offset:2px}
+  header{display:flex;align-items:center;gap:.85rem;padding:1.7rem 0 1.4rem}
+  .mark{width:29px;height:25px;flex:none}.mark rect{fill:var(--shu)}
+  .brand b{font-family:var(--sans);font-weight:640;font-size:16.5px;letter-spacing:.01em;display:block;line-height:1.1}
+  .brand span{font-size:10.5px;color:var(--dim);letter-spacing:.04em}
+  .onion{margin-left:auto;display:flex;align-items:center;gap:.5rem;font-size:11px;color:var(--ink-2);background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:.32rem .78rem;max-width:100%;overflow:hidden}
+  .onion .k{color:var(--faint)}.onion b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dot{width:7px;height:7px;border-radius:99px;background:var(--jade);flex:none}
+  @media (prefers-reduced-motion:no-preference){.dot{animation:pulse 2.8s ease-out infinite}}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 var(--jade-soft)}70%{box-shadow:0 0 0 8px transparent}100%{box-shadow:0 0 0 0 transparent}}
+  .clock{font-size:11px;color:var(--dim)}
+  .rail{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1.5rem 1.3rem;margin:0 0 2.2rem;padding:1.5rem 0;border-top:1px solid var(--hair);border-bottom:1px solid var(--hair)}
+  @media (max-width:720px){.rail{grid-template-columns:repeat(3,1fr)}}
+  @media (max-width:430px){.rail{grid-template-columns:repeat(2,1fr)}}
+  .stat .v{font-size:24px;font-weight:500;letter-spacing:-.015em;line-height:1;font-variant-numeric:tabular-nums}
+  .stat .v small{font-size:12px;color:var(--dim);font-weight:400}
+  .stat .l{margin-top:.5rem}
+  .stat .s{margin-top:.25rem;color:var(--faint);font-size:10.5px}
+  .stat.key .v{color:var(--shu-ink)}
+  h3{font-family:var(--sans);font-size:12.5px;font-weight:600;margin:0 0 .3rem;display:flex;align-items:baseline;gap:.5rem}
+  h3 .sub{font-family:var(--mono);font-size:11px;color:var(--dim);font-weight:400;letter-spacing:0}
+  .cap{font-size:12px;color:var(--dim);margin:0 0 1.2rem;line-height:1.6}
+  .cap b{color:var(--shu-ink);font-weight:600}
+  .grid{display:grid;grid-template-columns:1.6fr 1fr;gap:2rem;align-items:stretch}
+  @media (max-width:800px){.grid{grid-template-columns:1fr;gap:1.8rem}}
+  .rightcol{display:flex;flex-direction:column;gap:1.9rem;min-height:0}
+  .block.grow{flex:1;display:flex;flex-direction:column;min-height:0}
+  .block.grow .spark{flex:1;min-height:140px;display:flex}
+  .bars{display:flex;flex-direction:column;gap:.8rem}
+  .bar{display:grid;grid-template-columns:118px 1fr auto;align-items:center;gap:.8rem;font-size:12px}
+  .bar .rn{color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .track{height:6px;background:var(--panel-2);border-radius:99px;overflow:hidden}
+  .fill{height:100%;border-radius:99px;background:var(--shu);transform-origin:left;transition:transform 1s cubic-bezier(.2,.7,.2,1)}
+  .bar .rv{color:var(--dim);white-space:nowrap;min-width:74px;text-align:right;font-variant-numeric:tabular-nums}
+  .bar .rv b{color:var(--ink);font-weight:500}
+  .fleet{display:flex;align-items:center;gap:1.3rem}
+  .ring{position:relative;width:108px;height:108px;flex:none}
+  .ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+  .ring .c .big{font-size:23px;font-weight:550;font-variant-numeric:tabular-nums}
+  .ring .c .small{font-size:9px;color:var(--dim);letter-spacing:.13em;text-transform:uppercase;font-family:var(--sans);margin-top:2px}
+  .legend{display:flex;flex-direction:column;gap:.65rem;font-size:12px;flex:1}
+  .legend .row{display:flex;align-items:center;gap:.6rem}
+  .legend .sw{width:9px;height:9px;border-radius:2px;flex:none}
+  .legend .row b{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:500}
+  .legend .row span{color:var(--dim)}
+  .spark svg{display:block;width:100%;height:100%}
+  h2{font-family:var(--sans);font-weight:600;font-size:12px;letter-spacing:.03em;color:var(--ink-2);margin:2.2rem 0 1rem;display:flex;align-items:baseline;gap:.55rem}
+  h2 .sub{font-family:var(--mono);font-size:11px;color:var(--dim);font-weight:400;letter-spacing:0}
+  .controls{display:flex;flex-wrap:wrap;gap:.6rem}
+  button.act{font-family:var(--mono);font-size:12px;color:var(--ink-2);background:transparent;border:1px solid var(--line);border-radius:9px;padding:.55rem .95rem;cursor:pointer;display:inline-flex;gap:.5rem;align-items:center;transition:color .15s,border-color .15s,background .15s,transform .08s}
+  button.act:hover{color:var(--ink);border-color:var(--shu);background:var(--shu-soft)}
+  button.act:active{transform:translateY(1px)}
+  button.act:disabled{opacity:.6;cursor:default}
+  button.act:focus-visible{outline:2px solid var(--shu);outline-offset:2px}
+  button.act .g{color:var(--shu-ink);font-size:13px}
+  .tblwrap{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:12px;min-width:620px}
+  th,td{text-align:left;padding:.58rem .3rem;white-space:nowrap}
+  th:first-child,td:first-child{padding-left:.1rem}
+  thead th{color:var(--dim);font-weight:500;font-family:var(--sans);font-size:10px;letter-spacing:.07em;text-transform:uppercase;border-bottom:1px solid var(--line)}
+  tbody tr{border-bottom:1px solid var(--hair)}tbody tr:last-child{border-bottom:none}
+  tbody tr.dead td{color:var(--faint)}
+  td.r{text-align:right;font-variant-numeric:tabular-nums}
+  .pill{font-size:10px;font-family:var(--sans);letter-spacing:.04em;padding:.08rem .5rem;border-radius:99px}
+  .pill.live{background:var(--jade-soft);color:var(--jade)}
+  .pill.dead{color:var(--faint);border:1px solid var(--line)}
+  .neg-y{color:var(--jade)}.neg-n{color:var(--faint)}
+  .kbar{display:flex;height:12px;border-radius:4px;overflow:hidden;margin-bottom:.85rem}
+  .kbar span{height:100%}
+  .kchips{display:flex;flex-wrap:wrap;gap:.5rem}
+  .kchip{font-size:11.5px;color:var(--ink-2)}
+  .kchip i{width:8px;height:8px;border-radius:2px;display:inline-block;margin-right:.4rem}
+  .kchip b{color:var(--ink);font-weight:500}
+  footer{margin:2.6rem 0 2.4rem;padding-top:1.4rem;border-top:1px solid var(--hair);display:flex;align-items:center;gap:.7rem;color:var(--faint);font-size:11px;flex-wrap:wrap}
+  footer .m{width:17px;height:14px;flex:none}footer .m rect{fill:var(--faint)}
+  footer .sep{opacity:.5}
+  .scrim{position:fixed;inset:0;background:rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .25s;z-index:40}
+  .scrim.open{opacity:1;pointer-events:auto}
+  .drawer{position:fixed;top:0;right:0;height:100%;width:min(400px,92vw);background:var(--panel);border-left:1px solid var(--line);z-index:50;transform:translateX(100%);transition:transform .28s cubic-bezier(.3,.7,.2,1);display:flex;flex-direction:column}
+  @media (prefers-reduced-motion:reduce){.drawer,.scrim{transition:none}}
+  .drawer.open{transform:none}
+  .dhead{display:flex;align-items:center;gap:.6rem;padding:1.1rem 1.2rem;border-bottom:1px solid var(--hair)}
+  .dhead b{font-family:var(--sans);font-size:13px}.dhead .x{margin-left:auto}
+  .dbody{overflow-y:auto;padding:1.1rem 1.2rem;display:flex;flex-direction:column;gap:1.5rem}
+  .sect > .st{font-family:var(--sans);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin-bottom:.6rem;display:flex;align-items:baseline;gap:.5rem}
+  .sect > .st .hint{letter-spacing:0;text-transform:none;color:var(--faint);font-family:var(--mono);font-size:10.5px}
+  .mem{display:flex;align-items:center;gap:.6rem;padding:.5rem .6rem;border:1px solid var(--hair);border-radius:8px;margin-bottom:.45rem;font-size:11.5px}
+  .mem .id{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+  .mem .rm{margin-left:auto;color:var(--faint);cursor:pointer;background:none;border:none;font-size:14px}
+  .mem .rm:hover{color:var(--shu)}
+  .tgl{flex:none;width:34px;height:19px;border-radius:99px;background:var(--panel-2);border:1px solid var(--line);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
+  .tgl::after{content:"";position:absolute;top:1.5px;left:1.5px;width:14px;height:14px;border-radius:99px;background:var(--dim);transition:transform .15s,background .15s}
+  .tgl.on{background:var(--shu-soft);border-color:var(--shu)}.tgl.on::after{transform:translateX(15px);background:var(--shu)}
+  .field{display:block;width:100%;font-family:var(--mono);font-size:12px;color:var(--ink);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:.5rem .65rem}
+  .field:focus{outline:none;border-color:var(--shu)}
+  .addrow{display:flex;gap:.5rem;margin-top:.5rem}
+  .kk{display:flex;flex-wrap:wrap;gap:.4rem}
+  .kk .kt{font-size:11px;padding:.22rem .5rem;border-radius:6px;border:1px solid var(--line);color:var(--faint);cursor:pointer;user-select:none}
+  .kk .kt.on{color:var(--ink);border-color:var(--shu);background:var(--shu-soft)}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
+  .lab{font-size:10.5px;color:var(--dim);margin-bottom:.25rem;display:block}
+  .toggle-line{display:flex;align-items:center;gap:.6rem;font-size:12px;color:var(--ink-2)}
+  .dfoot{margin-top:auto;padding:1rem 1.2rem;border-top:1px solid var(--hair);display:flex;gap:.6rem;align-items:center}
+  .savenote{font-size:11px;color:var(--jade);margin-right:auto}
+  .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
+  .btn.p{background:var(--shu);border-color:var(--shu);color:#fff}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
+    <div class="brand"><b>torii</b><span>private outbox aggregator</span></div>
+    <div class="onion" title="your relay's address"><span class="k">relay</span><b id="onion">local</b></div>
+    <span class="dot" title="ingesting"></span><span class="clock" id="clock">—</span>
+    <button class="iconbtn" id="gear" title="Settings" aria-label="Settings"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg></button>
+  </header>
+
+  <section class="rail" id="rail"></section>
+
+  <div class="grid">
+    <div class="block">
+      <h3>Source relay productivity</h3>
+      <p class="cap" id="deadcap">resolving source relays…</p>
+      <div class="bars" id="bars"></div>
+    </div>
+    <div class="rightcol">
+      <div class="block">
+        <h3>Fleet <span class="sub">delivering</span></h3>
+        <div class="fleet">
+          <div class="ring" id="ring"><div class="c"><span class="big" id="prodpct">—</span><span class="small">delivering</span></div></div>
+          <div class="legend" id="legend"></div>
+        </div>
+      </div>
+      <div class="block grow">
+        <h3>Ingestion <span class="sub">events / min · 30 min</span></h3>
+        <div class="spark" id="spark"></div>
+      </div>
+    </div>
+  </div>
+
+  <h2>Controls</h2>
+  <div class="controls">
+    <button class="act" data-act="backfill"><span class="g">↻</span> Backfill now</button>
+    <button class="act" data-act="reconcile"><span class="g">⇄</span> Negentropy reconcile</button>
+    <button class="act" data-act="resolve"><span class="g">⟳</span> Re-resolve follow graph</button>
+    <button class="act" data-act="prune"><span class="g">⌫</span> Prune now</button>
+  </div>
+
+  <h2>Source relays <span class="sub" id="relaycount"></span></h2>
+  <div class="tblwrap"><table>
+    <thead><tr><th>relay</th><th style="text-align:right">authors</th><th style="text-align:right">events</th><th style="text-align:right">EOSE</th><th style="text-align:right">last</th><th>status</th><th>NIP-77</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table></div>
+
+  <h2>Stored by kind <span class="sub" id="kindtotal"></span></h2>
+  <div class="kbar" id="kbar"></div>
+  <div class="kchips" id="kchips"></div>
+
+  <footer>
+    <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
+    <span>self-hosted</span><span class="sep">·</span><span>your keys, your data</span><span class="sep">·</span><span>routed over Tor</span><span class="sep">·</span><span>refreshes every 3s</span>
+  </footer>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-label="Settings">
+  <div class="dhead"><b>Settings</b><button class="iconbtn x" id="close" aria-label="Close">✕</button></div>
+  <div class="dbody">
+    <div class="sect"><div class="st">members <span class="hint">npubs allowed to read (NIP-42)</span></div>
+      <div id="members"></div>
+      <div class="addrow"><input class="field" id="addnpub" placeholder="npub1… or hex"><button class="btn" id="addbtn">Add</button></div>
+    </div>
+    <div class="sect"><div class="st">ingest kinds <span class="hint">what to aggregate</span></div><div class="kk" id="kindtoggles"></div></div>
+    <div class="sect"><div class="st">retention <span class="hint">days by tier · global cap</span></div>
+      <div class="row2">
+        <div><span class="lab">notes / reposts</span><input class="field" id="r_notes"></div>
+        <div><span class="lab">media</span><input class="field" id="r_media"></div>
+        <div><span class="lab">long-form</span><input class="field" id="r_long"></div>
+        <div><span class="lab">global cap (GB)</span><input class="field" id="r_gb"></div>
+      </div>
+    </div>
+    <div class="sect"><div class="st">tor</div>
+      <div class="toggle-line" style="margin-bottom:.6rem"><span class="tgl" id="tor_en"></span> route outbound over Tor</div>
+      <input class="field" id="tor_socks" aria-label="socks5">
+    </div>
+    <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
+      <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
+    </div>
+    <div class="sect"><div class="st">dashboard access</div>
+      <span class="lab">token (blank = localhost only)</span><input class="field" id="token" placeholder="—">
+    </div>
+  </div>
+  <div class="dfoot"><span class="savenote" id="savenote"></span><button class="btn" id="cancel">Close</button><button class="btn p" id="save">Save &amp; reload</button></div>
+</aside>
+
+<script>
+const qs=location.search;
+const withTok=b=>b+(qs?((b.includes('?')?'&':'?')+qs.slice(1)):'');
+const $=id=>document.getElementById(id);
+const fmt=n=>Number(n||0).toLocaleString();
+const bytes=b=>b<1048576?(b/1024).toFixed(0)+' KiB':b<1073741824?(b/1048576).toFixed(1)+' MiB':(b/1073741824).toFixed(2)+' GiB';
+const host=u=>(u||'').replace(/^wss?:\/\//,'');
+
+async function tick(){
+  let d; try{ d=await (await fetch(withTok('/api/stats'))).json(); }catch(e){ return; }
+  $('clock').textContent=new Date().toLocaleTimeString();
+  $('onion').textContent=d.serviceUrl?host(d.serviceUrl):'local';
+  renderRail(d); renderBars(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d);
+}
+function renderRail(d){
+  const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
+  $('rail').innerHTML=[
+    ['events stored',fmt(d.stored),true,''],['authors',fmt(d.authors),false,''],
+    ['source relays',fmt(d.relays),false,`${d.productive} live · ${d.dead} dead`],
+    ['negentropy',neg,false,d.negGained?`+${fmt(d.negGained)} gap-filled`:''],
+    ['ingested',fmt(d.ingested),false,'this session'],['db size',bytes(d.dbBytes),false,'']
+  ].map(([l,v,k,s])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl">${l}</div>${s?`<div class="s">${s}</div>`:''}</div>`).join('');
+}
+function renderBars(d){
+  const live=(d.relayRows||[]).filter(r=>r.events>0).slice(0,9);
+  const dpct=d.relays?Math.round(100*d.dead/d.relays):0;
+  $('deadcap').innerHTML=`<b>${d.dead} of ${d.relays} relays (${dpct}%) deliver ~0 events</b> for your feed — torii collapses that fan-out into a single local query, and the dead weight falls away.`;
+  if(!live.length){$('bars').innerHTML='<span style="color:var(--faint)">no events yet…</span>';return;}
+  const mx=Math.max(...live.map(r=>r.events));
+  $('bars').innerHTML=live.map(r=>`<div class="bar"><span class="rn" title="${host(r.url)}">${host(r.url)}</span><div class="track"><div class="fill" style="transform:scaleX(${r.events/mx})"></div></div><span class="rv"><b>${fmt(r.events)}</b> · ${r.eoseMs?r.eoseMs+'ms':'—'}</span></div>`).join('');
+}
+function renderRing(d){
+  const frac=d.relays?d.productive/d.relays:0,r=48,c=54,circ=2*Math.PI*r;
+  $('ring').querySelector('svg')?.remove();
+  $('ring').insertAdjacentHTML('afterbegin',`<svg width="108" height="108" viewBox="0 0 108 108"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--panel-2)" stroke-width="7"/><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--shu)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${(frac*circ).toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/></svg>`);
+  $('prodpct').textContent=Math.round(100*frac)+'%';
+  $('legend').innerHTML=[['var(--shu)','delivering',d.productive],['var(--faint)','dead weight',d.dead],['var(--line)','idle',d.idle]].map(([col,l,v])=>`<div class="row"><span class="sw" style="background:${col}"></span><span>${l}</span><b>${v}</b></div>`).join('');
+}
+function renderSpark(d){
+  const s=d.series&&d.series.length?d.series:[0],w=1000,h=100,pad=8,mx=Math.max(1,...s);
+  const X=i=>pad+i*(w-2*pad)/Math.max(1,s.length-1),Y=v=>h-pad-(v/mx)*(h-2*pad);
+  let path='M '+X(0)+' '+Y(s[0]);s.forEach((v,i)=>{if(i)path+=' L '+X(i)+' '+Y(v)});
+  const ex=X(s.length-1),ey=Y(s[s.length-1]);
+  $('spark').innerHTML=`<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--shu)" stop-opacity=".22"/><stop offset="1" stop-color="var(--shu)" stop-opacity="0"/></linearGradient></defs><path d="${path} L ${ex} ${h} L ${X(0)} ${h} Z" fill="url(#ag)"/><path d="${path}" fill="none" stroke="var(--shu)" stroke-width="2" vector-effect="non-scaling-stroke"/><circle cx="${ex}" cy="${ey}" r="3" fill="var(--shu-ink)"/></svg>`;
+}
+function renderTable(d){
+  $('relaycount').textContent=`${d.relays} total · ${d.productive} live · ${d.dead} dead`;
+  $('rows').innerHTML=(d.relayRows||[]).map(r=>`<tr class="${r.dead?'dead':''}"><td>${host(r.url)}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${r.eoseMs?r.eoseMs+'ms':'—'}</td><td class="r">${r.lastEventAgo}</td><td>${r.dead?'<span class="pill dead">dead</span>':'<span class="pill live">live</span>'}</td><td>${r.neg==='yes'?'<span class="neg-y">✓</span>':(r.neg==='no'?'<span class="neg-n">✗</span>':'—')}</td></tr>`).join('');
+}
+const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
+function renderKinds(d){
+  const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
+  $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;
+  $('kbar').innerHTML=ks.map((k,i)=>`<span style="width:${100*k.count/tot}%;background:${KCOL[i%KCOL.length]}" title="kind ${k.kind}: ${fmt(k.count)}"></span>`).join('');
+  $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip"><i style="background:${KCOL[i%KCOL.length]}"></i>kind ${k.kind} <b>${fmt(k.count)}</b></span>`).join('');
+}
+tick(); setInterval(tick,3000);
+
+// controls
+document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',async()=>{
+  const act=b.dataset.act,old=b.innerHTML;b.disabled=true;
+  try{ await fetch(withTok('/api/control?action='+act),{method:'POST'}); b.innerHTML='<span class="g">✓</span> started'; }
+  catch(e){ b.innerHTML='error'; }
+  setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
+}));
+
+// settings drawer
+const drawer=$('drawer'),scrim=$('scrim');
+function memRow(m){return `<div class="mem" data-pk="${m.pubkey}"><span class="tgl${m.ingest?' on':''}" data-t title="ingest this member's follows"></span><span class="id">${m.pubkey}</span><button class="rm" title="remove">✕</button></div>`;}
+async function openSettings(){
+  let c; try{ c=await (await fetch(withTok('/api/config'))).json(); }catch(e){ return; }
+  $('members').innerHTML=(c.members||[]).map(memRow).join('');
+  const on=new Set(c.kinds||[]);const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i);
+  $('kindtoggles').innerHTML=all.map(k=>`<span class="kt${on.has(k)?' on':''}" data-k="${k}">${k}</span>`).join('');
+  $('r_notes').value=c.retention.notes;$('r_media').value=c.retention.media;$('r_long').value=c.retention.longform;$('r_gb').value=c.retention.globalGB;
+  $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
+  $('disc').value=(c.discovery||[]).join('\n');$('token').value=c.token||'';
+  $('savenote').textContent='';drawer.classList.add('open');scrim.classList.add('open');
+}
+function shut(){drawer.classList.remove('open');scrim.classList.remove('open');}
+$('gear').onclick=openSettings;$('close').onclick=shut;$('cancel').onclick=shut;scrim.onclick=shut;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')shut();});
+$('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
+$('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)t.classList.toggle('on');});
+$('kindtoggles').addEventListener('click',e=>{const k=e.target.closest('.kt');if(k)k.classList.toggle('on');});
+$('tor_en').onclick=()=>$('tor_en').classList.toggle('on');
+$('save').onclick=async()=>{
+  const body={
+    members:[...document.querySelectorAll('#members .mem')].map(el=>({pubkey:el.dataset.pk,ingest:el.querySelector('.tgl').classList.contains('on')})),
+    kinds:[...document.querySelectorAll('#kindtoggles .kt.on')].map(el=>+el.dataset.k),
+    retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,globalGB:+$('r_gb').value},
+    tor:{enabled:$('tor_en').classList.contains('on'),socks5:$('tor_socks').value.trim()},
+    discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean),
+    token:$('token').value.trim()
+  };
+  try{ const r=await fetch(withTok('/api/config'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json(); $('savenote').textContent=r.ok?'Saved — restart torii to apply.':('Error: '+(j.error||r.status));
+    $('savenote').style.color=r.ok?'var(--jade)':'var(--shu-ink)';
+  }catch(e){ $('savenote').textContent='Error saving'; $('savenote').style.color='var(--shu-ink)'; }
+};
+</script>
+</body>
+</html>

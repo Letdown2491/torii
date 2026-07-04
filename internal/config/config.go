@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"fiatjaf.com/nostr"
@@ -166,6 +167,17 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// Save writes the config back to path as TOML. Settings edited from the
+// dashboard are persisted this way and take effect on the next start.
+func Save(c *Config, path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return toml.NewEncoder(f).Encode(c)
 }
 
 func (c *Config) resolve() error {

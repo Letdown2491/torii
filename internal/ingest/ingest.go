@@ -34,8 +34,12 @@ type Engine struct {
 	current   []nostr.PubKey
 	routing   map[string][]nostr.PubKey
 	genCancel context.CancelFunc
+	runCtx    context.Context
 
 	ingested atomic.Uint64
+
+	seriesMu sync.Mutex
+	series   []int // per-minute stored counts (ring), for the ingestion sparkline
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
@@ -43,13 +47,14 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 	sys := sdk.NewSystem()
 	sys.Store = store // FetchFeedPage/loaders query the local store first
 
-	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger, store: store, prof: profile.New()}
+	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger, store: store,
+		prof: profile.New(), series: make([]int, 30)}
 
 	// Every ingested event flows through this sink: replace-aware persistence
 	// (coordinate-collapse for replaceable/addressable kinds) plus a live
 	// broadcast to connected clients for anything genuinely new.
 	e.pub = &publisher{store: store, relay: relay, onStored: func(nostr.Event) {
-		e.ingested.Add(1)
+		e.recordStore()
 	}}
 	sys.Publisher = e.pub
 
@@ -68,12 +73,18 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 // Run resolves the graph, starts the live feed, and re-resolves periodically
 // until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) {
+	e.mu.Lock()
+	e.runCtx = ctx
+	e.mu.Unlock()
+
 	e.refresh(ctx)
 
 	refresh := time.NewTicker(time.Duration(e.cfg.Ingest.RefreshMinutes) * time.Minute)
 	defer refresh.Stop()
 	reconcile := time.NewTicker(time.Duration(e.cfg.Ingest.ReconcileHours) * time.Hour)
 	defer reconcile.Stop()
+	minute := time.NewTicker(time.Minute)
+	defer minute.Stop()
 
 	// Kick an initial negentropy reconcile once live + backfill have populated.
 	if e.cfg.Ingest.NegentropySync {
@@ -96,12 +107,67 @@ func (e *Engine) Run(ctx context.Context) {
 			e.log.Printf("ingest: %d events stored so far", e.ingested.Load())
 		case <-reconcile.C:
 			e.reconcileAll(ctx)
+		case <-minute.C:
+			e.seriesMu.Lock()
+			e.series = append(e.series[1:], 0) // advance the ingestion sparkline
+			e.seriesMu.Unlock()
 		}
 	}
 }
 
+func (e *Engine) recordStore() {
+	e.ingested.Add(1)
+	e.seriesMu.Lock()
+	if n := len(e.series); n > 0 {
+		e.series[n-1]++
+	}
+	e.seriesMu.Unlock()
+}
+
 // Ingested reports the number of new events stored since startup.
 func (e *Engine) Ingested() uint64 { return e.ingested.Load() }
+
+// IngestSeries returns per-minute stored counts for the ingestion sparkline.
+func (e *Engine) IngestSeries() []int {
+	e.seriesMu.Lock()
+	defer e.seriesMu.Unlock()
+	out := make([]int, len(e.series))
+	copy(out, e.series)
+	return out
+}
+
+// TriggerBackfill runs a one-off backfill pass over the current routing table.
+func (e *Engine) TriggerBackfill() {
+	e.mu.Lock()
+	routing, ctx := e.routing, e.runCtx
+	e.mu.Unlock()
+	if routing == nil || ctx == nil {
+		return
+	}
+	from := nostr.Timestamp(time.Now().
+		Add(-time.Duration(e.cfg.Ingest.InitialLookbackHours) * time.Hour).Unix())
+	go e.backfill(ctx, routing, from)
+}
+
+// TriggerReconcile runs a one-off negentropy reconcile pass.
+func (e *Engine) TriggerReconcile() {
+	e.mu.Lock()
+	ctx := e.runCtx
+	e.mu.Unlock()
+	if ctx != nil {
+		go e.reconcileAll(ctx)
+	}
+}
+
+// TriggerResolve re-resolves the follow graph and restarts the live feed.
+func (e *Engine) TriggerResolve() {
+	e.mu.Lock()
+	ctx := e.runCtx
+	e.mu.Unlock()
+	if ctx != nil {
+		go e.startStream(ctx, e.resolveAuthors(ctx))
+	}
+}
 
 // Profiler exposes per-relay ingestion stats for the dashboard.
 func (e *Engine) Profiler() *profile.Profiler { return e.prof }

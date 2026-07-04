@@ -68,13 +68,15 @@ func main() {
 
 	rl := relay.New(cfg, db)
 
-	// Ingestion engine (also the dashboard's data source).
+	// Ingestion engine + retention GC (both feed the dashboard).
 	ingestCtx, stopIngest := context.WithCancel(context.Background())
 	eng := ingest.New(cfg, rl, db, log.Default())
+	gc := retention.New(db, filepath.Join(cfg.DataDir, "events"),
+		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
 
 	// Mount the operational dashboard on the relay's HTTP mux (browsers get the
 	// dashboard at /; nostr clients still get NIP-11 / websockets there).
-	dashboard.New(cfg, db, eng, filepath.Join(cfg.DataDir, "events")).Register(rl.Router())
+	dashboard.New(cfg, db, eng, gc, filepath.Join(cfg.DataDir, "events"), *configPath).Register(rl.Router())
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: rl}
 	go func() {
@@ -87,10 +89,6 @@ func main() {
 	}()
 
 	go eng.Run(ingestCtx)
-
-	// Bounded retention: kind-tiered age pruning + global-size backstop.
-	gc := retention.New(db, filepath.Join(cfg.DataDir, "events"),
-		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
 	go gc.Run(ingestCtx, time.Duration(cfg.Retention.GCIntervalMinutes)*time.Minute)
 
 	sig := make(chan os.Signal, 1)

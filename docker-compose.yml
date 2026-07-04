@@ -16,8 +16,9 @@ services:
       - "127.0.0.1:3334:3334"
     volumes:
       - torii-data:/data
-      # Your edited config (members, etc.). Remove to use the image's baked config.
-      - ./config.docker.toml:/etc/torii/config.toml:ro
+      # Your config (members, etc.), writable so the dashboard's Settings can
+      # persist changes back to it (applied on the next restart).
+      - ./config.docker.toml:/etc/torii/config.toml
     networks: [torii-net]
 
 volumes:

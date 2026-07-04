@@ -83,7 +83,8 @@ Target advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`
 | **4** | Relay profiler + seen-relays + operational dashboard — **done ✓** |
 | **5** | Negentropy (NIP-77): serve to clients + gap-fill from sources — **done ✓** |
 | **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops — **done ✓** |
-| 7 | Dashboard polish + NIP-86 management API + NIP-67 completeness hints |
+| **7** | Dashboard redesign + live data/sparkline + controls + settings — **done ✓** |
+| 7b | NIP-86 management API · NIP-67 completeness hints · settings hot-reload |
 | 8 | *(optional)* Web-of-Trust ingestion gating |
 | 9 | *(optional)* NIP-17/59 gift-wrapped DM inbox zone |
 | — | *(deferred)* NIP-50 full-text search; NIP-66 source discovery |
