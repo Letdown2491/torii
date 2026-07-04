@@ -22,6 +22,7 @@ type publisher struct {
 	onStored func(nostr.Event)
 }
 
+// Publish is the live path: store, then broadcast new events to clients.
 func (p *publisher) Publish(_ context.Context, evt nostr.Event) error {
 	stored, err := p.save(evt)
 	if err != nil {
@@ -29,11 +30,25 @@ func (p *publisher) Publish(_ context.Context, evt nostr.Event) error {
 	}
 	if stored {
 		p.relay.BroadcastEvent(evt)
-		if p.onStored != nil {
-			p.onStored(evt)
-		}
+		p.count(evt)
 	}
 	return nil
+}
+
+// Store is the backfill path: persist without broadcasting (old events shouldn't
+// appear to clients as new). Reports whether it was a new addition.
+func (p *publisher) Store(evt nostr.Event) (bool, error) {
+	stored, err := p.save(evt)
+	if err == nil && stored {
+		p.count(evt)
+	}
+	return stored, err
+}
+
+func (p *publisher) count(evt nostr.Event) {
+	if p.onStored != nil {
+		p.onStored(evt)
+	}
 }
 
 // save persists evt and reports whether it was a new addition to the store.

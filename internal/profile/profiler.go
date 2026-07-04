@@ -1,0 +1,97 @@
+// Package profile tracks per-relay productivity and latency for ingestion,
+// surfacing which source relays actually deliver events and which are dead weight.
+package profile
+
+import (
+	"sort"
+	"sync"
+	"time"
+)
+
+// RelayStat is a snapshot of one source relay's ingestion performance.
+type RelayStat struct {
+	URL         string
+	Authors     int       // authors routed to this relay
+	Events      int64     // events it has delivered
+	SubbedAt    time.Time // when we first subscribed this generation
+	LastEventAt time.Time
+	EOSEMillis  int64 // first-EOSE latency
+	eosed       bool
+}
+
+// DeadWeight is true for a relay we routed authors to that has produced nothing
+// after a reasonable window — the "52% deliver ~0 events" cohort.
+func (s RelayStat) DeadWeight() bool {
+	return s.Authors > 0 && s.Events == 0 && time.Since(s.SubbedAt) > 20*time.Second
+}
+
+// Profiler accumulates per-relay stats across the ingestion lifetime.
+type Profiler struct {
+	mu     sync.Mutex
+	relays map[string]*RelayStat
+}
+
+func New() *Profiler { return &Profiler{relays: make(map[string]*RelayStat)} }
+
+func (p *Profiler) OnSubscribe(url string, authors int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.relays[url]
+	if s == nil {
+		s = &RelayStat{URL: url}
+		p.relays[url] = s
+	}
+	s.Authors = authors
+	s.SubbedAt = time.Now()
+	s.eosed = false
+}
+
+func (p *Profiler) OnEvent(url string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.relays[url]
+	if s == nil {
+		s = &RelayStat{URL: url, SubbedAt: time.Now()}
+		p.relays[url] = s
+	}
+	s.Events++
+	s.LastEventAt = time.Now()
+}
+
+func (p *Profiler) OnEOSE(url string, latency time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if s := p.relays[url]; s != nil && !s.eosed {
+		s.eosed = true
+		s.EOSEMillis = latency.Milliseconds()
+	}
+}
+
+// Snapshot returns all relay stats, most productive first.
+func (p *Profiler) Snapshot() []RelayStat {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]RelayStat, 0, len(p.relays))
+	for _, s := range p.relays {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Events > out[j].Events })
+	return out
+}
+
+// Totals summarizes the fleet: total relays, how many are productive vs dead
+// weight, and total events delivered.
+func (p *Profiler) Totals() (relays, productive, dead int, events int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.relays {
+		relays++
+		events += s.Events
+		if s.Events > 0 {
+			productive++
+		} else if s.DeadWeight() {
+			dead++
+		}
+	}
+	return
+}

@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.0.5-phase3"
+const Version = "0.0.6-phase4"
 
 // New constructs the relay: NIP-11 info, storage wiring, and the landing page.
 //
@@ -53,9 +53,8 @@ func New(cfg *config.Config, store eventstore.Store) *khatru.Relay {
 	relay.OnCount = readGate(allowed)
 	relay.OnEvent = writeGate(allowed)
 
-	// Minimal landing page for now; the full operational dashboard is Phase 7.
-	mux := relay.Router()
-	mux.HandleFunc("/", landingHandler(cfg))
+	// The operational dashboard is mounted on relay.Router() by main once the
+	// ingestion engine (which supplies live profiler stats) exists.
 
 	return relay
 }

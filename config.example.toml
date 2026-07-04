@@ -87,6 +87,13 @@ initial_lookback_hours = 6
 # largest retention window. page_size = events per page; max_pages = how far back.
 backfill_page_size = 200
 backfill_max_pages = 20
+
+[dashboard]
+# The operational dashboard is served at http://<listen_addr>/ in a browser
+# (nostr clients still get NIP-11 / websockets at the same URL). It's localhost-
+# only by default via listen_addr. To reach it over Tailscale/LAN, bind a routable
+# address and set a token, required as ?token=... to view.
+# token = "choose-a-long-random-string"
 # Event kinds to aggregate. Empty = the "content feed" default set (profiles,
 # follows, relay lists, notes, comments, reposts, pictures, videos, highlights,
 # code, articles, wiki, classifieds). Add 7 (reactions) / 9735 (zaps) to opt in.

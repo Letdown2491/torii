@@ -25,8 +25,14 @@ type Config struct {
 	WoT       WoT       `toml:"wot"`
 	Discovery Discovery `toml:"discovery"`
 	Ingest    Ingest    `toml:"ingest"`
+	Dashboard Dashboard `toml:"dashboard"`
 
 	members []ResolvedMember // resolved from Members during Load
+}
+
+// Dashboard configures the built-in operational dashboard.
+type Dashboard struct {
+	Token string `toml:"token"` // if set, required as ?token=... to view (for non-localhost access)
 }
 
 // RelayInfo populates the NIP-11 document.

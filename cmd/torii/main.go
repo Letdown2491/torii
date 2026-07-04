@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"torii/internal/config"
+	"torii/internal/dashboard"
 	"torii/internal/ingest"
 	"torii/internal/relay"
 	"torii/internal/retention"
@@ -41,8 +42,15 @@ func main() {
 
 	rl := relay.New(cfg, db)
 
-	srv := &http.Server{Addr: cfg.ListenAddr, Handler: rl}
+	// Ingestion engine (also the dashboard's data source).
+	ingestCtx, stopIngest := context.WithCancel(context.Background())
+	eng := ingest.New(cfg, rl, db, log.Default())
 
+	// Mount the operational dashboard on the relay's HTTP mux (browsers get the
+	// dashboard at /; nostr clients still get NIP-11 / websockets there).
+	dashboard.New(cfg, db, eng, filepath.Join(cfg.DataDir, "events")).Register(rl.Router())
+
+	srv := &http.Server{Addr: cfg.ListenAddr, Handler: rl}
 	go func() {
 		log.Printf("torii %s listening on %s (%d members, %d ingesting)",
 			relay.Version, cfg.ListenAddr,
@@ -52,9 +60,6 @@ func main() {
 		}
 	}()
 
-	// Start outbox ingestion of the aggregated follow graph.
-	ingestCtx, stopIngest := context.WithCancel(context.Background())
-	eng := ingest.New(cfg, rl, db, log.Default())
 	go eng.Run(ingestCtx)
 
 	// Bounded retention: kind-tiered age pruning + global-size backstop.

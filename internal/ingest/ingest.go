@@ -15,6 +15,7 @@ import (
 	"fiatjaf.com/nostr/sdk"
 
 	"torii/internal/config"
+	"torii/internal/profile"
 )
 
 // Engine resolves the aggregated follow graph and keeps a live outbox
@@ -25,7 +26,8 @@ type Engine struct {
 	relay *khatru.Relay
 	log   *log.Logger
 
-	pub *publisher
+	pub  *publisher
+	prof *profile.Profiler
 
 	mu        sync.Mutex
 	current   []nostr.PubKey
@@ -39,7 +41,7 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, logger
 	sys := sdk.NewSystem()
 	sys.Store = store // FetchFeedPage/loaders query the local store first
 
-	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger}
+	e := &Engine{cfg: cfg, sys: sys, relay: relay, log: logger, prof: profile.New()}
 
 	// Every ingested event flows through this sink: replace-aware persistence
 	// (coordinate-collapse for replaceable/addressable kinds) plus a live
@@ -82,6 +84,16 @@ func (e *Engine) Run(ctx context.Context) {
 
 // Ingested reports the number of new events stored since startup.
 func (e *Engine) Ingested() uint64 { return e.ingested.Load() }
+
+// Profiler exposes per-relay ingestion stats for the dashboard.
+func (e *Engine) Profiler() *profile.Profiler { return e.prof }
+
+// AuthorCount is the number of authors currently being ingested.
+func (e *Engine) AuthorCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.current)
+}
 
 // Close stops the live feed and releases SDK resources.
 func (e *Engine) Close() {
@@ -149,12 +161,22 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey) {
 	// One subscription per relay, each carrying the batch of authors who write there.
 	for relayURL, batch := range routing {
 		filter := nostr.Filter{Authors: batch, Kinds: kinds, Since: since}
+		e.prof.OnSubscribe(relayURL, len(batch))
 		go func(url string, f nostr.Filter) {
-			ch := e.sys.Pool.SubscribeMany(streamCtx, []string{url}, f,
+			start := time.Now()
+			events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(streamCtx, []string{url}, f,
 				nostr.SubscriptionOptions{Label: "torii-ingest"})
-			for ev := range ch {
+			go func() {
+				select {
+				case <-eosed:
+					e.prof.OnEOSE(url, time.Since(start))
+				case <-streamCtx.Done():
+				}
+			}()
+			for ev := range events {
 				// Persistence, dedup, and broadcast all happen in the publisher.
 				_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
+				e.prof.OnEvent(url)
 			}
 		}(relayURL, filter)
 	}
@@ -201,9 +223,10 @@ func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey
 				got := 0
 				for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, filter,
 					nostr.SubscriptionOptions{Label: "torii-backfill"}) {
-					if stored, _ := e.pub.save(ev.Event); stored {
+					if stored, _ := e.pub.Store(ev.Event); stored {
 						total.Add(1)
 					}
+					e.prof.OnEvent(url) // attribute delivery to this relay
 					if ev.CreatedAt < oldest {
 						oldest = ev.CreatedAt
 					}
