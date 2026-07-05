@@ -118,15 +118,22 @@ func (g *GC) Once(ctx context.Context) {
 	g.enforceGlobalCap(ctx, now, exempt)
 }
 
-// bookmarkListKinds are the member lists whose referenced notes are kept as long
-// as they're listed, mirroring ingest's hydration: pins (10001), bookmarks
-// (10003), bookmark sets (30003).
-var bookmarkListKinds = []nostr.Kind{10001, 10003, 30003}
+// listKinds are the member lists/sets whose e-referenced events are kept as long
+// as they're listed. Broader than ingest's hydration (which only *fetches* items
+// for pins/bookmarks): any NIP-51 list a member holds protects the notes it
+// points at from age-pruning. Addressable (a-tag) targets are replaceable and
+// never age-pruned, so only e refs need protecting here.
+var listKinds = []nostr.Kind{
+	// standard lists (10000-10099)
+	10000, 10001, 10003, 10004, 10005, 10015, 10030,
+	// sets (30000-30099, addressable)
+	30000, 30001, 30003, 30004, 30005, 30015, 30030,
+}
 
-// referencedIDs collects the event ids that members' bookmark/pin lists point at.
-// Those notes aren't the members' own events, so they'd age out of their kind
-// tier; keeping them is what makes a bookmark stay resolvable. Rebuilt each prune
-// pass so removing a bookmark lets its note age out normally.
+// referencedIDs collects the event ids that members' lists point at. Those notes
+// aren't the members' own events, so they'd age out of their kind tier; keeping
+// them is what makes a listed/bookmarked note stay resolvable. Rebuilt each prune
+// pass, so removing an entry (or deleting the list) lets its note age out again.
 func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
 	if len(members) == 0 {
 		return nil
@@ -136,7 +143,7 @@ func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
 		authors = append(authors, pk)
 	}
 	ids := make(map[nostr.ID]bool)
-	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: bookmarkListKinds}, 512) {
+	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: listKinds}, 1024) {
 		for t := range evt.Tags.FindAll("e") {
 			if len(t) >= 2 {
 				if id, err := nostr.IDFromHex(t[1]); err == nil {

@@ -126,16 +126,21 @@ func TestKeepsBookmarkedEvents(t *testing.T) {
 		}
 		return evt
 	}
-	// Both old (past the 30d window), by a stranger; distinct content -> distinct ids.
-	bookmarked, orphan := mkNote("bookmarked"), mkNote("orphan")
+	// All old (past the 30d window), by a stranger; distinct content -> distinct ids.
+	bookmarked, curated, orphan := mkNote("bookmarked"), mkNote("curated"), mkNote("orphan")
 
-	// The member's bookmark list points at `bookmarked` by id.
+	// A bookmark list (10003) and a curation set (30004, addressable) each point at
+	// one of the notes by id: both must be kept ("any list", not just bookmarks).
 	bm := nostr.Event{Kind: 10003, CreatedAt: nostr.Timestamp(now.Unix()),
 		Tags: nostr.Tags{{"e", bookmarked.ID.Hex()}}}
-	if err := bm.Sign(member); err != nil {
-		t.Fatalf("sign bookmark: %v", err)
+	cur := nostr.Event{Kind: 30004, CreatedAt: nostr.Timestamp(now.Unix()),
+		Tags: nostr.Tags{{"d", "my-set"}, {"e", curated.ID.Hex()}}}
+	for _, e := range []*nostr.Event{&bm, &cur} {
+		if err := e.Sign(member); err != nil {
+			t.Fatalf("sign list: %v", err)
+		}
 	}
-	for _, e := range []nostr.Event{bookmarked, orphan, bm} {
+	for _, e := range []nostr.Event{bookmarked, curated, orphan, bm, cur} {
 		if err := db.SaveEvent(e); err != nil {
 			t.Fatalf("save: %v", err)
 		}
@@ -154,7 +159,10 @@ func TestKeepsBookmarkedEvents(t *testing.T) {
 	if !exists(bookmarked.ID) {
 		t.Errorf("bookmarked note pruned; want kept (referenced by member's bookmark list)")
 	}
+	if !exists(curated.ID) {
+		t.Errorf("curated note pruned; want kept (referenced by member's curation set)")
+	}
 	if exists(orphan.ID) {
-		t.Errorf("un-bookmarked old note kept; want pruned")
+		t.Errorf("un-listed old note kept; want pruned")
 	}
 }

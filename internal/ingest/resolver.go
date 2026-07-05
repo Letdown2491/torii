@@ -35,10 +35,11 @@ const (
 // pathological list can't fan out without limit.
 const maxListRefs = 500
 
-// bookmarkKinds are the member lists whose referenced events torii hydrates so a
-// client pointed only at torii can render them: pinned notes (10001), bookmarks
-// (10003), and categorized bookmark sets (30003). Kept in sync with retention's
-// exemption of the same references.
+// bookmarkKinds are the member lists whose referenced events torii actively
+// fetches so a client pointed only at torii can render them: pinned notes
+// (10001), bookmarks (10003), and categorized bookmark sets (30003). Retention
+// protects a broader set (any NIP-51 list, see retention.listKinds): torii keeps
+// a listed event if it's already present, but only hydrates these three.
 var bookmarkKinds = []nostr.Kind{10001, 10003, 30003}
 
 func isBookmarkKind(k nostr.Kind) bool {
