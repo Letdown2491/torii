@@ -116,7 +116,7 @@ func (g *GC) Once(ctx context.Context) {
 	if deleted > 0 {
 		g.log.Printf("gc: pruned %d aged-out events", deleted)
 	}
-	g.enforceGlobalCap(ctx, now, exempt)
+	g.enforceGlobalCap(ctx, now, exempt, refIDs)
 }
 
 // listScanCap bounds how many member list events referencedIDs scans per pass.
@@ -200,7 +200,7 @@ func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff, floor 
 // the OS, so this bounds the high-water mark rather than shrinking the file: when
 // actual disk usage exceeds the cap we prune the oldest regular events (halving the
 // window) so logical growth stops and freed pages get reused.
-func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nostr.PubKey]bool) {
+func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nostr.PubKey]bool, refIDs map[nostr.ID]bool) {
 	windows, maxDays, globalBytes := g.policy()
 	if globalBytes <= 0 {
 		return
@@ -210,15 +210,15 @@ func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nos
 		return
 	}
 	g.log.Printf("gc: WARNING disk usage %d MiB exceeds cap %d MiB, emergency pruning oldest regular events "+
-		"(members' own events are exempt; consider shortening retention windows)", used>>20, globalBytes>>20)
+		"(members' own and listed events are exempt; consider shortening retention windows)", used>>20, globalBytes>>20)
 	// Prune everything older than half the largest window across all regular kinds.
 	// floor=0: the emergency cutoff is deeper than the per-kind ones, so scan full.
+	// refIDs is honored here too: a member listed an event on purpose, so even disk
+	// pressure won't prune it (they can shorten windows or curate their lists).
 	cutoff := nostr.Timestamp(now.AddDate(0, 0, -maxDays/2).Unix())
 	pruned := 0
 	for kind := range windows {
-		// refIDs=nil: under disk pressure, bookmarked notes are droppable; only a
-		// member's own events stay exempt.
-		pruned += g.pruneOlderThan(ctx, kind, cutoff, 0, exempt, nil)
+		pruned += g.pruneOlderThan(ctx, kind, cutoff, 0, exempt, refIDs)
 		if ctx.Err() != nil {
 			return
 		}
