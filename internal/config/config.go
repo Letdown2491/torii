@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"strings"
@@ -185,21 +186,23 @@ func Load(path string) (*Config, error) {
 // dashboard are persisted this way. Note: this rewrites the file and drops any
 // hand-authored comments/ordering — the running config is the source of truth.
 func Save(c *Config, path string) error {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(c); err != nil {
+		return err
+	}
+
+	// Prefer atomic temp+rename. But fall back to an in-place write when that
+	// can't work — under Docker the config is a bind-mounted file whose directory
+	// is root-owned (torii can't create a sibling temp) and which can't be renamed
+	// over anyway. The file itself is writable, so in-place succeeds there.
 	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-	if err := toml.NewEncoder(f).Encode(c); err != nil {
-		f.Close()
+	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err == nil {
+		if err := os.Rename(tmp, path); err == nil {
+			return nil
+		}
 		os.Remove(tmp)
-		return err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
 // ParsePubKey decodes an npub or 64-char hex pubkey, for validating input before
