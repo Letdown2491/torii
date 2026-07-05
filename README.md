@@ -60,8 +60,7 @@ everything else type-agnostically.
 
 - **Serve to spec:** NIP-01 (incl. replaceable/addressable keep-newest),
   NIP-11, NIP-42 (auth), NIP-09 (author-only deletes), NIP-40 (expiration),
-  NIP-45 (count), NIP-70 (protected), NIP-77 (negentropy),
-  NIP-67 (EOSE completeness hint).
+  NIP-45 (count), NIP-70 (protected), NIP-77 (negentropy).
 - **Consume for routing/discovery (not served/advertised):** NIP-65 (relay
   lists), NIP-02 (follows), NIP-66 (relay-liveness monitors — used to *find*
   productive sources; torii never announces itself).
@@ -70,7 +69,7 @@ everything else type-agnostically.
   pictures, videos, highlights, wiki, calendar, code, lists, zaps, …).
 - **Deliberately not:** announcing via NIP-66; public/open writes.
 
-Target advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`.
+Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 
 ## Build plan
 
@@ -84,7 +83,7 @@ Target advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`
 | **5** | Negentropy (NIP-77): serve to clients + gap-fill from sources — **done ✓** |
 | **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops — **done ✓** |
 | **7** | Dashboard redesign + live data/sparkline + controls + settings — **done ✓** |
-| 7b | NIP-86 management API · NIP-67 completeness hints · settings hot-reload |
+| **7b** | NIP-86 management API + settings hot-reload — **done ✓** |
 | 8 | *(optional)* Web-of-Trust ingestion gating |
 | 9 | *(optional)* NIP-17/59 gift-wrapped DM inbox zone |
-| — | *(deferred)* NIP-50 full-text search; NIP-66 source discovery |
+| — | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
