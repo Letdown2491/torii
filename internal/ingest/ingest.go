@@ -452,7 +452,7 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 
 	// Mirror each member's inbox: collect events that tag them from their own
 	// read relays. torii stays invisible in everyone's public relay list.
-	e.startInbox(streamCtx, since)
+	e.startInbox(streamCtx, since, doBackfill)
 
 	// Fill history behind the live window in the background, store-only so old
 	// events don't spam connected clients as if they were new.
