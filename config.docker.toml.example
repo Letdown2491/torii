@@ -10,9 +10,12 @@ map_size_gb = 10
   icon = ""
   contact = ""
 
-[[members]]
-  pubkey = "npub1m2jphmdkskgnvwl5gplksl9e0zwv2sldqf9mwlpz6tyymz84g9fsqr3wgu"
-  ingest = true
+# Add yourself (and any trusted group members) before `docker compose up`. Each
+# member (npub or hex) may read via NIP-42 AUTH. ingest = true (default) pulls
+# that member's kind:3 follow graph into the local feed; set false for a
+# read-only member whose follows you don't want to aggregate.
+# [[members]]
+#   pubkey = "npub1youraccount..."
 
 [retention]
   default_days = 90

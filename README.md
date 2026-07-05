@@ -18,6 +18,12 @@ Each member is an isolated tenant — nobody sees another's feed, inbox, or arch
 Not a public relay: reads and writes are gated to a trusted set of npubs via
 NIP-42 AUTH, and torii never advertises itself or appears in your public relay list.
 
+> ⚠️ **Status: experimental (0.x).** torii is usable and under active development,
+> but expect rough edges and breaking changes, and treat it as "for testing" until
+> `1.0.0`. It is designed to run **privately** — bound to localhost and reached over
+> Tailscale or a Tor hidden service — and is **not** hardened for direct exposure on
+> the open internet. See [SECURITY.md](SECURITY.md).
+
 ## Stack
 
 - **Go** on [`fiatjaf.com/nostr`](https://pkg.go.dev/fiatjaf.com/nostr)
@@ -31,7 +37,10 @@ Brings up torii plus a Tor sidecar that provides both an outbound SOCKS5 proxy
 and an inbound `.onion` hidden service — no manual Tor setup.
 
 ```sh
-# add your npub(s) to config.docker.toml first, then:
+# create your config + env from the templates, then add your npub as a member:
+cp config.docker.toml.example config.docker.toml   # then edit: add your npub
+cp .env.example .env                                # optional: UID/GID, bind addr
+
 docker compose up -d --build
 
 # your relay's onion address (reachable over Tor):
@@ -39,6 +48,9 @@ docker compose exec tor cat /var/lib/tor/torii/hostname
 
 # dashboard (localhost): http://127.0.0.1:3334/
 ```
+
+(`config.docker.toml` and `.env` are gitignored — they're your live, editable
+config; the `.example` files are the checked-in templates.)
 
 The dashboard and local clients reach it on `127.0.0.1:3334`; anyone you trust
 reaches it over the `.onion`. Add its URL to your client (e.g. Satori) — it's a
@@ -118,6 +130,13 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 | **10** | Per-member read isolation — each member an isolated tenant (feed / inbox / archive) — **done ✓** |
 | **11** | Personal archive — member events kept indefinitely + on-demand history import — **done ✓** |
 | **12** | Delete — signed NIP-09 for your own events + local inbox remove — **done ✓** |
-| 13 | *(optional)* Web-of-Trust ingestion / inbox filtering |
-| 14 | *(optional)* NIP-17/59 gift-wrapped DM zone |
+| **13** | NIP-17/59 encrypted DM zone — blind transport (collect + route gift wraps), kind:10050 management, DM history import — **done ✓** |
+| 14 | *(optional)* Web-of-Trust ingestion / inbox filtering |
 | — | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
+
+## Contributing & license
+
+Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for build/test/PR
+guidance, and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+
+Licensed under the [MIT License](LICENSE).
