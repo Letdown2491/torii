@@ -1,10 +1,11 @@
 package ingest
 
 import (
-	"encoding/json"
 	"sort"
+	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/sdk"
 )
 
 // Backing data for the WoT page: display names pulled straight from the store
@@ -17,12 +18,6 @@ import (
 type ProfileCard struct {
 	Name    string `json:"name"`
 	Picture string `json:"picture"`
-}
-
-type kind0Content struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	Picture     string `json:"picture"`
 }
 
 // ProfileCards resolves display names for a batch of pubkeys from the newest
@@ -40,8 +35,8 @@ func (e *Engine) ProfileCards(pks []nostr.PubKey) map[nostr.PubKey]ProfileCard {
 		if _, done := out[ev.PubKey]; done {
 			continue
 		}
-		var m kind0Content
-		if err := json.Unmarshal([]byte(ev.Content), &m); err != nil {
+		m, err := sdk.ParseMetadata(ev)
+		if err != nil {
 			out[ev.PubKey] = ProfileCard{}
 			continue
 		}
@@ -66,14 +61,52 @@ type SenderCount struct {
 	Sample string `json:"sample"`
 }
 
-// FilteredSenders scans a member's inbox for events the web-of-trust filter is
-// currently hiding, groups them by author, and returns the busiest senders first
-// (ties broken by most recent). Self-scoped and bounded by maxCountScan so a large
-// inbox can't stall the page. Returns nil when filtering is off.
+type filteredEntry struct {
+	senders []SenderCount
+	at      time.Time
+}
+
+// filteredTTL caches the (bounded but still full-inbox) filtered-sender scan so a
+// burst of trust toggles, and the tab's back-to-back /api/trust + /api/wot/graph
+// loads, don't each re-scan the store.
+const filteredTTL = 20 * time.Second
+
+// FilteredSenders returns the accounts whose notifications the member's web-of-trust
+// filter is currently hiding, busiest first (ties broken by most recent). limit<=0
+// returns the full list; a positive limit truncates. Self-scoped, store-only, and
+// memoized for filteredTTL. Returns nil when filtering is off.
 func (e *Engine) FilteredSenders(member nostr.PubKey, limit int) []SenderCount {
 	if !e.conf().WoTInboxEnabled() {
 		return nil
 	}
+	e.filteredMu.Lock()
+	if c, ok := e.filteredCache[member]; ok && time.Since(c.at) < filteredTTL {
+		e.filteredMu.Unlock()
+		return clampSenders(c.senders, limit)
+	}
+	e.filteredMu.Unlock()
+
+	full := e.scanFilteredSenders(member)
+
+	e.filteredMu.Lock()
+	if e.filteredCache == nil {
+		e.filteredCache = map[nostr.PubKey]filteredEntry{}
+	}
+	e.filteredCache[member] = filteredEntry{senders: full, at: time.Now()}
+	e.filteredMu.Unlock()
+	return clampSenders(full, limit)
+}
+
+func clampSenders(s []SenderCount, limit int) []SenderCount {
+	if limit > 0 && len(s) > limit {
+		return s[:limit]
+	}
+	return s
+}
+
+// scanFilteredSenders does the actual store scan (bounded by maxCountScan), grouping
+// the member's WoT-hidden inbox by author and resolving names.
+func (e *Engine) scanFilteredSenders(member nostr.PubKey) []SenderCount {
 	wotFilter := e.wotFor(member)
 	e.followMu.RLock()
 	wotFollows := e.follows[member]
@@ -105,11 +138,7 @@ func (e *Engine) FilteredSenders(member nostr.PubKey, limit int) []SenderCount {
 		if int64(ev.CreatedAt) > a.last {
 			a.last = int64(ev.CreatedAt)
 			a.kind = int(ev.Kind)
-			s := ev.Content
-			if r := []rune(s); len(r) > 140 {
-				s = string(r[:140])
-			}
-			a.sample = s
+			a.sample = sample(ev.Content, 140)
 		}
 	}
 
@@ -131,8 +160,18 @@ func (e *Engine) FilteredSenders(member nostr.PubKey, limit int) []SenderCount {
 		}
 		return out[i].Last > out[j].Last
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
 	return out
+}
+
+// sample truncates content to at most n runes without allocating a rune slice for
+// short strings (the common case).
+func sample(s string, n int) string {
+	if len(s) <= n { // bytes <= n implies runes <= n
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }

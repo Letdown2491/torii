@@ -160,6 +160,18 @@ func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleWotGraph returns the caller's bounded web-of-trust constellation for the
+// WoT tab: nodes (you, your follows, notable degree-2 bridges, filtered senders)
+// and the follow edges between them. Self-scoped and store-only.
+func (s *Server) handleWotGraph(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, s.eng.WoTGraph(pk))
+}
+
 // namedPub is a pubkey with its resolved display name, for the WoT override lists.
 type namedPub struct {
 	Pubkey string `json:"pubkey"`

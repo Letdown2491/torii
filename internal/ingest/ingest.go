@@ -84,6 +84,9 @@ type Engine struct {
 	memberStatMu sync.Mutex
 	memberStat   map[nostr.PubKey]memberStatEntry // short-TTL cache for the dashboard poll
 
+	filteredMu    sync.Mutex
+	filteredCache map[nostr.PubKey]filteredEntry // short-TTL cache for the WoT filtered-sender scan
+
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
 	resolveSeen map[string]struct{} // ids already resolved this session
