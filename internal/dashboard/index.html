@@ -262,6 +262,7 @@
     <nav class="toptabs" id="toptabs" hidden>
       <button class="toptab active" data-top="overview">Overview</button>
       <button class="toptab" data-top="inbox" id="toptab-inbox">Notifications</button>
+      <button class="toptab" data-top="trust" id="toptab-trust" hidden>Trust</button>
       <button class="toptab" data-top="outbox" id="toptab-outbox">Archive</button>
       <button class="toptab" data-top="sources" id="toptab-sources">Sources</button>
       <button class="toptab" data-top="settings" id="toptab-settings" hidden>Settings</button>
@@ -338,6 +339,26 @@
       </div>
       <div class="evlist" id="inbox-list"></div>
       <div class="evfoot"><span class="evcount" id="inbox-count"></span><button class="btn" id="inbox-more" hidden>Load more</button></div>
+    </div>
+  </section>
+
+  <section class="toppane" id="pane-trust" hidden>
+    <div class="block">
+      <h3 class="paneh">Trust <span class="sub">tune your web-of-trust notification filter</span></h3>
+      <p class="cap">Notifications are filtered to your web of trust (people you follow, plus their follows). <span id="trust-status"></span> Rescue anyone the graph missed with <b>allow</b>, or silence someone with <b>block</b>. Overrides apply while the filter is on.</p>
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Filtered notifications</h4>
+      <div class="evlist" id="trust-filtered"><p class="hint">loading…</p></div>
+      <div class="evfoot"><span class="evcount" id="trust-count"></span><button class="btn" id="trust-more" hidden>Load more</button></div>
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .5rem">Always show</h4>
+      <div id="trust-allow"></div>
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.2rem 0 .5rem">Never show</h4>
+      <div id="trust-block"></div>
+      <div class="addbar" style="display:flex;gap:.5rem;margin-top:.8rem">
+        <input class="field" id="trust-add" placeholder="npub or hex" autocomplete="off" style="flex:1">
+        <button class="btn" id="trust-allow-btn">Allow</button>
+        <button class="btn" id="trust-block-btn">Block</button>
+      </div>
+      <span class="evcount" id="trust-note"></span>
     </div>
   </section>
 
@@ -646,6 +667,10 @@ async function boot(){
   if(s.role==='none'){ showLogin(s.setup); return; }
   const wsel=$('inbox-wot');
   if(wsel && s.wot){ wsel.hidden=false; wsel.onchange=()=>evFetch('inbox',false); }
+  if(s.wot){
+    $('toptab-trust').hidden=false;
+    $('trust-status').textContent='Your web of trust: '+(s.wotSize?fmt(s.wotSize)+' accounts.':'loading…');
+  }
   startDashboard(); loadProfile(); syncPrivateLists();
 }
 async function signIn(){
@@ -842,6 +867,40 @@ function evRender(view){
 }
 function loadInbox(){ evFetch('inbox',false); }
 function loadOutbox(){ evFetch('outbox',false); }
+// ---- trust tab: web-of-trust filter review + allow/block overrides ----
+const TFILT={items:[],next:0,done:false};
+function trustShort(pk){ return pk.slice(0,10)+'…'+pk.slice(-6); }
+function trustReviewCard(m){
+  const who=m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4);
+  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span><span class="iat">${agoShort(m.at)} ago</span><button class="idel" data-trust="allow" data-pk="${esc(m.pubkey)}" title="always show this account">allow</button><button class="evx" data-trust="block" data-pk="${esc(m.pubkey)}" title="never show this account">block</button></div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`;
+}
+function trustRow(pk){
+  return `<div class="mem"><span class="ipk" style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span><button class="rm" data-trust="clear" data-pk="${esc(pk)}" title="remove">✕</button></div>`;
+}
+async function loadTrustFiltered(more){
+  if(more&&TFILT.done) return;
+  const before=more?TFILT.next:0;
+  if(!more){ TFILT.items=[]; TFILT.next=0; TFILT.done=false; }
+  let d; try{ d=await (await fetch(`/api/events?view=inbox&hidden=1&before=${before}&limit=25`)).json(); }catch(e){ return; }
+  TFILT.items=TFILT.items.concat(d.items||[]); TFILT.next=d.nextBefore||0; TFILT.done=!TFILT.next;
+  $('trust-filtered').innerHTML=TFILT.items.length?TFILT.items.map(trustReviewCard).join(''):'<p class="hint">Nothing filtered right now.</p>';
+  $('trust-count').textContent=TFILT.items.length?TFILT.items.length+' filtered loaded':'';
+  $('trust-more').hidden=TFILT.done;
+}
+TABLOADERS.trust=async function(){
+  await loadTrustFiltered(false);
+  let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={allow:[],block:[]}; }
+  $('trust-allow').innerHTML=(ov.allow&&ov.allow.length)?ov.allow.map(trustRow).join(''):'<p class="hint">none yet</p>';
+  $('trust-block').innerHTML=(ov.block&&ov.block.length)?ov.block.map(trustRow).join(''):'<p class="hint">none yet</p>';
+};
+async function setTrust(pk,mode){
+  try{ const r=await fetch('/api/trust',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pubkey:pk,mode})}); if(!r.ok){ $('trust-note').textContent='invalid pubkey'; return; } }catch(e){ return; }
+  TABLOADERS.trust();
+}
+$('trust-more').onclick=()=>loadTrustFiltered(true);
+$('pane-trust').onclick=(e)=>{ const b=e.target.closest('[data-trust]'); if(b) setTrust(b.dataset.pk,b.dataset.trust); };
+$('trust-allow-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'allow'); $('trust-add').value=''; } };
+$('trust-block-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'block'); $('trust-add').value=''; } };
 // ---- history import (async job + live progress) ----
 let IMP={active:false,hideT:null};
 function dateShort(sec){ try{ return new Date(sec*1000).toLocaleDateString(); }catch(e){ return ''; } }

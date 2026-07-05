@@ -63,6 +63,7 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	// lock. Clients have no bypass by design; the dashboard is the raw view.
 	applyWoT := e.conf().Ingest.WoTInbox
 	wf := e.wotFor(who)
+	ts := e.trustFor(who)
 
 	return func(yield func(nostr.Event) bool) {
 		n := 0
@@ -70,7 +71,7 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 			if !entitled(fs, who, &evt) {
 				continue
 			}
-			if applyWoT && isInboxKind(evt.Kind) && wotHidden(who, evt.PubKey, fs, wf) {
+			if applyWoT && isInboxKind(evt.Kind) && inboxHidden(who, evt.PubKey, fs, wf, ts) {
 				continue // inbox item from outside the member's web of trust
 			}
 			if !yield(evt) {
@@ -132,12 +133,13 @@ func (e *Engine) countScoped(who nostr.PubKey, filter nostr.Filter) uint32 {
 	e.followMu.RUnlock()
 	applyWoT := e.conf().Ingest.WoTInbox
 	wf := e.wotFor(who)
+	ts := e.trustFor(who)
 	var n uint32
 	for evt := range e.store.QueryEvents(filter, maxCountScan) {
 		if !entitled(fs, who, &evt) {
 			continue
 		}
-		if applyWoT && isInboxKind(evt.Kind) && wotHidden(who, evt.PubKey, fs, wf) {
+		if applyWoT && isInboxKind(evt.Kind) && inboxHidden(who, evt.PubKey, fs, wf, ts) {
 			continue
 		}
 		n++

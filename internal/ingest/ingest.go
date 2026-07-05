@@ -56,6 +56,10 @@ type Engine struct {
 	wot          map[nostr.PubKey]sdk.WotXorFilter // per-member web-of-trust membership (degree<=2), for inbox filtering
 	wotResolving atomic.Bool                       // guards against overlapping resolveWoT runs
 
+	trustMu   sync.RWMutex
+	trust     map[string]*trustSet // memberHex -> manual allow/block overrides on the WoT filter
+	trustPath string
+
 	ingested atomic.Uint64
 
 	seriesMu sync.Mutex
@@ -104,6 +108,8 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	e.dismissed = loadDismissed(e.dismissPath)
 	e.privPath = filepath.Join(dataDir, "privaterefs.json")
 	e.priv = loadPrivRefs(e.privPath)
+	e.trustPath = filepath.Join(dataDir, "trustoverrides.json")
+	e.trust = loadTrust(e.trustPath)
 	// Init here (not in startResolver) so the dashboard's /api/privatelists path,
 	// which can arrive before Run starts the resolver, never writes a nil map.
 	e.resolveSeen = make(map[string]struct{})

@@ -79,6 +79,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/import", s.require(roleMember, s.handleImport))         // per-member: claim your history
 	mux.HandleFunc("/api/delete", s.require(roleMember, s.handleDelete))         // per-member: NIP-09 delete your own events
 	mux.HandleFunc("/api/inbox/dismiss", s.require(roleMember, s.handleDismiss)) // per-member: hide an inbox item
+	mux.HandleFunc("/api/trust", s.require(roleMember, s.handleTrust))           // per-member: web-of-trust allow/block overrides
 }
 
 // RegisterHealth mounts the unauthenticated liveness probe. It's separate from

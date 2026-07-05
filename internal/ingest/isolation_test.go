@@ -184,6 +184,45 @@ func TestScopeReadWoTFilter(t *testing.T) {
 	}
 }
 
+func TestInboxHiddenOverrides(t *testing.T) {
+	me, follow, trusted, allowed, blocked := nostr.Generate(), nostr.Generate(), nostr.Generate(), nostr.Generate(), nostr.Generate()
+	fs := map[nostr.PubKey]struct{}{follow.Public(): {}}
+	// WoT contains `trusted` and `blocked` (to prove block wins even for a member).
+	xf, err := xorfilter.Populate([]uint64{sdk.PubKeyToShid(trusted.Public()), sdk.PubKeyToShid(blocked.Public())})
+	if err != nil {
+		t.Fatalf("populate: %v", err)
+	}
+	wf := sdk.WotXorFilter{Items: 2, Xor8: *xf}
+	ts := &trustSet{
+		allow: map[nostr.PubKey]struct{}{allowed.Public(): {}},
+		block: map[nostr.PubKey]struct{}{blocked.Public(): {}},
+	}
+	var spammer nostr.SecretKey
+	for {
+		if spammer = nostr.Generate(); !wf.Contains(spammer.Public()) {
+			break
+		}
+	}
+
+	cases := []struct {
+		name   string
+		author nostr.PubKey
+		hidden bool
+	}{
+		{"self", me.Public(), false},
+		{"follow", follow.Public(), false},
+		{"in WoT", trusted.Public(), false},
+		{"allow rescues a non-WoT account", allowed.Public(), false},
+		{"block hides even a WoT member", blocked.Public(), true},
+		{"non-WoT with no override", spammer.Public(), true},
+	}
+	for _, c := range cases {
+		if got := inboxHidden(me.Public(), c.author, fs, wf, ts); got != c.hidden {
+			t.Errorf("%s: inboxHidden = %v, want %v", c.name, got, c.hidden)
+		}
+	}
+}
+
 func TestCountScopedWoT(t *testing.T) {
 	me, friend, trusted := nostr.Generate(), nostr.Generate(), nostr.Generate()
 	dir := t.TempDir()

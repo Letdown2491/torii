@@ -22,7 +22,7 @@ type EventCard struct {
 // is their outbox — their own authored events (the archive). The second return is
 // the cursor for the next page (0 when exhausted). Self-scoped by construction:
 // the filter pins either authors==member or #p==member.
-func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit int, wotOnly bool) ([]EventCard, int64) {
+func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit int, wotOnly, hiddenOnly bool) ([]EventCard, int64) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
@@ -32,13 +32,16 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 	}
 
 	inbox := view == "inbox"
-	applyWoT := inbox && wotOnly && e.conf().Ingest.WoTInbox
+	wotOn := inbox && e.conf().Ingest.WoTInbox
+	applyWoT := wotOn && wotOnly && !hiddenOnly // normal filtering; the review mode inverts it below
 	var wotFollows map[nostr.PubKey]struct{}
+	var ts *trustSet
 	wotFilter := e.wotFor(member)
-	if applyWoT {
+	if wotOn {
 		e.followMu.RLock()
 		wotFollows = e.follows[member]
 		e.followMu.RUnlock()
+		ts = e.trustFor(member)
 	}
 	if inbox {
 		filter.Tags = nostr.TagMap{"p": []string{member.Hex()}}
@@ -63,7 +66,12 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 			if e.dismissedBy(memberHex, ev.ID.Hex()) {
 				continue // hidden from this member's inbox
 			}
-			if applyWoT && wotHidden(member, ev.PubKey, wotFollows, wotFilter) {
+			if hiddenOnly {
+				// Review mode: keep ONLY the WoT-filtered, undecided items.
+				if !wotOn || !wotFiltered(member, ev.PubKey, wotFollows, wotFilter, ts) {
+					continue
+				}
+			} else if applyWoT && inboxHidden(member, ev.PubKey, wotFollows, wotFilter, ts) {
 				continue // outside the member's web of trust
 			}
 		} else if ev.Kind == 5 {

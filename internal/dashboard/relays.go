@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+
+	"torii/internal/config"
 )
 
 // relayEntry is one line of the signed-in user's NIP-65 relay list, with its
@@ -109,9 +111,45 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	wotOnly := q.Get("all") != "1" // inbox WoT filter on by default; all=1 shows everything
-	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit, wotOnly)
+	wotOnly := q.Get("all") != "1"   // inbox WoT filter on by default; all=1 shows everything
+	hiddenOnly := q.Get("hidden") == "1" // review mode: only the WoT-filtered items
+	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit, wotOnly, hiddenOnly)
 	writeJSON(w, map[string]any{"items": items, "nextBefore": next})
+}
+
+// handleTrust manages the caller's manual web-of-trust overrides (Trust tab). GET
+// returns {allow, block} hex pubkey lists; POST {pubkey, mode: allow|block|clear}
+// sets one. Self-scoped: overrides are always the caller's own.
+func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodPost {
+		var body struct {
+			Pubkey string `json:"pubkey"`
+			Mode   string `json:"mode"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body); err != nil {
+			http.Error(w, "malformed body", http.StatusBadRequest)
+			return
+		}
+		target, err := config.ParsePubKey(body.Pubkey)
+		if err != nil {
+			http.Error(w, "invalid pubkey", http.StatusBadRequest)
+			return
+		}
+		if body.Mode != "allow" && body.Mode != "block" && body.Mode != "clear" {
+			http.Error(w, "invalid mode", http.StatusBadRequest)
+			return
+		}
+		s.eng.SetTrust(pk, target, body.Mode)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	allow, block := s.eng.TrustOverrides(pk)
+	writeJSON(w, map[string]any{"allow": allow, "block": block})
 }
 
 // handleLists returns the caller's own content-list events (bookmarks, pins,

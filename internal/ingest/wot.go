@@ -84,19 +84,3 @@ func (e *Engine) wotFor(member nostr.PubKey) sdk.WotXorFilter {
 	defer e.wotMu.RUnlock()
 	return e.wot[member]
 }
-
-// wotHidden reports whether an inbox event from author should be hidden from
-// member: author isn't the member, isn't a follow, and isn't in the web-of-trust
-// filter wf. An unloaded/empty filter fails open (hides nothing); the SDK's XOR
-// filter has false positives but no false negatives, so a genuine WoT author is
-// never hidden (at worst a little spam leaks). Shared by the dashboard and the
-// relay-serve path so the rule lives in one place. fs is member's follow snapshot.
-func wotHidden(member, author nostr.PubKey, fs map[nostr.PubKey]struct{}, wf sdk.WotXorFilter) bool {
-	if wf.Items == 0 || author == member {
-		return false
-	}
-	if _, follow := fs[author]; follow {
-		return false
-	}
-	return !wf.Contains(author)
-}

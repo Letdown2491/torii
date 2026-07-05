@@ -311,6 +311,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if pk, ok := s.currentPubkey(r); ok {
 		m["pubkey"] = pk.Hex()
+		m["wotSize"] = s.eng.WoTSize(pk)
 	}
 	writeJSON(w, m)
 }
