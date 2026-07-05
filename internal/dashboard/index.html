@@ -406,6 +406,22 @@
         <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
           <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
         </div>
+        <details class="importbar">
+          <summary>Advanced</summary>
+          <p class="cap">Ingestion &amp; retention tuning. Most apply live; interval changes (refresh / reconcile / GC) apply on restart. Leave a field blank to reset it to the default.</p>
+          <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
+          <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
+          <div class="row2">
+            <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval — restart to apply"></div>
+            <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
+            <div><span class="lab">backfill page size</span><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
+            <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
+            <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval — restart to apply"></div>
+            <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
+            <div><span class="lab">default retention (days)</span><input class="field" id="adv_default" title="window for regular kinds not in a tier"></div>
+            <div><span class="lab">GC interval (min)</span><input class="field" id="adv_gc" title="prune job interval — restart to apply"></div>
+          </div>
+        </details>
         <div class="panefoot"><span class="savenote" id="savenote"></span><button class="btn p" id="save">Save &amp; apply</button></div>
       </section>
       <section class="setpane" data-pane="network" hidden>
@@ -642,8 +658,15 @@ TABLOADERS.aggregator=async function(){
   $('r_notes').value=c.retention.notes;$('r_media').value=c.retention.media;$('r_long').value=c.retention.longform;$('r_gb').value=c.retention.globalGB;
   $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_en').setAttribute('aria-checked',!!c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
   $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
+  const a=c.advanced||{};
+  $('adv_refresh').value=a.refreshMinutes;$('adv_lookback').value=a.initialLookbackHours;$('adv_pagesize').value=a.backfillPageSize;$('adv_maxpages').value=a.backfillMaxPages;
+  $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;$('adv_default').value=a.defaultDays;$('adv_gc').value=a.gcIntervalMinutes;
+  $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',!!a.negentropySync);
+  $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',!!a.avoidDeadRelays);
   $('savenote').textContent='';
 };
+$('adv_neg').onclick=()=>flip($('adv_neg'));
+$('adv_dead').onclick=()=>flip($('adv_dead'));
 
 // ---- relays tab (NIP-65 editor) ----
 function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox — torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox — people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
@@ -844,7 +867,14 @@ $('save').onclick=async()=>{
     kinds:[...document.querySelectorAll('#kindtoggles .kt.on')].map(el=>+el.dataset.k),
     retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,globalGB:+$('r_gb').value},
     tor:{enabled:$('tor_en').classList.contains('on'),socks5:$('tor_socks').value.trim()},
-    discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean)
+    discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean),
+    advanced:{
+      refreshMinutes:+$('adv_refresh').value,initialLookbackHours:+$('adv_lookback').value,
+      backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
+      reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
+      defaultDays:+$('adv_default').value,gcIntervalMinutes:+$('adv_gc').value,
+      negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on')
+    }
   };
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json(); $('savenote').textContent=r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status));

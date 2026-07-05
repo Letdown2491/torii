@@ -325,6 +325,18 @@ type settingsPayload struct {
 	} `json:"tor"`
 	Discovery []string `json:"discovery"`
 	Owner     string   `json:"owner"` // read-only: current relay owner (hex), for display
+	Advanced  struct {
+		RefreshMinutes       int  `json:"refreshMinutes"`
+		InitialLookbackHours int  `json:"initialLookbackHours"`
+		BackfillPageSize     int  `json:"backfillPageSize"`
+		BackfillMaxPages     int  `json:"backfillMaxPages"`
+		ReconcileHours       int  `json:"reconcileHours"`
+		MaxAuthorsPerReq     int  `json:"maxAuthorsPerReq"`
+		DefaultDays          int  `json:"defaultDays"`
+		GCIntervalMinutes    int  `json:"gcIntervalMinutes"`
+		NegentropySync       bool `json:"negentropySync"`
+		AvoidDeadRelays      bool `json:"avoidDeadRelays"`
+	} `json:"advanced"`
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +359,17 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.Retention.GlobalGB = s.conf().Retention.GlobalMaxGB
 	p.Tor.Enabled = s.conf().Tor.Enabled
 	p.Tor.Socks5 = s.conf().Tor.Socks5
+	ing, ret := s.conf().Ingest, s.conf().Retention
+	p.Advanced.RefreshMinutes = ing.RefreshMinutes
+	p.Advanced.InitialLookbackHours = ing.InitialLookbackHours
+	p.Advanced.BackfillPageSize = ing.BackfillPageSize
+	p.Advanced.BackfillMaxPages = ing.BackfillMaxPages
+	p.Advanced.ReconcileHours = ing.ReconcileHours
+	p.Advanced.MaxAuthorsPerReq = ing.MaxAuthorsPerReq
+	p.Advanced.NegentropySync = ing.NegentropySync
+	p.Advanced.AvoidDeadRelays = ing.AvoidDeadRelays
+	p.Advanced.DefaultDays = ret.DefaultDays
+	p.Advanced.GCIntervalMinutes = ret.GCIntervalMinutes
 	writeJSON(w, p)
 }
 
@@ -386,6 +409,19 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		nc.Tor.Socks5 = p.Tor.Socks5
 	}
 	nc.Discovery.Relays = p.Discovery
+
+	// Advanced knobs. Zero/negative ints fall back to defaults on reload (config
+	// validation), so a cleared field just resets to default rather than breaking.
+	nc.Ingest.RefreshMinutes = p.Advanced.RefreshMinutes
+	nc.Ingest.InitialLookbackHours = p.Advanced.InitialLookbackHours
+	nc.Ingest.BackfillPageSize = p.Advanced.BackfillPageSize
+	nc.Ingest.BackfillMaxPages = p.Advanced.BackfillMaxPages
+	nc.Ingest.ReconcileHours = p.Advanced.ReconcileHours
+	nc.Ingest.MaxAuthorsPerReq = p.Advanced.MaxAuthorsPerReq
+	nc.Ingest.NegentropySync = p.Advanced.NegentropySync
+	nc.Ingest.AvoidDeadRelays = p.Advanced.AvoidDeadRelays
+	nc.Retention.DefaultDays = p.Advanced.DefaultDays
+	nc.Retention.GCIntervalMinutes = p.Advanced.GCIntervalMinutes
 
 	if err := config.Save(&nc, s.configPath); err != nil {
 		http.Error(w, "could not write config: "+err.Error(), http.StatusInternalServerError)
