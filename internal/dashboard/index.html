@@ -384,6 +384,12 @@
         <div id="relaylist"></div>
         <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
+
+        <h3 class="paneh" style="margin-top:2rem">DM relays <span class="sub">NIP-17 · kind:10050</span></h3>
+        <p class="cap">Where you receive encrypted DMs. torii collects your gift wraps from here, and delivers your outgoing DMs to each recipient's list. Separate from your read/write relays above.</p>
+        <div id="dmrelaylist"></div>
+        <div class="addrow"><input class="field" id="adddmrelay" placeholder="wss://relay.example.com"><button class="btn" id="adddmrelaybtn">Add</button></div>
+        <div class="panefoot"><span class="savenote" id="dmrelaynote"></span><button class="btn p" id="dmrelaysave">Sign &amp; publish</button></div>
       </section>
       <section class="setpane" data-pane="aggregator" hidden>
         <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
@@ -647,10 +653,14 @@ TABLOADERS.aggregator=async function(){
 
 // ---- relays tab (NIP-65 editor) ----
 function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox — torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox — people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
+function dmRelayRow(url){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><button class="rrm" title="remove">✕</button></div>`;}
 TABLOADERS.relays=async function(){
   let list; try{ const r=await fetch('/api/relays'); if(!r.ok){ if(r.status===401)showLogin(); return; } list=await r.json(); }catch(e){ return; }
   $('relaylist').innerHTML=(list&&list.length)?list.map(r=>relayRow(r.url,r.read,r.write)).join(''):'<p class="hint">No relays yet — add your first below.</p>';
   $('relaynote').textContent='';
+  let dm; try{ dm=await (await fetch('/api/dmrelays')).json(); }catch(e){ dm=[]; }
+  $('dmrelaylist').innerHTML=(dm&&dm.length)?dm.map(u=>dmRelayRow(u)).join(''):'<p class="hint">No DM relays yet — add one to receive NIP-17 DMs.</p>';
+  $('dmrelaynote').textContent='';
 };
 function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^wss?:\/\//.test(u))u='wss://'+u; return u.replace(/\/+$/,''); }
 $('addrelaybtn').onclick=()=>{
@@ -672,6 +682,25 @@ $('relaysave').onclick=async()=>{
     const signed=await window.nostr.signEvent({kind:10002,created_at:Math.floor(Date.now()/1000),tags,content:''});
     const r=await fetch('/api/relays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
     if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''}`; note.style.color='var(--jade)'; }
+    else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
+  }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
+};
+$('adddmrelaybtn').onclick=()=>{
+  const u=normRelay($('adddmrelay').value); if(!u)return;
+  if([...document.querySelectorAll('#dmrelaylist .relayrow')].some(r=>r.dataset.url===u)){ $('adddmrelay').value=''; return; }
+  const ph=$('dmrelaylist').querySelector('.hint'); if(ph)ph.remove();
+  $('dmrelaylist').insertAdjacentHTML('beforeend',dmRelayRow(u)); $('adddmrelay').value='';
+};
+$('dmrelaylist').addEventListener('click',e=>{ const rm=e.target.closest('.rrm'); if(rm)rm.closest('.relayrow').remove(); });
+$('dmrelaysave').onclick=async()=>{
+  const note=$('dmrelaynote');
+  if(!window.nostr){ note.textContent='Need a NIP-07 extension to sign.'; note.style.color='var(--shu-ink)'; return; }
+  const tags=[...document.querySelectorAll('#dmrelaylist .relayrow')].map(row=>['relay',row.dataset.url]);
+  note.textContent='Signing…'; note.style.color='var(--dim)';
+  try{
+    const signed=await window.nostr.signEvent({kind:10050,created_at:Math.floor(Date.now()/1000),tags,content:''});
+    const r=await fetch('/api/dmrelays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''} · takes effect on next resolve`; note.style.color='var(--jade)'; }
     else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
   }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
 };

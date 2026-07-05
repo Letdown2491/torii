@@ -315,6 +315,19 @@ func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, fai
 	return e.publishAll(pctx, set.out, evt)
 }
 
+// PublishDMRelayList stores a member's signed kind:10050 as the local source of
+// truth (so the DM inbox stream picks up the new relays) and announces it to
+// their write relays + indexers so the network learns where to send them DMs.
+func (e *Engine) PublishDMRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
+	_, _ = e.store.ReplaceEvent(evt)
+	set := urlSet{skipHost: e.selfHost()}
+	set.add(e.declaredWriteRelays(ctx, evt.PubKey)...)
+	set.add(relayListIndexers...)
+	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return e.publishAll(pctx, set.out, evt)
+}
+
 // BlastRecords returns the recent outbox publishes, most recent first.
 // BlastRecordsFor returns a member's recent outbox blasts, most recent first.
 func (e *Engine) BlastRecordsFor(pk nostr.PubKey) []BlastRecord {

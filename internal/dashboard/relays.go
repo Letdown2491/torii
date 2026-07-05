@@ -71,6 +71,40 @@ func (s *Server) handleRelays(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, entries)
 }
 
+// handleDMRelays gets (GET) or updates (POST a signed kind:10050) the caller's
+// NIP-17 DM relay list — where they receive encrypted DMs. Self-scoped.
+func (s *Server) handleDMRelays(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodPost {
+		evt, ok := readSignedEvent(w, r, pk, 10050)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+		defer cancel()
+		okRelays, failed := s.eng.PublishDMRelayList(ctx, evt)
+		writeJSON(w, map[string]any{"published": len(okRelays), "failed": len(failed)})
+		return
+	}
+
+	out := make([]string, 0)
+	for evt := range s.store.QueryEvents(nostr.Filter{
+		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10050}, Limit: 1,
+	}, 1) {
+		for _, tag := range evt.Tags {
+			if len(tag) >= 2 && tag[0] == "relay" {
+				out = append(out, tag[1])
+			}
+		}
+		break
+	}
+	writeJSON(w, out)
+}
+
 // handleEvents serves one paginated page of the caller's own inbox or outbox
 // (self-scoped). Query params: view=inbox|outbox, before=<unix cursor>, limit.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {

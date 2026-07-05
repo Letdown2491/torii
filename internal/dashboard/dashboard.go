@@ -69,7 +69,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/control", s.require(roleOwner, s.handleControl))
 	mux.HandleFunc("/api/config", s.require(roleOwner, s.handleConfig))
 	mux.HandleFunc("/api/network", s.require(roleOwner, s.handleNetwork))
-	mux.HandleFunc("/api/relays", s.require(roleMember, s.handleRelays)) // per-member: your own NIP-65
+	mux.HandleFunc("/api/relays", s.require(roleMember, s.handleRelays))     // per-member: your own NIP-65
+	mux.HandleFunc("/api/dmrelays", s.require(roleMember, s.handleDMRelays)) // per-member: your NIP-17 kind:10050
 	mux.HandleFunc("/api/events", s.require(roleMember, s.handleEvents)) // per-member: paginated inbox/outbox (+ delivery detail)
 	mux.HandleFunc("/api/import", s.require(roleMember, s.handleImport))         // per-member: claim your history
 	mux.HandleFunc("/api/delete", s.require(roleMember, s.handleDelete))         // per-member: NIP-09 delete your own events
