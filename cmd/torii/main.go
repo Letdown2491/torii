@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"iter"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -206,12 +208,13 @@ func main() {
 		return true
 	}
 
+	clog := &connLogger{}
 	rl.OnConnect = func(ctx context.Context) {
 		ip := khatru.GetIP(ctx)
 		if conn := khatru.GetConnection(ctx); conn != nil {
 			ip = climit.ClientIP(conn.Request)
 		}
-		log.Printf("client connected: %s (awaiting NIP-42 auth)", ip)
+		clog.log(ip)
 	}
 
 	rl.OnDisconnect = func(ctx context.Context) {
@@ -342,6 +345,32 @@ func main() {
 			log.Printf("dashboard shutdown: %v", err)
 		}
 	}
+}
+
+// connLogger rate-limits the "client connected" line. A public instance sees
+// constant scan/connect noise, so emit at most once per interval and fold in how
+// many connects were swallowed since, keeping a trace without flooding the log
+// (or handing an attacker a log-IO amplifier via connection churn).
+type connLogger struct {
+	mu         sync.Mutex
+	last       time.Time
+	suppressed int
+}
+
+func (c *connLogger) log(ip string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.last.IsZero() && time.Since(c.last) < 5*time.Second {
+		c.suppressed++
+		return
+	}
+	msg := fmt.Sprintf("client connected: %s (awaiting NIP-42 auth)", ip)
+	if c.suppressed > 0 {
+		msg += fmt.Sprintf(" (+%d more since)", c.suppressed)
+	}
+	log.Print(msg)
+	c.last = time.Now()
+	c.suppressed = 0
 }
 
 // recoverSeq wraps an event iterator so a panic during iteration is logged and
