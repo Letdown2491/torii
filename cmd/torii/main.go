@@ -218,7 +218,21 @@ func main() {
 
 	dash.Register(rl.Router())
 
-	srv := &http.Server{Addr: cfg.ListenAddr, Handler: rl}
+	// Tuned for a public-facing edge. ReadHeaderTimeout bounds how long a client
+	// may dribble request headers before the websocket upgrade is hijacked, which
+	// is the cheap slow-loris defense. IdleTimeout reaps idle plain-HTTP keep-alive
+	// (dashboard) connections; it does not apply to an already-hijacked websocket.
+	// We deliberately omit ReadTimeout/WriteTimeout: a nostr REQ subscription (and
+	// NIP-77 negentropy) is a long-lived, mostly-idle websocket that a whole-
+	// connection deadline would sever mid-stream. Full-request timeouts and per-IP
+	// connection/rate limits belong at the reverse proxy in front of a public
+	// instance (see deploy/Caddyfile.example); this is defense-in-depth.
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           rl,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 	go func() {
 		log.Printf("torii %s listening on %s (%d members, %d ingesting)",
 			relay.Version, cfg.ListenAddr,

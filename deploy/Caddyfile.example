@@ -1,0 +1,69 @@
+# torii :: public-instance reverse proxy (Caddy v2)
+#
+# Fronts torii with automatic HTTPS (wss://) and moves the hostile-edge concerns
+# off the relay: TLS termination, header/slow-loris timeouts, request-size caps,
+# real client IP, and an optional lockdown of the dashboard control plane. Copy to
+# your Caddy config (e.g. /etc/caddy/Caddyfile), set your domain, reload.
+#
+# On the torii side, before you expose it:
+#   - bind torii to localhost only:  listen_addr = "127.0.0.1:3334"
+#     Caddy is then the ONLY public listener. Do not also publish :3334.
+#   - set service_url = "wss://relay.example.com"  so session cookies get the
+#     Secure flag and the NIP-98 u-tag binding matches the public origin.
+#   - per-IP limits (login throttle, connection caps) only see the true client
+#     once torii trusts X-Forwarded-For from Caddy. Until that lands (tracked
+#     hardening item) those limits will see Caddy's IP, so lean on the edge caps
+#     below and your firewall.
+
+# ---- global options ----
+{
+	servers {
+		timeouts {
+			# Bound header-read time (slow-loris). Do NOT set a short read/write
+			# timeout here: it would apply to the whole connection and cut off
+			# long-lived REQ / negentropy websocket subscriptions.
+			read_header 10s
+		}
+	}
+}
+
+relay.example.com {
+	# TLS is automatic (Let's Encrypt / ZeroSSL). Nothing to configure.
+
+	# Cap request bodies at the edge. A NIP-98 login is tiny and the websocket
+	# upgrade carries no body, so anything large is junk. Rejects it off-backend.
+	request_body {
+		max_size 256KB
+	}
+
+	# ---- optional: keep the dashboard control plane private ----
+	# The relay (websocket + NIP-11) lives at "/" and MUST stay public. The
+	# dashboard's mutating API lives under "/api/*". torii already gates it with
+	# NIP-98 + role, but on a public box you usually want it unreachable from the
+	# open internet entirely. Uncomment and set your admin IP(s)/CIDRs:
+	#
+	# @dashboard_api path /api/*
+	# handle @dashboard_api {
+	# 	@notadmin not remote_ip 203.0.113.5 198.51.100.0/24
+	# 	respond @notadmin "forbidden" 403
+	# 	reverse_proxy 127.0.0.1:3334
+	# }
+
+	# Relay websocket, NIP-11, and (if not locked down above) the dashboard.
+	# Caddy proxies websockets transparently with no stream timeout, which is what
+	# long-lived subscriptions need. Overwrite X-Forwarded-For with the real peer
+	# so a client cannot spoof it through the single trusted hop.
+	reverse_proxy 127.0.0.1:3334 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+# ---- per-IP rate / connection limiting ----
+# Standard Caddy has no rate limiter built in. For per-IP request-rate and
+# concurrent-connection caps, either:
+#   - build Caddy with the caddy-ratelimit plugin
+#     (https://github.com/mholt/caddy-ratelimit), or
+#   - enforce at the firewall (nftables "ct count" per source), or
+#   - front with nginx (limit_conn / limit_req).
+# Pair with fail2ban watching torii's auth-failure logs.
