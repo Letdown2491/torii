@@ -726,15 +726,31 @@ $('dmrelaysave').onclick=async()=>{
 const kindName=k=>KNAME[k]||('kind '+k); // single source of truth (see KNAME)
 const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
 // ---- paginated inbox / outbox event lists ----
-const EVLIST={inbox:{items:[],next:0,done:false},outbox:{items:[],next:0,done:false}};
-async function evFetch(view,more){
+const EVLIST={inbox:{items:[],next:0,done:false,loadingAll:false},outbox:{items:[],next:0,done:false,loadingAll:false}};
+async function evFetch(view,more,limit){
   const st=EVLIST[view];
   if(more&&st.done) return;
   const before=more?st.next:0;
   if(!more){ st.items=[]; st.next=0; st.done=false; }
-  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=25`)).json(); }catch(e){ return; }
+  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}`)).json(); }catch(e){ return; }
   st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
   evRender(view);
+}
+// "oldest" / "by kind" order the whole archive, not just the loaded page, so
+// page everything in (larger batches) before sorting. The store only serves
+// newest-first, so there's no server-side oldest query; this is bounded by your
+// own event count, with a guard that also stops if a fetch stalls.
+async function evLoadAll(view){
+  const st=EVLIST[view];
+  if(st.done||st.loadingAll) return;
+  st.loadingAll=true; evRender(view);
+  let guard=0;
+  while(!st.done && guard++<2000){
+    const n=st.items.length;
+    await evFetch(view,true,200);
+    if(!st.done && st.items.length===n) break; // stalled (fetch error): stop
+  }
+  st.loadingAll=false; evRender(view);
 }
 function evCard(m,view){
   const who=view==='outbox'?'you':(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4));
@@ -773,8 +789,8 @@ function evRender(view){
   else if(sort==='kind') items.sort((a,b)=>(a.kind-b.kind)||(b.at-a.at));
   else items.sort((a,b)=>b.at-a.at);
   $(view+'-list').innerHTML=items.length?items.map(m=>evCard(m,view)).join(''):`<p style="color:var(--faint)">${st.items.length?'no matches':'nothing yet'}</p>`;
-  $(view+'-count').textContent=st.items.length?`${items.length}${q?' of '+st.items.length:''} loaded`:'';
-  $(view+'-more').hidden=st.done||!!q;
+  $(view+'-count').textContent=st.loadingAll?`loading full archive… ${st.items.length} so far`:(st.items.length?`${items.length}${q?' of '+st.items.length:''} loaded`:'');
+  $(view+'-more').hidden=st.done||!!q||st.loadingAll;
 }
 function loadInbox(){ evFetch('inbox',false); }
 function loadOutbox(){ evFetch('outbox',false); }
@@ -819,7 +835,7 @@ async function pollImport(){
 ['inbox','outbox'].forEach(v=>{
   const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more'),list=$(v+'-list');
   if(q) q.oninput=()=>evRender(v);
-  if(s) s.onchange=()=>evRender(v);
+  if(s) s.onchange=()=>{ const st=EVLIST[v]; if((s.value==='old'||s.value==='kind')&&!st.done) evLoadAll(v); else evRender(v); };
   if(more) more.onclick=()=>evFetch(v,true);
   if(list) list.onclick=(e)=>{
     const bl=e.target.closest('[data-blast]'); if(bl){ const d=$('bd-'+bl.dataset.blast); if(d) d.hidden=!d.hidden; return; }
