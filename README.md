@@ -1,12 +1,22 @@
 # torii
 
-A private, outbox-aware nostr aggregator relay. It continuously ingests the
-events of everyone you follow (via the NIP-65 outbox model) into a local store,
-so your client points at **one** relay and gets a complete, fresh, deduplicated
-feed — no per-follow relay fan-out.
+A private, outbox-model nostr relay for you and a trusted group. Point your
+client at **one** relay and torii runs both directions of the outbox model on
+your behalf:
 
-Not a public relay. Access is gated to a trusted set of npubs via NIP-42 AUTH,
-and it never advertises itself as a write target.
+- **Feed in** — ingests everyone you follow (from their NIP-65 write relays) into
+  a local store: one complete, fresh, deduplicated feed, no per-follow fan-out.
+- **Notes out** — re-publishes your signed events to your own write relays and
+  routes replies/mentions to the tagged recipients' read relays. Keyless — torii
+  never holds your key.
+- **Inbox** — collects the replies and mentions addressed to you from your read
+  relays, privately.
+- **Archive** — keeps your own events indefinitely (import your history; nothing
+  of yours is auto-pruned) while everyone else's stays age-bounded.
+
+Each member is an isolated tenant — nobody sees another's feed, inbox, or archive.
+Not a public relay: reads and writes are gated to a trusted set of npubs via
+NIP-42 AUTH, and torii never advertises itself or appears in your public relay list.
 
 ## Stack
 
@@ -84,6 +94,10 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 | **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops — **done ✓** |
 | **7** | Dashboard redesign + live data/sparkline + controls + settings — **done ✓** |
 | **7b** | NIP-86 management API + settings hot-reload — **done ✓** |
-| 8 | *(optional)* Web-of-Trust ingestion gating |
-| 9 | *(optional)* NIP-17/59 gift-wrapped DM inbox zone |
+| **8** | Outbox proxy — re-publish your signed notes to your NIP-65 write relays + route replies to the recipients' inbox relays — **done ✓** |
+| **9** | Inbox aggregation — collect your mentions from your read relays (private, backfilled) — **done ✓** |
+| **10** | Per-member read isolation — each member an isolated tenant (feed / inbox / archive) — **done ✓** |
+| **11** | Personal archive — member events kept indefinitely + on-demand history import — **done ✓** |
+| 12 | *(optional)* Web-of-Trust ingestion / inbox filtering |
+| 13 | *(optional)* NIP-17/59 gift-wrapped DM zone; delete UI (NIP-09 + local inbox remove) |
 | — | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
