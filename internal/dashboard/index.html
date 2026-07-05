@@ -665,16 +665,19 @@ async function syncPrivateLists(){
   if(failed>0){ console.warn('torii: '+failed+' private list(s) could not be decrypted; skipping private-list sync'); return; }
   try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
 }
+// Show/hide the WoT surfaces (Trust tab + the Notifications filter toggle) to match
+// whether the filter is on, so enabling it in Settings reveals them without a reload.
+function applyWotVisibility(on){
+  $('toptab-trust').hidden=!on;
+  const wsel=$('inbox-wot');
+  if(wsel){ wsel.hidden=!on; if(on) wsel.onchange=()=>evFetch('inbox',false); }
+}
 async function boot(){
   let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
   applyIdentity(s.role, s.pubkey);
   if(s.role==='none'){ showLogin(s.setup); return; }
-  const wsel=$('inbox-wot');
-  if(wsel && s.wot){ wsel.hidden=false; wsel.onchange=()=>evFetch('inbox',false); }
-  if(s.wot){
-    $('toptab-trust').hidden=false;
-    $('trust-status').textContent='Your web of trust: '+(s.wotSize?fmt(s.wotSize)+' accounts.':'loading…');
-  }
+  applyWotVisibility(s.wot);
+  if(s.wot) $('trust-status').textContent='Your web of trust: '+(s.wotSize?fmt(s.wotSize)+' accounts.':'loading…');
   startDashboard(); loadProfile(); syncPrivateLists();
 }
 async function signIn(){
@@ -1018,6 +1021,7 @@ async function saveSettings(){
   const say=(txt,ok)=>notes.forEach(n=>{ if(n){ n.textContent=txt; n.style.color=ok?'var(--jade)':'var(--shu-ink)'; } });
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json(); say(r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status)), r.ok);
+    if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the Trust tab live
   }catch(e){ say('Error saving', false); }
 }
 $('save').onclick=saveSettings;
