@@ -63,6 +63,26 @@ func (e *Engine) startDMInbox(ctx context.Context) {
 	e.log.Printf("dm: inbox across %d relays for %d member(s)", len(routing), len(members))
 }
 
+// RouteOnly reports whether an accepted client event should be routed to its
+// destination but NOT stored locally: a NIP-17 gift wrap addressed to a
+// non-member (someone else's mail). torii already forwards it via blastDM, so
+// keeping it would be dead weight no member can ever read. A wrap addressed to a
+// member (a received DM or a sent self-copy) is kept.
+func (e *Engine) RouteOnly(evt nostr.Event) bool {
+	if !isDMKind(evt.Kind) {
+		return false
+	}
+	cfg := e.conf()
+	for tag := range evt.Tags.FindAll("p") {
+		if len(tag) >= 2 {
+			if pk, err := nostr.PubKeyFromHex(tag[1]); err == nil && cfg.IsMember(pk) {
+				return false // addressed to a member — keep it
+			}
+		}
+	}
+	return true
+}
+
 // OnMemberPublish dispatches an event accepted from a member's connection: gift
 // wraps route to the recipient's DM relays (connection-gated, since the wrap's
 // author is a random key), everything else goes through the regular outbox.

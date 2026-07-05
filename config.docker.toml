@@ -40,17 +40,15 @@ map_size_gb = 10
   relays = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"]
 
 [ingest]
-  kinds = [0, 3, 10002, 1, 6, 16, 1111, 20, 21, 22, 34235, 34236, 9802, 1337, 30023, 30818, 30402]
+  kinds = [0, 3, 10002, 1, 6, 16, 1111, 20, 21, 22, 34235, 34236, 9802, 1337, 30023, 30818, 30402, 7, 9735]
   refresh_minutes = 15
   initial_lookback_hours = 6
   backfill_page_size = 200
   backfill_max_pages = 20
   negentropy_sync = true
   reconcile_hours = 3
+  max_authors_per_req = 50
+  avoid_dead_relays = true
 
 [dashboard]
-  # Dashboard access is gated by nostr sign-in (NIP-07), not a shared secret.
-  # Leave owner blank to let the first member become owner; set it to pin/transfer
-  # ownership (npub or 64-char hex). The owner gets full control; other members
-  # are read-only; non-members are rejected. Open for bootstrap until a member exists.
   owner = ""

@@ -135,6 +135,21 @@ func main() {
 		}
 	}
 
+	// Route-only for other people's mail: a member sending a NIP-17 DM publishes a
+	// gift wrap addressed to the recipient (a non-member). torii forwards it (via
+	// blastDM in OnEvent) but shouldn't *keep* it — no member can ever read it.
+	// Skip storing those; wraps addressed to a member (received / sent self-copies)
+	// are kept. Ingestion writes via the publisher, not StoreEvent, so this only
+	// touches client publishes.
+	if inner := rl.StoreEvent; inner != nil {
+		rl.StoreEvent = func(ctx context.Context, evt nostr.Event) error {
+			if eng.RouteOnly(evt) {
+				return nil // accepted (client gets OK) + routed, just not stored
+			}
+			return inner(ctx, evt)
+		}
+	}
+
 	// COUNT (NIP-45) takes a different code path than REQ and would otherwise
 	// bypass the scoping above — leaking another member's archive/inbox size or
 	// probing event existence by id. Only allow a member to count their own data.
