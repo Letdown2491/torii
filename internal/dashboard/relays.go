@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -106,12 +107,17 @@ func (s *Server) handleBlasts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// handleInbox returns the caller's own collected mentions (self-scoped: #p == you).
-func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
+// handleEvents serves one paginated page of the caller's own inbox or outbox
+// (self-scoped). Query params: view=inbox|outbox, before=<unix cursor>, limit.
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	pk, ok := s.currentPubkey(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	writeJSON(w, s.eng.Inbox(pk, 50))
+	q := r.URL.Query()
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit)
+	writeJSON(w, map[string]any{"items": items, "nextBefore": next})
 }

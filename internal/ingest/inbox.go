@@ -100,36 +100,6 @@ func (e *Engine) inboxBackfill(ctx context.Context, routing map[string][]nostr.P
 	}
 }
 
-// InboxItem is one collected mention, for the dashboard Inbox tab.
-type InboxItem struct {
-	ID      string `json:"id"`
-	Pubkey  string `json:"pubkey"`
-	Kind    int    `json:"kind"`
-	Content string `json:"content"`
-	At      int64  `json:"at"`
-}
-
-// Inbox returns a member's most recent collected mentions — events that tag them,
-// newest first. Inherently self-scoped: the filter is #p == member.
-func (e *Engine) Inbox(member nostr.PubKey, limit int) []InboxItem {
-	out := make([]InboxItem, 0, limit)
-	for ev := range e.store.QueryEvents(nostr.Filter{
-		Tags:  nostr.TagMap{"p": []string{member.Hex()}},
-		Kinds: inboxKinds,
-		Limit: limit,
-	}, limit) {
-		c := ev.Content
-		if r := []rune(c); len(r) > 280 {
-			c = string(r[:280])
-		}
-		out = append(out, InboxItem{
-			ID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: int(ev.Kind),
-			Content: c, At: int64(ev.CreatedAt),
-		})
-	}
-	return out
-}
-
 func memberPubkeys(c *config.Config) []nostr.PubKey {
 	ms := c.ResolvedMembers()
 	out := make([]nostr.PubKey, 0, len(ms))

@@ -203,11 +203,18 @@
   .relayhead .rcol{width:52px;text-align:center;flex:none}
   .relayhead .rsp{width:16px;flex:none}
   .relayhead .rurl{flex:1}
-  #inboxlist{display:flex;flex-direction:column;gap:.55rem}
+  .evtools{display:flex;gap:.6rem;margin:.2rem 0 1rem}
+  .evtools .evq{flex:1}
+  .evtools .evsort{flex:none;width:auto}
+  .evlist{display:flex;flex-direction:column;gap:.55rem}
+  .evfoot{display:flex;align-items:center;gap:.8rem;margin-top:1rem}
+  .evfoot .evcount{font-size:11px;color:var(--dim)}
+  .evfoot .btn{margin-left:auto}
   .inboxrow{border:1px solid var(--hair);border-radius:8px;padding:.55rem .7rem;background:var(--card,transparent)}
   .inboxrow .ih{display:flex;align-items:baseline;gap:.6rem;font-size:11px;color:var(--dim)}
   .inboxrow .ipk{font-family:var(--mono,monospace)}
   .inboxrow .ik{text-transform:uppercase;letter-spacing:.06em;font-size:9.5px;color:var(--shu)}
+  .inboxrow .idel{font-size:10px;color:var(--dim)}
   .inboxrow .iat{margin-left:auto}
   .inboxrow .ic{margin-top:.35rem;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--fg,inherit)}
   .relayrow .rrm:hover{color:var(--shu)}
@@ -324,16 +331,24 @@
   <section class="toppane" id="pane-inbox" hidden>
     <div class="block">
       <h3 class="paneh">Inbox <span class="sub">replies &amp; mentions torii collected for you</span></h3>
-      <p class="cap">torii harvests events that tag you — replies, mentions, reposts, reactions, zaps — from your read relays into your private inbox.</p>
-      <div id="inboxlist"><p style="color:var(--faint)">nothing yet</p></div>
+      <div class="evtools">
+        <input class="field evq" id="inbox-q" placeholder="search…" autocomplete="off">
+        <select class="field evsort" id="inbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
+      </div>
+      <div class="evlist" id="inbox-list"></div>
+      <div class="evfoot"><span class="evcount" id="inbox-count"></span><button class="btn" id="inbox-more" hidden>Load more</button></div>
     </div>
   </section>
 
   <section class="toppane" id="pane-outbox" hidden>
     <div class="block">
-      <h3 class="paneh">Outbox <span class="sub">notes torii fanned out for you</span></h3>
-      <p class="cap">When you publish through torii, it re-publishes to your write relays (with retries) and routes replies to the recipients' inboxes. Recent activity:</p>
-      <div class="tblwrap"><table><thead><tr><th>event</th><th style="text-align:right">kind</th><th style="text-align:right">relays</th><th style="text-align:right">when</th></tr></thead><tbody id="blastrows"><tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr></tbody></table></div>
+      <h3 class="paneh">Outbox <span class="sub">your event archive — kept until you delete it</span></h3>
+      <div class="evtools">
+        <input class="field evq" id="outbox-q" placeholder="search…" autocomplete="off">
+        <select class="field evsort" id="outbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
+      </div>
+      <div class="evlist" id="outbox-list"></div>
+      <div class="evfoot"><span class="evcount" id="outbox-count"></span><button class="btn" id="outbox-more" hidden>Load more</button></div>
     </div>
   </section>
 
@@ -431,9 +446,6 @@ async function tick(){
   // Operational widgets (fleet, kinds, sparkline) are the owner's Activity tab;
   // a scoped member payload carries none of that data, so skip them.
   if(!d.scoped){ renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d); }
-  // Keep the personal tabs live while they're open.
-  if(!$('pane-inbox').hidden) loadInbox();
-  if(!$('pane-outbox').hidden) loadOutbox();
 }
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
@@ -667,14 +679,42 @@ $('relaysave').onclick=async()=>{
 // ---- outbox tab ----
 const kindName=k=>({0:'profile',1:'note',3:'follows',6:'repost',7:'reaction',16:'repost',1111:'comment',10002:'relays',30023:'article'}[k]||('kind '+k));
 const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
-async function loadOutbox(){
-  let list; try{ list=await (await fetch('/api/blasts')).json(); }catch(e){ return; }
-  $('blastrows').innerHTML=(list&&list.length)?list.map(b=>`<tr><td title="${esc(b.id)}">${esc(b.id.slice(0,10))}…</td><td class="r">${kindName(b.kind)}</td><td class="r">${b.ok}/${b.ok+b.failed}</td><td class="r">${agoShort(b.at)} ago</td></tr>`).join(''):'<tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr>';
+// ---- paginated inbox / outbox event lists ----
+const EVLIST={inbox:{items:[],next:0,done:false},outbox:{items:[],next:0,done:false}};
+async function evFetch(view,more){
+  const st=EVLIST[view];
+  if(more&&st.done) return;
+  const before=more?st.next:0;
+  if(!more){ st.items=[]; st.next=0; st.done=false; }
+  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=100`)).json(); }catch(e){ return; }
+  st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
+  evRender(view);
 }
-async function loadInbox(){
-  let list; try{ list=await (await fetch('/api/inbox')).json(); }catch(e){ return; }
-  $('inboxlist').innerHTML=(list&&list.length)?list.map(m=>`<div class="inboxrow"><div class="ih"><span class="ipk">${esc(m.pubkey.slice(0,8))}…${esc(m.pubkey.slice(-4))}</span><span class="ik">${kindName(m.kind)}</span><span class="iat">${agoShort(m.at)} ago</span></div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`).join(''):'<p style="color:var(--faint)">nothing yet</p>';
+function evCard(m,view){
+  const who=view==='outbox'?'you':(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4));
+  const deliv=m.delivered?`<span class="idel" title="relays that accepted">↑ ${esc(m.delivered)}</span>`:'';
+  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span></div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`;
 }
+function evRender(view){
+  const st=EVLIST[view];
+  const q=($(view+'-q').value||'').toLowerCase().trim(), sort=$(view+'-sort').value;
+  let items=st.items.slice();
+  if(q) items=items.filter(m=>((m.content||'').toLowerCase().includes(q)||m.pubkey.includes(q)||m.id.includes(q)));
+  if(sort==='old') items.sort((a,b)=>a.at-b.at);
+  else if(sort==='kind') items.sort((a,b)=>(a.kind-b.kind)||(b.at-a.at));
+  else items.sort((a,b)=>b.at-a.at);
+  $(view+'-list').innerHTML=items.length?items.map(m=>evCard(m,view)).join(''):`<p style="color:var(--faint)">${st.items.length?'no matches':'nothing yet'}</p>`;
+  $(view+'-count').textContent=st.items.length?`${items.length}${q?' of '+st.items.length:''} loaded`:'';
+  $(view+'-more').hidden=st.done||!!q;
+}
+function loadInbox(){ evFetch('inbox',false); }
+function loadOutbox(){ evFetch('outbox',false); }
+['inbox','outbox'].forEach(v=>{
+  const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more');
+  if(q) q.oninput=()=>evRender(v);
+  if(s) s.onchange=()=>evRender(v);
+  if(more) more.onclick=()=>evFetch(v,true);
+});
 TABLOADERS.network=()=>loadNetwork();
 
 // ---- network access ----
