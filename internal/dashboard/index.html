@@ -69,7 +69,7 @@
   th[data-sort]:hover{color:var(--ink-2)}
   th .ar{color:var(--shu-ink);margin-left:.2rem}
   .rail{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1.5rem 1.3rem;margin:0 0 2.4rem;padding:1.7rem 0 .4rem}
-  #orail{grid-template-columns:repeat(4,minmax(0,1fr))}
+  #orail{grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}
   @media (max-width:720px){.rail{grid-template-columns:repeat(3,1fr)}}
   @media (max-width:430px){.rail{grid-template-columns:repeat(2,1fr)}}
   .stat .v{font-size:24px;font-weight:500;letter-spacing:-.015em;line-height:1;font-variant-numeric:tabular-nums}
@@ -287,8 +287,6 @@
   </section>
 
   <section class="toppane" id="pane-activity" hidden>
-  <section class="rail" id="rail"></section>
-
   <div id="ownerctl" hidden>
   <h2>Controls</h2>
   <div class="controls">
@@ -452,7 +450,7 @@ async function tick(){
   renderOverview(d);
   // Operational widgets (fleet, kinds, sparkline) are the owner's Activity tab;
   // a scoped member payload carries none of that data, so skip them.
-  if(!d.scoped){ renderRail(d); renderSpark(d); renderTable(d); renderKinds(d); }
+  if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
 }
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
@@ -477,15 +475,6 @@ $('emptycta').onclick=()=>showTop('settings');
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
 document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
-function renderRail(d){
-  const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
-  $('rail').innerHTML=[
-    ['events stored',fmt(d.stored),true,''],['authors',fmt(d.authors),false,''],
-    ['source relays',fmt(d.productive),false,`${fmt(d.relays)} reached`],
-    ['negentropy',neg,false,d.negGained?`+${fmt(d.negGained)} gap-filled`:''],
-    ['ingested',fmt(d.ingested),false,'this session'],['db size',bytes(d.dbBytes),false,'']
-  ].map(([l,v,k,s])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl">${l}</div>${s?`<div class="s">${s}</div>`:''}</div>`).join('');
-}
 function renderSpark(d){
   // Ingestion is bursty (quiet, then a spike when a generation resolves), so bars
   // read more honestly than a line — and one tall bar looks intentional, not broken.
@@ -506,10 +495,12 @@ function renderSpark(d){
 // ---- overview pane ----
 function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
+  const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
   const cells = d.scoped
     ? [['following',fmt(d.following),true],['your notes',fmt(d.notes),false],['your inbox',fmt(d.inbox),false]]
     : [['events stored',fmt(d.stored),true],['authors',fmt(d.authors),false],
        ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'—',false],
+       ['negentropy',neg,false],
        ['db size',bytes(d.dbBytes),false]];
   $('orail').innerHTML=cells.map(([l,v,k])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl">${l}</div></div>`).join('');
   const rows=[['local','ws://'+location.host]];
