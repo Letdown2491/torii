@@ -15,6 +15,11 @@ import (
 
 // dmKinds is the gift-wrap kind torii collects/routes. Kinds 13 (seal) and 14
 // (rumor) live *inside* the wrap and never touch a relay.
+//
+// By design, 1059 is in NO retention tier (see config.RetentionWindows), so a
+// member's DMs are kept indefinitely like their own archive rather than age-pruned
+// — only the global size cap bounds them. Non-member wraps are never stored at all
+// (see RouteOnly), so this doesn't accumulate other people's mail.
 var dmKinds = []nostr.Kind{1059}
 
 func isDMKind(k nostr.Kind) bool { return k == 1059 }
@@ -35,14 +40,7 @@ func (e *Engine) startDMInbox(ctx context.Context) {
 		return
 	}
 
-	routing := map[string][]nostr.PubKey{}
-	for _, m := range members {
-		for _, r := range e.dmRelays(ctx, m) {
-			if n := nostr.NormalizeURL(r); n != "" {
-				routing[n] = append(routing[n], m)
-			}
-		}
-	}
+	routing := e.routeMembersByRelay(ctx, members, e.dmRelays)
 	if len(routing) == 0 {
 		return
 	}
@@ -83,20 +81,71 @@ func (e *Engine) RouteOnly(evt nostr.Event) bool {
 	return true
 }
 
-// OnMemberPublish dispatches an event accepted from a member's connection: gift
-// wraps route to the recipient's DM relays (connection-gated, since the wrap's
-// author is a random key), everything else goes through the regular outbox.
-func (e *Engine) OnMemberPublish(evt nostr.Event) {
+// OnMemberPublish dispatches an event accepted from member `who`'s connection:
+// gift wraps route to the recipient's DM relays (connection-gated, since the
+// wrap's author is a random key), everything else goes through the regular outbox.
+func (e *Engine) OnMemberPublish(who nostr.PubKey, evt nostr.Event) {
 	if isDMKind(evt.Kind) {
-		go e.blastDM(evt)
+		go e.blastDM(who, evt)
 		return
 	}
 	e.Blast(evt)
 }
 
+// DM anti-abuse bounds for the connection-gated send path: a compromised member
+// key or a looping client shouldn't be able to turn torii into a spam amplifier.
+const (
+	maxDMRelays  = 8    // relays fanned to per recipient (a crafted kind:10050 can't be huge)
+	dmNegTTL     = 1800 // seconds to remember "recipient has no kind:10050" (skip re-fetch)
+	maxDMSeen    = 4096 // recently-routed ids kept for replay suppression
+	dmRateWindow = 60   // seconds
+	dmRateMax    = 120  // gift wraps a member may send per window
+)
+
+// dmAllow gates a DM send: it drops replays of an already-routed wrap (route-only
+// wraps aren't stored, so khatru's dedup can't) and enforces a per-member rate
+// limit. Returns false to silently drop.
+func (e *Engine) dmAllow(who nostr.PubKey, id string) bool {
+	now := time.Now().Unix()
+	e.dmMu.Lock()
+	defer e.dmMu.Unlock()
+	if e.dmSeen == nil {
+		e.dmSeen = map[string]bool{}
+	}
+	if e.dmSeen[id] {
+		return false // already routed this wrap — replay
+	}
+	if e.dmRate == nil {
+		e.dmRate = map[string][]int64{}
+	}
+	mh, cut := who.Hex(), now-dmRateWindow
+	kept := e.dmRate[mh][:0]
+	for _, t := range e.dmRate[mh] {
+		if t >= cut {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= dmRateMax {
+		e.dmRate[mh] = kept
+		return false // rate-limited
+	}
+	e.dmRate[mh] = append(kept, now)
+	if len(e.dmSeen) >= maxDMSeen {
+		e.dmSeen = map[string]bool{} // crude bound; a cleared id may re-route once
+	}
+	e.dmSeen[id] = true
+	return true
+}
+
 // blastDM routes a gift wrap to each p-tagged recipient's kind:10050 DM relays.
-// torii never signs or reads it — it's a keyless transport hop.
-func (e *Engine) blastDM(evt nostr.Event) {
+// torii never signs or reads it — it's a keyless transport hop. Deliberately does
+// NOT recordBlast: a persisted per-relay record of where each wrap went would be a
+// recipient-metadata trail (recipient DM relays correlate to recipients), which
+// would break the blind/private DM posture.
+func (e *Engine) blastDM(who nostr.PubKey, evt nostr.Event) {
+	if !e.dmAllow(who, evt.ID.Hex()) {
+		return // replay or over the per-member rate limit
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -133,11 +182,20 @@ func (e *Engine) dmBlastTargets(ctx context.Context, evt nostr.Event) []string {
 // dmRelays resolves a pubkey's kind:10050 DM relays — from the local store, or
 // fetched from the indexers (and cached) if we don't have their list yet. Used
 // for both members (whose inbox we collect) and recipients (where we route a
-// gift wrap). Empty means they haven't opted into NIP-17 DMs.
+// gift wrap). Empty means they haven't opted into NIP-17 DMs. Capped at
+// maxDMRelays, and a negative cache avoids re-fetching for the common case of a
+// recipient with no list.
 func (e *Engine) dmRelays(ctx context.Context, pk nostr.PubKey) []string {
-	if r := e.declaredDMRelays(ctx, pk); len(r) > 0 {
-		return r
+	if r := e.DeclaredDMRelays(ctx, pk); len(r) > 0 {
+		return capRelays(r)
 	}
+	e.dmMu.Lock()
+	if t, ok := e.dmNeg[pk]; ok && time.Now().Unix()-t < dmNegTTL {
+		e.dmMu.Unlock()
+		return nil // recently checked, no kind:10050 — skip the indexer round-trip
+	}
+	e.dmMu.Unlock()
+
 	fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	for ev := range e.sys.Pool.FetchMany(fctx, relayListIndexers, nostr.Filter{
@@ -145,5 +203,21 @@ func (e *Engine) dmRelays(ctx context.Context, pk nostr.PubKey) []string {
 	}, nostr.SubscriptionOptions{Label: "torii-dm-relays"}) {
 		_, _ = e.store.ReplaceEvent(ev.Event) // cache for next time
 	}
-	return e.declaredDMRelays(ctx, pk)
+	r := e.DeclaredDMRelays(ctx, pk)
+	if len(r) == 0 {
+		e.dmMu.Lock()
+		if e.dmNeg == nil || len(e.dmNeg) > 10000 {
+			e.dmNeg = map[nostr.PubKey]int64{}
+		}
+		e.dmNeg[pk] = time.Now().Unix()
+		e.dmMu.Unlock()
+	}
+	return capRelays(r)
+}
+
+func capRelays(s []string) []string {
+	if len(s) > maxDMRelays {
+		return s[:maxDMRelays]
+	}
+	return s
 }

@@ -38,6 +38,14 @@ type Engine struct {
 	genCancel context.CancelFunc
 	runCtx    context.Context
 
+	// streamMu serializes startStream so concurrent resolves can't interleave and
+	// leak a subscription generation (stop→build→store must be atomic). resolveGate
+	// coalesces bursts of TriggerResolve into at most one trailing re-run.
+	streamMu       sync.Mutex
+	resolveGateMu  sync.Mutex
+	resolveActive  bool
+	resolvePending bool
+
 	// follows maps each member to the set of pubkeys they follow (plus themselves).
 	// It backs per-member read isolation: a member may only read events by accounts
 	// they follow, their own posts, and events that tag them. Rebuilt every resolve.
@@ -59,6 +67,11 @@ type Engine struct {
 	dismissMu   sync.RWMutex
 	dismissed   map[string]map[string]bool // memberHex -> inbox event ids hidden from their view
 	dismissPath string
+
+	dmMu   sync.Mutex
+	dmNeg  map[nostr.PubKey]int64 // pubkey -> unix time we last found no kind:10050 (negative cache)
+	dmSeen map[string]bool        // recently-routed gift-wrap ids (replay guard)
+	dmRate map[string][]int64     // memberHex -> recent send times (per-member rate limit)
 
 	memberStatMu sync.Mutex
 	memberStat   map[nostr.PubKey]memberStatEntry // short-TTL cache for the dashboard poll
@@ -217,16 +230,40 @@ func (e *Engine) TriggerReconcile() {
 	}
 }
 
-// TriggerResolve re-resolves the follow graph and restarts the live feed.
+// TriggerResolve re-resolves the follow graph and restarts the live feed. Fully
+// async (resolveAuthors does network lookups) and coalesced: a burst of triggers
+// — e.g. a member spamming relay-list publishes — collapses into at most one
+// in-flight resolve plus one trailing re-run, instead of a pile of concurrent
+// resolves that would hammer source relays and thrash every member's streams.
 func (e *Engine) TriggerResolve() {
+	e.resolveGateMu.Lock()
+	if e.resolveActive {
+		e.resolvePending = true // a resolve is running — fold this request into it
+		e.resolveGateMu.Unlock()
+		return
+	}
+	e.resolveActive = true
+	e.resolveGateMu.Unlock()
+
 	e.mu.Lock()
 	ctx := e.runCtx
 	e.mu.Unlock()
-	if ctx != nil {
-		// Fully async — resolveAuthors does network lookups, so keep it off the
-		// caller's path (settings save / relay-list publish return immediately).
-		go func() { e.startStream(ctx, e.resolveAuthors(ctx), true) }()
-	}
+
+	go func() {
+		for {
+			if ctx != nil {
+				e.startStream(ctx, e.resolveAuthors(ctx), true)
+			}
+			e.resolveGateMu.Lock()
+			if !e.resolvePending {
+				e.resolveActive = false
+				e.resolveGateMu.Unlock()
+				return
+			}
+			e.resolvePending = false // consume the coalesced request and re-run once
+			e.resolveGateMu.Unlock()
+		}
+	}()
 }
 
 // Profiler exposes per-relay ingestion stats for the dashboard.
@@ -408,6 +445,12 @@ func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
 }
 
 func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBackfill bool) {
+	// Serialize the whole resolve: stop→build→store must not interleave with
+	// another startStream (from the refresh loop or a TriggerResolve), or a
+	// superseded generation's subscriptions leak (its cancel is never called).
+	e.streamMu.Lock()
+	defer e.streamMu.Unlock()
+
 	e.stopStream()
 
 	// Group authors by their write relays so each relay gets ONE batched

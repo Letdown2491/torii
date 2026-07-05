@@ -110,7 +110,8 @@ func main() {
 		rl.OnEvent = func(ctx context.Context, evt nostr.Event) (bool, string) {
 			reject, msg := gate(ctx, evt)
 			if !reject {
-				eng.OnMemberPublish(evt)
+				who, _ := khatru.GetAuthed(ctx)
+				eng.OnMemberPublish(who, evt)
 			}
 			return reject, msg
 		}

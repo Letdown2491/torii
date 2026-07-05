@@ -194,7 +194,9 @@ func Save(c *Config, path string) error {
 	// Prefer atomic temp+rename. But fall back to an in-place write when that
 	// can't work — under Docker the config is a bind-mounted file whose directory
 	// is root-owned (torii can't create a sibling temp) and which can't be renamed
-	// over anyway. The file itself is writable, so in-place succeeds there.
+	// over anyway. The file itself is writable, so in-place succeeds there. The
+	// fallback isn't crash-atomic (a crash mid-write could truncate the config),
+	// but it's a small file written on an explicit, rare user action.
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err == nil {
 		if err := os.Rename(tmp, path); err == nil {
@@ -208,6 +210,12 @@ func Save(c *Config, path string) error {
 // ParsePubKey decodes an npub or 64-char hex pubkey, for validating input before
 // it's persisted. Exported so callers can reject a bad key before Save.
 func ParsePubKey(s string) (nostr.PubKey, error) { return parsePubKey(s) }
+
+func clampMax(v *int, max int) {
+	if *v > max {
+		*v = max
+	}
+}
 
 func (c *Config) resolve() error {
 	if c.MaxQueryLimit <= 0 {
@@ -246,6 +254,17 @@ func (c *Config) resolve() error {
 	if c.Retention.GlobalMaxGB < 0 {
 		c.Retention.GlobalMaxGB = 0
 	}
+	// Upper bounds: keep runaway values (or a Duration overflow that would panic
+	// NewTicker) out of the tickers and fan-out loops.
+	clampMax(&c.Ingest.RefreshMinutes, 1440)
+	clampMax(&c.Ingest.InitialLookbackHours, 8760)
+	clampMax(&c.Ingest.BackfillPageSize, 1000)
+	clampMax(&c.Ingest.BackfillMaxPages, 5000)
+	clampMax(&c.Ingest.ReconcileHours, 720)
+	clampMax(&c.Ingest.MaxAuthorsPerReq, 500)
+	clampMax(&c.Retention.DefaultDays, 36500)
+	clampMax(&c.Retention.GCIntervalMinutes, 10080)
+	clampMax(&c.Retention.GlobalMaxGB, 1_000_000)
 	if len(c.Retention.Tiers) == 0 {
 		c.Retention.Tiers = defaultRetentionTiers
 	}

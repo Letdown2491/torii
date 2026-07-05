@@ -91,16 +91,9 @@ func (s *Server) handleDMRelays(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out := make([]string, 0)
-	for evt := range s.store.QueryEvents(nostr.Filter{
-		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10050}, Limit: 1,
-	}, 1) {
-		for _, tag := range evt.Tags {
-			if len(tag) >= 2 && tag[0] == "relay" {
-				out = append(out, tag[1])
-			}
-		}
-		break
+	out := s.eng.DeclaredDMRelays(r.Context(), pk)
+	if out == nil {
+		out = []string{}
 	}
 	writeJSON(w, out)
 }

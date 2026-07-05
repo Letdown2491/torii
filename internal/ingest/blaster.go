@@ -131,12 +131,37 @@ func (u *urlSet) add(urls ...string) {
 		if u.skipHost != "" && strings.Contains(n, u.skipHost) {
 			continue // never point at / advertise ourselves
 		}
+		if isLocalOrPrivateURL(n) {
+			continue // SSRF guard: a member's relay list must not aim us at internal hosts
+		}
 		if u.seen == nil {
 			u.seen = map[string]bool{}
 		}
 		u.seen[n] = true
 		u.out = append(u.out, n)
 	}
+}
+
+// routeMembersByRelay inverts members→relays into relay→members for the inbox/DM
+// subscribe streams: normalized, self-filtered, and loopback/private hosts dropped
+// (the same SSRF guard urlSet.add applies to the publish side).
+func (e *Engine) routeMembersByRelay(ctx context.Context, members []nostr.PubKey,
+	relaysOf func(context.Context, nostr.PubKey) []string) map[string][]nostr.PubKey {
+	selfHost := e.selfHost()
+	routing := map[string][]nostr.PubKey{}
+	for _, m := range members {
+		for _, r := range relaysOf(ctx, m) {
+			n := nostr.NormalizeURL(r)
+			if n == "" || isLocalOrPrivateURL(n) {
+				continue
+			}
+			if selfHost != "" && strings.Contains(n, selfHost) {
+				continue
+			}
+			routing[n] = append(routing[n], m)
+		}
+	}
+	return routing
 }
 
 // selfHost is torii's own hostname (scheme-stripped), used to filter it out of
@@ -213,10 +238,10 @@ func (e *Engine) readRelays(ctx context.Context, pk nostr.PubKey) []string {
 	return read
 }
 
-// declaredDMRelays returns a pubkey's NIP-17 DM relays from their kind:10050
+// DeclaredDMRelays returns a pubkey's NIP-17 DM relays from their kind:10050
 // (whose tags are `["relay", "wss://…"]`, distinct from kind:10002's `r` tags).
 // No SDK fallback — a DM must go exactly where the recipient said they receive it.
-func (e *Engine) declaredDMRelays(ctx context.Context, pk nostr.PubKey) []string {
+func (e *Engine) DeclaredDMRelays(ctx context.Context, pk nostr.PubKey) []string {
 	var out []string
 	for evt := range e.store.QueryEvents(nostr.Filter{
 		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10050}, Limit: 1,
@@ -298,38 +323,33 @@ var relayListIndexers = []string{
 	"wss://relay.damus.io",
 }
 
-// PublishRelayList stores a member's signed kind:10002 as the local source of
-// truth and publishes it to their declared write relays plus the well-known
-// indexers, so the network learns their relay list. torii never signs — the
-// event arrives already signed by the member's browser (NIP-07).
-func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
+// announceReplaceable stores a member's signed replaceable relay-list event and
+// publishes it to `write` relays + the well-known indexers so the network learns
+// it, then triggers a resolve so the new relays take effect immediately. skipHost
+// keeps torii out of the published set even if the event names it. torii never
+// signs — the event arrives already signed by the member's browser (NIP-07).
+func (e *Engine) announceReplaceable(ctx context.Context, evt nostr.Event, write []string) (ok, failed []string) {
 	_, _ = e.store.ReplaceEvent(evt)
-	_, write := nip65.ParseRelayList(evt)
-	// skipHost keeps torii out of the published list even if the member's kind:10002
-	// happens to name it — torii must never advertise itself to the indexers.
 	set := urlSet{skipHost: e.selfHost()}
 	set.add(write...)
 	set.add(relayListIndexers...)
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	ok, failed = e.publishAll(pctx, set.out, evt)
-	e.TriggerResolve() // apply the new list now — restart the streams with the new read relays
+	e.TriggerResolve() // apply now — restart the streams with the new relays
 	return ok, failed
 }
 
-// PublishDMRelayList stores a member's signed kind:10050 as the local source of
-// truth (so the DM inbox stream picks up the new relays) and announces it to
-// their write relays + indexers so the network learns where to send them DMs.
+// PublishRelayList publishes a member's signed kind:10002 to its own write relays.
+func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
+	_, write := nip65.ParseRelayList(evt)
+	return e.announceReplaceable(ctx, evt, write)
+}
+
+// PublishDMRelayList publishes a member's signed kind:10050 to their write relays
+// (a kind:10050 carries no relays of its own to publish to).
 func (e *Engine) PublishDMRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
-	_, _ = e.store.ReplaceEvent(evt)
-	set := urlSet{skipHost: e.selfHost()}
-	set.add(e.writeRelays(ctx, evt.PubKey)...)
-	set.add(relayListIndexers...)
-	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	ok, failed = e.publishAll(pctx, set.out, evt)
-	e.TriggerResolve() // apply now — restart the DM stream with the new kind:10050 relays
-	return ok, failed
+	return e.announceReplaceable(ctx, evt, e.writeRelays(ctx, evt.PubKey))
 }
 
 // BlastRecordsFor returns a member's recent outbox blasts, most recent first.

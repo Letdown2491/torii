@@ -1,10 +1,34 @@
 package ingest
 
 import (
+	"fmt"
 	"testing"
 
 	"fiatjaf.com/nostr"
 )
+
+func TestDMAllow(t *testing.T) {
+	me := nostr.Generate()
+	e := engineWithMember(t, me.Public())
+
+	if !e.dmAllow(me.Public(), "a") {
+		t.Fatal("first send of a wrap should be allowed")
+	}
+	if e.dmAllow(me.Public(), "a") {
+		t.Error("replay of the same wrap id should be dropped")
+	}
+
+	// Distinct sends beyond the per-member window limit must be rate-limited.
+	allowed := 1 // "a" above
+	for i := 0; i < dmRateMax+5; i++ {
+		if e.dmAllow(me.Public(), fmt.Sprintf("id%d", i)) {
+			allowed++
+		}
+	}
+	if allowed > dmRateMax {
+		t.Errorf("allowed %d sends in the window, want <= %d", allowed, dmRateMax)
+	}
+}
 
 func TestRouteOnly(t *testing.T) {
 	member, stranger := nostr.Generate(), nostr.Generate()
