@@ -201,6 +201,17 @@ func (e *Engine) hydrateMemberLists(member nostr.PubKey) {
 	}
 }
 
+// hydrateAllMemberLists back-fills reference resolution for every member's stored
+// bookmark/pin lists. Run once at startup so lists imported before this
+// capability existed (or before any restart) get their notes fetched without
+// needing a re-import. Cheap to repeat: the resolver checks the local store first
+// and dedups, so already-hydrated references are skipped.
+func (e *Engine) hydrateAllMemberLists() {
+	for _, m := range e.conf().ResolvedMembers() {
+		e.hydrateMemberLists(m.Pubkey)
+	}
+}
+
 func (e *Engine) markResolveSeen(key string) bool {
 	e.resolveMu.Lock()
 	defer e.resolveMu.Unlock()

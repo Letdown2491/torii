@@ -124,6 +124,16 @@ func (e *Engine) Run(ctx context.Context) {
 
 	e.startResolver(ctx) // background hydration of referenced (parent/quoted/reposted) events
 
+	// Back-fill bookmark/pin list references for lists already in the store, after
+	// a short warm-up so relay connections (and any Tor circuit) are up first.
+	go func() {
+		select {
+		case <-time.After(30 * time.Second):
+			e.hydrateAllMemberLists()
+		case <-ctx.Done():
+		}
+	}()
+
 	// Initial resolution + a warm-up pass. On a cold or flaky start — notably
 	// over Tor, where the follow-list and per-follow kind:10002 lookups are slow
 	// and sometimes come back thin — the routing can resolve to only a handful of
