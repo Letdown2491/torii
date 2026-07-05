@@ -31,6 +31,17 @@ type GC struct {
 
 	pruneMu sync.Mutex                  // serializes prune passes (ticker + manual "Prune now")
 	cleaned map[nostr.Kind]nostr.Timestamp // per-kind: created_at below which non-exempt events are already pruned
+
+	protectedIDs func() map[nostr.ID]bool // optional: extra event ids to keep (private-list refs)
+}
+
+// SetProtectedIDs registers a provider of extra event ids to exempt from pruning,
+// unioned with the ids derived from members' public lists. Used for private-list
+// references the dashboard decrypts and submits (torii can't read them itself).
+func (g *GC) SetProtectedIDs(fn func() map[nostr.ID]bool) {
+	g.mu.Lock()
+	g.protectedIDs = fn
+	g.mu.Unlock()
 }
 
 // SetPolicy replaces the retention policy live (on settings reload).
@@ -150,6 +161,16 @@ func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
 	}
 	if scanned >= listScanCap {
 		g.log.Printf("gc: WARNING list scan hit the %d cap; some listed events may not be protected from pruning", listScanCap)
+	}
+	// Union the private-list references the dashboard decrypted (torii can't read
+	// those lists itself).
+	g.mu.RLock()
+	extra := g.protectedIDs
+	g.mu.RUnlock()
+	if extra != nil {
+		for id := range extra() {
+			ids[id] = true
+		}
 	}
 	return ids
 }

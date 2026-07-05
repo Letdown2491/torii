@@ -79,6 +79,10 @@ type Engine struct {
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
 	resolveSeen map[string]struct{} // ids already resolved this session
+
+	privMu   sync.RWMutex
+	priv     map[string]privRefs // memberHex -> ids/coords decrypted from their private lists
+	privPath string
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
@@ -93,6 +97,8 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	e.blasts = loadBlasts(e.blastPath) // survive restarts so the Outbox tab isn't empty
 	e.dismissPath = filepath.Join(dataDir, "dismissed.json")
 	e.dismissed = loadDismissed(e.dismissPath)
+	e.privPath = filepath.Join(dataDir, "privaterefs.json")
+	e.priv = loadPrivRefs(e.privPath)
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence
@@ -130,6 +136,7 @@ func (e *Engine) Run(ctx context.Context) {
 		select {
 		case <-time.After(30 * time.Second):
 			e.hydrateAllMemberLists()
+			e.hydrateAllPrivateRefs()
 		case <-ctx.Done():
 		}
 	}()

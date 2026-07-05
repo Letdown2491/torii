@@ -171,7 +171,7 @@ var DefaultIngestKinds = []int{
 // client can render them) and exempts those items from retention pruning. Mute
 // lists (10000) are deliberately excluded (their refs are content to hide, not
 // keep), as are lists that carry no note references (relay/interest/emoji/follow).
-var ContentListKinds = []nostr.Kind{10001, 10003, 30001, 30003, 30004, 30005}
+var ContentListKinds = []nostr.Kind{10001, 10003, 30001, 30003, 30004, 30005, 30006}
 
 // Default returns a Config with sane defaults for a private, single-box relay.
 func Default() *Config {

@@ -113,6 +113,44 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"items": items, "nextBefore": next})
 }
 
+// handleLists returns the caller's own content-list events (bookmarks, pins,
+// curation sets), raw, so the dashboard can decrypt their private (encrypted)
+// entries with the member's signer and submit the referenced ids to
+// /api/privatelists.
+func (s *Server) handleLists(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, s.eng.MemberLists(pk))
+}
+
+// handlePrivateLists (POST) receives the e/a tags the dashboard decrypted from the
+// caller's private lists and replaces torii's stored set for them, so torii can
+// hydrate the referenced items and protect them from retention. torii is keyless,
+// so this client-assisted path is the only way it learns private-list contents.
+func (s *Server) handlePrivateLists(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		Tags []nostr.Tag `json:"tags"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
+		http.Error(w, "malformed body", http.StatusBadRequest)
+		return
+	}
+	s.eng.SetPrivateRefs(pk, body.Tags)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // handleImport runs (POST) or reports (GET) a member's history import. POST starts
 // a background job — pulling the caller's own past events (all kinds) from `since`
 // to now, from their write relays plus any extras — and returns immediately; the

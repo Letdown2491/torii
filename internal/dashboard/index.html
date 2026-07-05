@@ -602,11 +602,44 @@ async function loadProfile(){
   if(p.npub) $('idnpub').textContent=p.npub;
   if(p.picture){ const img=$('avimg'); img.onload=()=>{img.hidden=false;$('avfb').hidden=true;}; img.onerror=()=>{img.hidden=true;$('avfb').hidden=false;}; img.src='/api/avatar'; }
 }
+// syncPrivateLists decrypts the member's private (NIP-51 encrypted) list entries
+// with their signer and submits the referenced e/a tags to torii, which is keyless
+// and can't read them itself. torii then hydrates those items and protects them
+// from retention. Replace-on-sync: torii overwrites the member's set each time, so
+// removing a private bookmark drops it on the next login.
+async function syncPrivateLists(){
+  if(!window.nostr||!myPub) return;
+  const n44=window.nostr.nip44, n04=window.nostr.nip04;
+  if(!(n44&&n44.decrypt)&&!(n04&&n04.decrypt)) return; // signer can't decrypt; leave the set untouched
+  let lists; try{ lists=await (await fetch('/api/lists')).json(); }catch(e){ return; }
+  if(!Array.isArray(lists)) return;
+  const dec=async ct=>{
+    const api=ct.includes('?iv=')?n04:n44; // NIP-04 ciphertext carries ?iv=, else NIP-44
+    if(!api||!api.decrypt) return null;
+    try{ return await api.decrypt(myPub, ct); }catch(e){ return null; }
+  };
+  const tags=[], seen=new Set(); let hadContent=0, failed=0;
+  for(const ev of lists){
+    if(!ev||!ev.content) continue;
+    hadContent++;
+    const plain=await dec(ev.content);
+    if(!plain){ failed++; continue; }
+    let arr; try{ arr=JSON.parse(plain); }catch(e){ continue; }
+    if(!Array.isArray(arr)) continue;
+    for(const t of arr){
+      if(!Array.isArray(t)||t.length<2||(t[0]!=='e'&&t[0]!=='a')) continue;
+      const k=t[0]+'|'+t[1]; if(seen.has(k)) continue; seen.add(k);
+      tags.push(t);
+    }
+  }
+  if(hadContent>0 && failed===hadContent) return; // decryption failed wholesale; don't wipe the set
+  try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
+}
 async function boot(){
   let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
   applyIdentity(s.role, s.pubkey);
   if(s.role==='none'){ showLogin(s.setup); return; }
-  startDashboard(); loadProfile();
+  startDashboard(); loadProfile(); syncPrivateLists();
 }
 async function signIn(){
   const msg=$('loginmsg'); msg.textContent='';
@@ -619,7 +652,7 @@ async function signIn(){
     const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
     if(!r.ok){ msg.textContent=(await r.text())||'sign-in rejected'; $('signin').disabled=false; return; }
     const j=await r.json();
-    applyIdentity(j.role, j.pubkey); startDashboard(); loadProfile();
+    applyIdentity(j.role, j.pubkey); startDashboard(); loadProfile(); syncPrivateLists();
   }catch(e){ msg.textContent='Sign-in cancelled or failed.'; }
   $('signin').disabled=false;
 }

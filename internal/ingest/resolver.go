@@ -96,40 +96,47 @@ func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 		ptrs = ptrs[:refLimit]
 	}
 	for _, ptr := range ptrs {
-		if !e.markResolveSeen(ptr.AsTagReference()) {
-			continue
-		}
-		// A bare mention (nostr:npub / nprofile) — hydrate the profile so the name
-		// renders; there's no event to fetch.
-		if pp, ok := ptr.(nostr.ProfilePointer); ok {
-			pctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-			e.sys.FetchProfileMetadata(pctx, pp.PublicKey)
-			cancel()
-			continue
-		}
-		rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-		// Default params: check the local store first (free dedup), fetch from the
-		// event/author relays otherwise, don't auto-publish (we store it ourselves
-		// without broadcasting — it's old context, not a new feed item).
-		fetched, _, err := e.sys.FetchSpecificEvent(rctx, ptr, sdk.FetchSpecificEventParameters{})
-		cancel()
-		if err != nil || fetched == nil {
-			continue
-		}
-		stored, err := e.pub.Store(*fetched)
-		if err != nil {
-			continue
-		}
-		if stored {
-			e.log.Printf("resolve: hydrated referenced %s (kind %d) into the local feed", fetched.ID.Hex()[:8], fetched.Kind)
-		}
-		// Hydrate the author's profile so the preview shows a name/avatar, not a
-		// bare pubkey. FetchProfileMetadata checks the store first and persists the
-		// kind:0 it fetches, so this is cheap when we already have it.
-		pctx, pcancel := context.WithTimeout(ctx, resolveTimeout)
-		e.sys.FetchProfileMetadata(pctx, fetched.PubKey)
-		pcancel()
+		e.resolvePointer(ctx, ptr)
 	}
+}
+
+// resolvePointer fetches one referenced pointer into the local store (an event via
+// FetchSpecificEvent, or a bare profile mention). Deduped by AsTagReference across
+// the session. Shared by feed hydration and private-list hydration.
+func (e *Engine) resolvePointer(ctx context.Context, ptr nostr.Pointer) {
+	if !e.markResolveSeen(ptr.AsTagReference()) {
+		return
+	}
+	// A bare mention (nostr:npub / nprofile): hydrate the profile so the name
+	// renders; there's no event to fetch.
+	if pp, ok := ptr.(nostr.ProfilePointer); ok {
+		pctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+		e.sys.FetchProfileMetadata(pctx, pp.PublicKey)
+		cancel()
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	// Default params: check the local store first (free dedup), fetch from the
+	// event/author relays otherwise, don't auto-publish (we store it ourselves
+	// without broadcasting: it's old context, not a new feed item).
+	fetched, _, err := e.sys.FetchSpecificEvent(rctx, ptr, sdk.FetchSpecificEventParameters{})
+	cancel()
+	if err != nil || fetched == nil {
+		return
+	}
+	stored, err := e.pub.Store(*fetched)
+	if err != nil {
+		return
+	}
+	if stored {
+		e.log.Printf("resolve: hydrated referenced %s (kind %d) into the local feed", fetched.ID.Hex()[:8], fetched.Kind)
+	}
+	// Hydrate the author's profile so the preview shows a name/avatar, not a bare
+	// pubkey. FetchProfileMetadata checks the store first and persists the kind:0
+	// it fetches, so this is cheap when we already have it.
+	pctx, pcancel := context.WithTimeout(ctx, resolveTimeout)
+	e.sys.FetchProfileMetadata(pctx, fetched.PubKey)
+	pcancel()
 }
 
 // referencePointers extracts what an event points at: for notes, the reply parent
@@ -193,6 +200,17 @@ func (e *Engine) hydrateMemberLists(member nostr.PubKey) {
 	for evt := range e.store.QueryEvents(nostr.Filter{Authors: []nostr.PubKey{member}, Kinds: config.ContentListKinds}, 128) {
 		e.enqueueRefs(evt)
 	}
+}
+
+// MemberLists returns a member's own content-list events (config.ContentListKinds),
+// raw, so the dashboard can decrypt the private (encrypted-content) entries torii
+// can't read itself.
+func (e *Engine) MemberLists(member nostr.PubKey) []nostr.Event {
+	var out []nostr.Event
+	for evt := range e.store.QueryEvents(nostr.Filter{Authors: []nostr.PubKey{member}, Kinds: config.ContentListKinds}, 256) {
+		out = append(out, evt)
+	}
+	return out
 }
 
 // hydrateAllMemberLists back-fills reference resolution for every member's stored

@@ -166,3 +166,48 @@ func TestKeepsBookmarkedEvents(t *testing.T) {
 		t.Errorf("un-listed old note kept; want pruned")
 	}
 }
+
+// The private-list protected-id provider (dashboard-decrypted refs) is unioned
+// into the retention keep-set.
+func TestKeepsPrivateListRefs(t *testing.T) {
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("lmdb init: %v", err)
+	}
+	defer db.Close()
+
+	member, stranger := nostr.Generate(), nostr.Generate()
+	now := time.Now()
+	mk := func(content string) nostr.Event {
+		e := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(now.AddDate(0, 0, -100).Unix()), Content: content}
+		if err := e.Sign(stranger); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return e
+	}
+	protectedNote, orphan := mk("protected"), mk("orphan")
+	for _, e := range []nostr.Event{protectedNote, orphan} {
+		if err := db.SaveEvent(e); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	}
+
+	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365,
+		0, map[nostr.PubKey]bool{member.Public(): true}, log.New(io.Discard, "", 0))
+	gc.SetProtectedIDs(func() map[nostr.ID]bool { return map[nostr.ID]bool{protectedNote.ID: true} })
+	gc.Once(context.Background())
+
+	exists := func(id nostr.ID) bool {
+		for range db.QueryEvents(nostr.Filter{IDs: []nostr.ID{id}}, 1) {
+			return true
+		}
+		return false
+	}
+	if !exists(protectedNote.ID) {
+		t.Errorf("private-list-protected note pruned; want kept")
+	}
+	if exists(orphan.ID) {
+		t.Errorf("unprotected old note kept; want pruned")
+	}
+}
