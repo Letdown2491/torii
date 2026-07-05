@@ -91,7 +91,7 @@ func (e *Engine) inboxBackfill(ctx context.Context, routing map[string][]nostr.P
 				defer func() { <-sem }()
 				e.backfillPages(ctx, url,
 					nostr.Filter{Tags: nostr.TagMap{"p": hexes}, Kinds: kinds}, from, h,
-					e.conf().Ingest.BackfillMaxPages, false, &total)
+					e.conf().Ingest.BackfillMaxPages, false, &total, nil)
 			}(relayURL, pubkeyHexes(mems), tier.kinds, horizon)
 		}
 	}

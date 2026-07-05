@@ -53,6 +53,9 @@ type Engine struct {
 	blasts    []BlastRecord // recent outbox blasts (ring), for the dashboard
 	blastPath string        // where the blast ring is persisted across restarts
 
+	importMu sync.Mutex
+	imports  map[nostr.PubKey]*importJob // in-flight/last history import per member
+
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
 	resolveSeen map[string]struct{} // ids already resolved this session
@@ -491,7 +494,7 @@ func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey
 					defer func() { <-sem }()
 					e.backfillPages(ctx, url,
 						nostr.Filter{Authors: authors, Kinds: kinds}, from, h,
-						e.conf().Ingest.BackfillMaxPages, true, &total)
+						e.conf().Ingest.BackfillMaxPages, true, &total, nil)
 				}(relayURL, chunk, tier.kinds, horizon)
 			}
 		}
@@ -540,11 +543,15 @@ func (e *Engine) tierByWindow(kinds []nostr.Kind) []backfillTier {
 // the feed fleet, off for inbox relays (not part of the source fleet). Shared by
 // the feed and inbox backfills.
 func (e *Engine) backfillPages(ctx context.Context, url string, base nostr.Filter,
-	from, horizon nostr.Timestamp, maxPages int, attribute bool, total *atomic.Uint64) {
+	from, horizon nostr.Timestamp, maxPages int, attribute bool, total *atomic.Uint64,
+	onPage func(cursor nostr.Timestamp)) {
 	until := from
 	for page := 0; page < maxPages; page++ {
 		if until <= horizon || ctx.Err() != nil {
 			return
+		}
+		if onPage != nil {
+			onPage(until) // report how far back we've walked (for import progress)
 		}
 		f := base
 		f.Until = until

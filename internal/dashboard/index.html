@@ -203,13 +203,15 @@
   .relayhead .rcol{width:52px;text-align:center;flex:none}
   .relayhead .rsp{width:16px;flex:none}
   .relayhead .rurl{flex:1}
-  .importbar{border:1px solid var(--hair);border-radius:8px;padding:.5rem .7rem;margin:0 0 1rem}
-  .importbar summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
-  .importbar[open] summary{margin-bottom:.6rem;color:var(--fg,inherit)}
   .importrow{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
   .importrow .implab{font-size:11px;color:var(--dim);display:flex;align-items:center;gap:.4rem}
-  .importrow #import-relays{flex:1;min-width:180px}
-  .importnote{display:inline-block;margin-top:.5rem;font-size:11px;color:var(--dim)}
+  .importlink a{color:var(--shu);text-decoration:none;font-size:12px}
+  .impstrip{margin:0 0 1rem}
+  .impbar{height:6px;border-radius:3px;background:var(--hair);overflow:hidden}
+  .impfill{height:100%;background:var(--shu);border-radius:3px;transition:width .4s ease;width:0}
+  .impstrip.indet .impfill{width:35%!important;animation:impslide 1.1s ease-in-out infinite}
+  @keyframes impslide{0%{margin-left:-35%}100%{margin-left:100%}}
+  .imptext{margin-top:.4rem;font-size:11px;color:var(--dim)}
   .evtools{display:flex;gap:.6rem;margin:.2rem 0 1rem}
   .evtools .evq{flex:1}
   .evtools .evsort{flex:none;width:auto}
@@ -271,6 +273,7 @@
   </div>
 
   <section class="toppane" id="pane-overview">
+    <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
     <section class="rail" id="orail"></section>
     <div class="block ing ov">
       <h3>Ingestion <span class="sub">last 30 min</span></h3>
@@ -354,16 +357,8 @@
         <input class="field evq" id="outbox-q" placeholder="search…" autocomplete="off">
         <select class="field evsort" id="outbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
       </div>
-      <details class="importbar">
-        <summary>Import your history</summary>
-        <p class="cap">Pull your past events into torii from your write relays (plus any extra relays you've used before). Your events are kept until you delete them.</p>
-        <div class="importrow">
-          <label class="implab">since <input type="date" class="field" id="import-since"></label>
-          <input class="field" id="import-relays" placeholder="extra relays — optional, one per line or comma-separated">
-          <button class="btn p" id="import-btn">Import</button>
-        </div>
-        <span class="importnote" id="import-note"></span>
-      </details>
+      <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
+      <p class="cap importlink" id="import-link" hidden><a href="#" id="import-go">Import your history →</a></p>
       <div class="evlist" id="outbox-list"></div>
       <div class="evfoot"><span class="evcount" id="outbox-count"></span><button class="btn" id="outbox-more" hidden>Load more</button></div>
     </div>
@@ -373,6 +368,7 @@
   <div class="setmain">
     <nav class="settabs" id="settabs">
       <button class="settab active" data-tab="relays">Relays</button>
+      <button class="settab" data-tab="import">Import</button>
       <button class="settab" data-tab="aggregator">Aggregator</button>
       <button class="settab" data-tab="network">Network</button>
     </nav>
@@ -384,6 +380,16 @@
         <div id="relaylist"></div>
         <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
+      </section>
+      <section class="setpane" data-pane="import" hidden>
+        <h3 class="paneh">Import history <span class="sub">claim your past events</span></h3>
+        <p class="cap">Pull your own past events into torii from your NIP-65 write relays, plus any extra relays you've used before (old relays no longer on your list). Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
+        <div class="importrow">
+          <label class="implab">since <input type="date" class="field" id="import-since"></label>
+        </div>
+        <input class="field" id="import-relays" placeholder="extra relays — optional, comma or space separated" style="margin:.6rem 0">
+        <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
+        <div class="panefoot"><span class="savenote" id="import-note"></span><button class="btn p" id="import-btn">Start import</button></div>
       </section>
       <section class="setpane" data-pane="aggregator" hidden>
         <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
@@ -578,7 +584,7 @@ function showLogin(setup){
   $('signin').hidden=s; $('signinfine').hidden=s; $('setupmsg').hidden=!s;
   $('loginsub').textContent=s?'No members are configured yet.':'This relay is private. Sign in with your nostr key to continue.';
 }
-function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); }
+function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); pollImport(); }
 function applyIdentity(r,pubkey){
   role=r; myPub=pubkey||null;
   $('ownerctl').hidden = r!=='owner';
@@ -588,6 +594,7 @@ function applyIdentity(r,pubkey){
     $('toptabs').hidden=false;
     $('toptab-settings').hidden = r!=='owner';
     $('toptab-activity').hidden = r!=='owner';   // operational internals: owner only
+    $('import-link').hidden = r!=='owner';       // import form lives in owner-only Settings
     const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
     $('avfb').style.background='hsl('+hue+' 50% 42%)';
     $('avfb').textContent=pubkey.slice(0,2).toUpperCase();
@@ -726,23 +733,47 @@ function evRender(view){
 }
 function loadInbox(){ evFetch('inbox',false); }
 function loadOutbox(){ evFetch('outbox',false); }
+// ---- history import (async job + live progress) ----
+let IMP={active:false,hideT:null};
+function dateShort(sec){ try{ return new Date(sec*1000).toLocaleDateString(); }catch(e){ return ''; } }
+function renderImport(p){
+  const show = p.running || (IMP.active && p.relays>0);
+  document.querySelectorAll('.impstrip').forEach(s=>{
+    s.hidden=!show; if(!show) return;
+    const indet = p.running && p.percent<0;
+    s.classList.toggle('indet', indet);
+    const fill=s.querySelector('.impfill'), text=s.querySelector('.imptext');
+    if(!indet) fill.style.width = p.running ? (p.percent>=0?p.percent+'%':'0') : '100%';
+    text.textContent = p.running
+      ? `importing — ${fmt(p.pulled)} events`+(p.percent>=0?`, ${p.percent}%`:'')+` · ${p.done}/${p.relays} relays`+(p.oldest?` · reached ${dateShort(p.oldest)}`:'')
+      : (p.error||`imported ${fmt(p.pulled)} events`);
+  });
+}
+async function pollImport(){
+  let p; try{ p=await (await fetch('/api/import')).json(); }catch(e){ return; }
+  if(p.running) IMP.active=true;
+  renderImport(p);
+  if(p.running){ setTimeout(pollImport,1500); }
+  else if(IMP.active){
+    evFetch('outbox',false); // fold what we pulled into the archive view
+    clearTimeout(IMP.hideT);
+    IMP.hideT=setTimeout(()=>{ IMP.active=false; document.querySelectorAll('.impstrip').forEach(s=>s.hidden=true); },8000);
+  }
+}
 (function(){
-  const btn=$('import-btn'); if(!btn) return;
-  btn.onclick=async function(){
+  const btn=$('import-btn');
+  if(btn) btn.onclick=async function(){
     const d=$('import-since').value;
     const since=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
     const relays=($('import-relays').value||'').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);
-    const note=$('import-note');
-    btn.disabled=true; note.textContent='importing… (this can take a minute)';
-    try{
-      const r=await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})});
-      const j=await r.json();
-      note.textContent=r.ok?`imported ${j.imported} events`:'import failed';
-      if(r.ok) evFetch('outbox',false);
-    }catch(e){ note.textContent='import failed'; }
-    finally{ btn.disabled=false; }
+    IMP.active=true; btn.disabled=true;
+    try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
+    btn.disabled=false; pollImport();
   };
+  const go=$('import-go');
+  if(go) go.onclick=(e)=>{ e.preventDefault(); showTop('settings'); showTab('import'); };
 })();
+TABLOADERS.import=()=>pollImport();
 ['inbox','outbox'].forEach(v=>{
   const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more');
   if(q) q.oninput=()=>evRender(v);
