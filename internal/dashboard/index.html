@@ -289,22 +289,6 @@
   <section class="toppane" id="pane-activity" hidden>
   <section class="rail" id="rail"></section>
 
-  <div class="grid2">
-    <div class="block">
-      <h3>Relay health <span class="sub">delivering vs dead weight</span></h3>
-      <div class="fleet">
-        <div class="ring" id="ring"><div class="c"><span class="big" id="ringbig">—</span><span class="small" id="ringsub">delivering</span></div></div>
-        <div class="legend" id="legend"></div>
-      </div>
-      <p class="cap" id="deadcap" style="margin:1.3rem 0 0">resolving source relays…</p>
-    </div>
-    <div class="block ing">
-      <h3>Ingestion <span class="sub">last 30 min</span></h3>
-      <div class="ingnow"><span class="v ingnow-v">0</span><span class="u">events/min · peak <b class="ingnow-peak">0</b></span></div>
-      <div class="spark"></div>
-    </div>
-  </div>
-
   <div id="ownerctl" hidden>
   <h2>Controls</h2>
   <div class="controls">
@@ -468,7 +452,7 @@ async function tick(){
   renderOverview(d);
   // Operational widgets (fleet, kinds, sparkline) are the owner's Activity tab;
   // a scoped member payload carries none of that data, so skip them.
-  if(!d.scoped){ renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d); }
+  if(!d.scoped){ renderRail(d); renderSpark(d); renderTable(d); renderKinds(d); }
 }
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
@@ -501,16 +485,6 @@ function renderRail(d){
     ['negentropy',neg,false,d.negGained?`+${fmt(d.negGained)} gap-filled`:''],
     ['ingested',fmt(d.ingested),false,'this session'],['db size',bytes(d.dbBytes),false,'']
   ].map(([l,v,k,s])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl">${l}</div>${s?`<div class="s">${s}</div>`:''}</div>`).join('');
-}
-function renderRing(d){
-  const frac=d.relays?d.productive/d.relays:0,r=48,c=54,circ=2*Math.PI*r;
-  $('ring').querySelector('svg')?.remove();
-  $('ring').insertAdjacentHTML('afterbegin',`<svg width="108" height="108" viewBox="0 0 108 108"><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--line)" stroke-width="7"/><circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="var(--shu)" stroke-width="7" stroke-linecap="round" stroke-dasharray="${(frac*circ).toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/></svg>`);
-  $('ringbig').textContent=d.relays?Math.round(100*frac)+'%':'—';
-  $('ringsub').textContent='delivering';
-  $('legend').innerHTML=[['var(--shu)','delivering',d.productive],['var(--faint)','dead weight',d.dead],['var(--line)','idle',d.idle]].map(([col,l,v])=>`<div class="row"><span class="sw" style="background:${col}"></span><span>${l}</span><b>${v}</b></div>`).join('');
-  const dpct=d.relays?Math.round(100*d.dead/d.relays):0;
-  $('deadcap').innerHTML=`<b>${d.dead} of ${d.relays} relays (${dpct}%) deliver ~0 events</b> for your feed — torii collapses that fan-out into one local query, and the dead weight falls away.`;
 }
 function renderSpark(d){
   // Ingestion is bursty (quiet, then a spike when a generation resolves), so bars
