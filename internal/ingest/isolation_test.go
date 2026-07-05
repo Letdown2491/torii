@@ -15,10 +15,11 @@ func TestEntitled(t *testing.T) {
 		me.Public(): {me.Public(): {}, friend.Public(): {}},
 	}
 
-	pTag := func(pk nostr.PubKey) nostr.Event {
-		return nostr.Event{PubKey: stranger.Public(), Kind: 1,
+	pTagKind := func(kind nostr.Kind, pk nostr.PubKey) nostr.Event {
+		return nostr.Event{PubKey: stranger.Public(), Kind: kind,
 			Tags: nostr.Tags{{"p", pk.Hex()}}}
 	}
+	myFollows := e.follows[me.Public()]
 	cases := []struct {
 		name string
 		evt  nostr.Event
@@ -27,21 +28,53 @@ func TestEntitled(t *testing.T) {
 		{"own post", nostr.Event{PubKey: me.Public(), Kind: 1}, true},
 		{"followed author", nostr.Event{PubKey: friend.Public(), Kind: 1}, true},
 		{"stranger", nostr.Event{PubKey: stranger.Public(), Kind: 1}, false},
-		{"stranger reply tagging me (inbox)", pTag(me.Public()), true},
-		{"stranger tagging someone else", pTag(friend.Public()), false},
+		{"stranger reply tagging me (inbox)", pTagKind(1, me.Public()), true},
+		{"stranger tagging someone else", pTagKind(1, friend.Public()), false},
+		// A contact list (kind:3) p-tags everyone the author follows — it must NOT
+		// leak just because it tags me (the follow-graph isolation fix).
+		{"contact list tagging me is NOT inbox", pTagKind(3, me.Public()), false},
+		{"mute list tagging me is NOT inbox", pTagKind(10000, me.Public()), false},
 	}
 	for _, c := range cases {
-		if got := e.entitled(me.Public(), &c.evt); got != c.want {
+		if got := entitled(myFollows, me.Public(), &c.evt); got != c.want {
 			t.Errorf("%s: entitled = %v, want %v", c.name, got, c.want)
 		}
 	}
 
 	// A member with no resolved follow set still sees their own posts + inbox.
-	if !e.entitled(friend.Public(), &nostr.Event{PubKey: friend.Public(), Kind: 1}) {
+	if !entitled(nil, friend.Public(), &nostr.Event{PubKey: friend.Public(), Kind: 1}) {
 		t.Error("unknown member should still see their own post")
 	}
-	if e.entitled(friend.Public(), &nostr.Event{PubKey: me.Public(), Kind: 1}) {
+	if entitled(nil, friend.Public(), &nostr.Event{PubKey: me.Public(), Kind: 1}) {
 		t.Error("unknown member must not see another member's post")
+	}
+}
+
+func TestCountAllowed(t *testing.T) {
+	me, friend, stranger := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	e := engineWithMember(t, me.Public())
+	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
+		me.Public(): {me.Public(): {}, friend.Public(): {}},
+	}
+	hex := func(pk nostr.PubKey) []string { return []string{pk.Hex()} }
+
+	cases := []struct {
+		name   string
+		filter nostr.Filter
+		want   bool
+	}{
+		{"own authors", nostr.Filter{Authors: []nostr.PubKey{me.Public()}}, true},
+		{"followed author", nostr.Filter{Authors: []nostr.PubKey{friend.Public()}}, true},
+		{"other member authors", nostr.Filter{Authors: []nostr.PubKey{stranger.Public()}}, false},
+		{"own inbox #p", nostr.Filter{Tags: nostr.TagMap{"p": hex(me.Public())}}, true},
+		{"other member #p", nostr.Filter{Tags: nostr.TagMap{"p": hex(stranger.Public())}}, false},
+		{"unscoped count", nostr.Filter{Kinds: []nostr.Kind{1}}, false},
+		{"id existence probe", nostr.Filter{IDs: []nostr.ID{{0x01}}}, false},
+	}
+	for _, c := range cases {
+		if got := e.CountAllowed(me.Public(), c.filter); got != c.want {
+			t.Errorf("%s: CountAllowed = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

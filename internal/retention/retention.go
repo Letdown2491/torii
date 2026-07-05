@@ -27,6 +27,9 @@ type GC struct {
 	maxDays     int
 	globalBytes int64
 	exempt      map[nostr.PubKey]bool // member pubkeys — their own events are never auto-pruned
+
+	pruneMu sync.Mutex                  // serializes prune passes (ticker + manual "Prune now")
+	cleaned map[nostr.Kind]nostr.Timestamp // per-kind: created_at below which non-exempt events are already pruned
 }
 
 // SetPolicy replaces the retention policy live (on settings reload).
@@ -67,6 +70,7 @@ func New(store eventstore.Store, dataDir string, windows map[nostr.Kind]int, max
 		maxDays:     maxDays,
 		globalBytes: globalBytes,
 		exempt:      members,
+		cleaned:     map[nostr.Kind]nostr.Timestamp{},
 		log:         logger,
 	}
 }
@@ -88,16 +92,24 @@ func (g *GC) Run(ctx context.Context, interval time.Duration) {
 
 // Once runs a single prune pass.
 func (g *GC) Once(ctx context.Context) {
+	g.pruneMu.Lock()
+	defer g.pruneMu.Unlock()
+
 	now := time.Now()
 	windows, _, _ := g.policy()
 	exempt := g.exemptSet()
 	deleted := 0
 	for kind, days := range windows {
 		cutoff := nostr.Timestamp(now.AddDate(0, 0, -days).Unix())
-		deleted += g.pruneOlderThan(ctx, kind, cutoff, exempt)
+		// Don't re-walk below where a prior pass already cleaned all non-exempt
+		// events: backfill never inserts a kind older than its retention window,
+		// so the deep tail is only exempt (member/imported) events. The floor is
+		// in-memory (reset on restart, where the first pass runs full).
+		deleted += g.pruneOlderThan(ctx, kind, cutoff, g.cleaned[kind], exempt)
 		if ctx.Err() != nil {
 			return
 		}
+		g.cleaned[kind] = cutoff
 	}
 	if deleted > 0 {
 		g.log.Printf("gc: pruned %d aged-out events", deleted)
@@ -105,17 +117,17 @@ func (g *GC) Once(ctx context.Context) {
 	g.enforceGlobalCap(ctx, now, exempt)
 }
 
-// pruneOlderThan deletes events of kind with created_at <= cutoff, except those
-// authored by a member (their own events are kept until they delete them). It
-// pages backward by a created_at cursor rather than relying on deletion to
-// advance the window: exempt events are left in place and would otherwise be
+// pruneOlderThan deletes events of kind with created_at <= cutoff (but > floor),
+// except those authored by a member (their own events are kept until they delete
+// them). It pages backward by a created_at cursor rather than relying on deletion
+// to advance the window: exempt events are left in place and would otherwise be
 // re-returned by every query, looping forever.
-func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff nostr.Timestamp, exempt map[nostr.PubKey]bool) int {
+func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff, floor nostr.Timestamp, exempt map[nostr.PubKey]bool) int {
 	const batch = 1000
 	total := 0
 	until := cutoff
 	for {
-		if ctx.Err() != nil {
+		if until <= floor || ctx.Err() != nil {
 			return total
 		}
 		ids := make([]nostr.ID, 0, batch)
@@ -159,10 +171,11 @@ func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nos
 	g.log.Printf("gc: WARNING disk usage %d MiB exceeds cap %d MiB — emergency pruning oldest regular events "+
 		"(members' own events are exempt; consider shortening retention windows)", used>>20, globalBytes>>20)
 	// Prune everything older than half the largest window across all regular kinds.
+	// floor=0: the emergency cutoff is deeper than the per-kind ones, so scan full.
 	cutoff := nostr.Timestamp(now.AddDate(0, 0, -maxDays/2).Unix())
 	pruned := 0
 	for kind := range windows {
-		pruned += g.pruneOlderThan(ctx, kind, cutoff, exempt)
+		pruned += g.pruneOlderThan(ctx, kind, cutoff, 0, exempt)
 		if ctx.Err() != nil {
 			return
 		}

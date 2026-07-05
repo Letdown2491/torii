@@ -29,10 +29,10 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 		return
 	}
 
-	// Group each member's read relays: relay -> [members who read there].
+	// Group each member's declared read relays: relay -> [members who read there].
 	routing := map[string][]nostr.PubKey{}
 	for _, m := range members {
-		for _, r := range e.sys.FetchInboxRelays(ctx, m, 4) {
+		for _, r := range e.declaredReadRelays(ctx, m) {
 			if n := nostr.NormalizeURL(r); n != "" {
 				routing[n] = append(routing[n], m)
 			}

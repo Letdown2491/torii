@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"iter"
+	"time"
 
 	"fiatjaf.com/nostr"
 )
@@ -47,10 +48,16 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 		}
 	}
 
+	// Snapshot the follow set once so the whole page sees a consistent view even
+	// if a resolve swaps e.follows mid-query, and to avoid per-event lock traffic.
+	e.followMu.RLock()
+	fs := e.follows[who]
+	e.followMu.RUnlock()
+
 	return func(yield func(nostr.Event) bool) {
 		n := 0
 		for evt := range query(ctx, q) {
-			if !e.entitled(who, &evt) {
+			if !entitled(fs, who, &evt) {
 				continue
 			}
 			if !yield(evt) {
@@ -65,6 +72,39 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	}
 }
 
+// CountAllowed reports whether member `who` may run this COUNT. Only self-scoped
+// counts are permitted — their own events / feed (authors ⊆ their follows ∪ self)
+// or their inbox (#p == self). Anything else is denied: COUNT can't be
+// entitlement-filtered without enumerating, so an unscoped or other-member count
+// would otherwise leak another member's archive/inbox size (or probe event
+// existence by id).
+func (e *Engine) CountAllowed(who nostr.PubKey, filter nostr.Filter) bool {
+	if ps := filter.Tags["p"]; len(ps) > 0 {
+		for _, p := range ps {
+			if pk, err := nostr.PubKeyFromHex(p); err != nil || pk != who {
+				return false
+			}
+		}
+		return true
+	}
+	if len(filter.Authors) > 0 {
+		e.followMu.RLock()
+		fs := e.follows[who]
+		e.followMu.RUnlock()
+		for _, a := range filter.Authors {
+			if a == who {
+				continue
+			}
+			if _, ok := fs[a]; ok {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	return false // unscoped count would span the whole store
+}
+
 // MemberStats is a member's personal, isolation-scoped view for the dashboard:
 // only their own numbers, never the trusted group's aggregate.
 type MemberStats struct {
@@ -73,8 +113,24 @@ type MemberStats struct {
 	Inbox     int64 `json:"inbox"`     // events that tag them
 }
 
-// MemberStats computes the scoped counts a non-owner member is allowed to see.
+type memberStatEntry struct {
+	stats MemberStats
+	at    time.Time
+}
+
+// memberStatTTL caches a member's scoped counts so the 5s dashboard poll doesn't
+// re-run CountEvents every tick.
+const memberStatTTL = 20 * time.Second
+
+// MemberStats computes (memoized) the scoped counts a non-owner member may see.
 func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
+	e.memberStatMu.Lock()
+	if c, ok := e.memberStat[member]; ok && time.Since(c.at) < memberStatTTL {
+		e.memberStatMu.Unlock()
+		return c.stats
+	}
+	e.memberStatMu.Unlock()
+
 	e.followMu.RLock()
 	following := len(e.follows[member])
 	e.followMu.RUnlock()
@@ -83,31 +139,53 @@ func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
 	}
 	notes, _ := e.store.CountEvents(nostr.Filter{Authors: []nostr.PubKey{member}})
 	inbox, _ := e.store.CountEvents(nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}})
-	return MemberStats{Following: following, Notes: int64(notes), Inbox: int64(inbox)}
+	s := MemberStats{Following: following, Notes: int64(notes), Inbox: int64(inbox)}
+
+	e.memberStatMu.Lock()
+	if e.memberStat == nil {
+		e.memberStat = map[nostr.PubKey]memberStatEntry{}
+	}
+	e.memberStat[member] = memberStatEntry{stats: s, at: time.Now()}
+	e.memberStatMu.Unlock()
+	return s
 }
 
-// entitled reports whether member `who` may see event `evt`: their own post, a
-// post by an account they follow, or an event that tags them (their inbox).
-func (e *Engine) entitled(who nostr.PubKey, evt *nostr.Event) bool {
+// entitled reports whether member `who` (with follow set fs) may see event `evt`:
+// their own post, a post by an account they follow, or a *message* directed at
+// them (an inbox-kind event that p-tags them).
+//
+// The kind gate on the p-tag branch is load-bearing for isolation: a contact list
+// (kind:3) p-tags everyone the author follows, and a mute list p-tags the muted —
+// without the gate, member B could read member A's follow graph or mute list just
+// because it happens to p-tag B. Only "directed at you" message kinds count as
+// inbox, matching what startInbox actually collects.
+func entitled(fs map[nostr.PubKey]struct{}, who nostr.PubKey, evt *nostr.Event) bool {
 	if evt.PubKey == who {
 		return true
 	}
-
-	e.followMu.RLock()
-	fs := e.follows[who]
-	e.followMu.RUnlock()
 	if fs != nil {
 		if _, ok := fs[evt.PubKey]; ok {
 			return true
 		}
 	}
-
-	// Their inbox: any event that p-tags them.
+	if !isInboxKind(evt.Kind) {
+		return false
+	}
 	for tag := range evt.Tags.FindAll("p") {
 		if len(tag) >= 2 {
 			if pk, err := nostr.PubKeyFromHex(tag[1]); err == nil && pk == who {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// isInboxKind reports whether a p-tag on this kind means "directed at you".
+func isInboxKind(k nostr.Kind) bool {
+	for _, ik := range inboxKinds {
+		if ik == k {
+			return true
 		}
 	}
 	return false

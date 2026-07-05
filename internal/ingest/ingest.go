@@ -50,8 +50,8 @@ type Engine struct {
 	series   []int // per-minute stored counts (ring), for the ingestion sparkline
 
 	blastMu   sync.Mutex
-	blasts    []BlastRecord // recent outbox blasts (ring), for the dashboard
-	blastPath string        // where the blast ring is persisted across restarts
+	blasts    map[string][]BlastRecord // memberHex -> recent outbox blasts (per-member ring)
+	blastPath string                   // where the blast rings are persisted across restarts
 
 	importMu sync.Mutex
 	imports  map[nostr.PubKey]*importJob // in-flight/last history import per member
@@ -59,6 +59,9 @@ type Engine struct {
 	dismissMu   sync.RWMutex
 	dismissed   map[string]map[string]bool // memberHex -> inbox event ids hidden from their view
 	dismissPath string
+
+	memberStatMu sync.Mutex
+	memberStat   map[nostr.PubKey]memberStatEntry // short-TTL cache for the dashboard poll
 
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)

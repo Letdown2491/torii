@@ -2,12 +2,51 @@ package ingest
 
 import (
 	"context"
+	"net"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"fiatjaf.com/nostr"
 )
+
+// maxImportExtraRelays caps the member-supplied relay list so an import can't be
+// pointed at an unbounded set of hosts.
+const maxImportExtraRelays = 20
+
+// sanitizeImportRelays bounds and cleans the extra relays a member names for an
+// import: it drops loopback/private/link-local hosts (an SSRF vector — those are
+// never legitimate public relays) and caps the count.
+func sanitizeImportRelays(extra []string) []string {
+	out := make([]string, 0, len(extra))
+	for _, r := range extra {
+		if len(out) >= maxImportExtraRelays {
+			break
+		}
+		n := nostr.NormalizeURL(r)
+		if n == "" || isLocalOrPrivateURL(n) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func isLocalOrPrivateURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true // unparseable — reject
+	}
+	host := u.Hostname()
+	if host == "" || host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	}
+	return false // a hostname (e.g. relay.example.com) — allow
+}
 
 // importMaxPages bounds how deep an import walks each relay — generous, since the
 // whole point is to reach back through a member's history, not just the recent
@@ -125,19 +164,11 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 	ctx, cancel := context.WithTimeout(context.Background(), importTimeout)
 	defer cancel()
 
-	// Resolve targets: the member's declared write relays + any extras.
-	seen := map[string]bool{}
-	var relays []string
-	add := func(list []string) {
-		for _, r := range list {
-			if n := nostr.NormalizeURL(r); n != "" && !seen[n] {
-				seen[n] = true
-				relays = append(relays, n)
-			}
-		}
-	}
-	add(e.declaredWriteRelays(ctx, member))
-	add(extra)
+	// Resolve targets: the member's declared write relays + any (sanitized) extras.
+	set := urlSet{skipHost: e.selfHost()}
+	set.add(e.declaredWriteRelays(ctx, member)...)
+	set.add(sanitizeImportRelays(extra)...)
+	relays := set.out
 
 	j.mu.Lock()
 	j.cursors = make([]int64, len(relays))

@@ -32,26 +32,8 @@ func (s *Server) handleRelays(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodPost {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		if err != nil {
-			http.Error(w, "read error", http.StatusBadRequest)
-			return
-		}
-		var evt nostr.Event
-		if err := json.Unmarshal(body, &evt); err != nil {
-			http.Error(w, "malformed event", http.StatusBadRequest)
-			return
-		}
-		if evt.Kind != 10002 {
-			http.Error(w, "not a kind:10002 relay list", http.StatusBadRequest)
-			return
-		}
-		if evt.PubKey != pk {
-			http.Error(w, "you can only publish your own relay list", http.StatusForbidden)
-			return
-		}
-		if !evt.CheckID() || !evt.VerifySignature() {
-			http.Error(w, "invalid signature", http.StatusBadRequest)
+		evt, ok := readSignedEvent(w, r, pk, 10002)
+		if !ok {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
@@ -97,14 +79,7 @@ func (s *Server) handleBlasts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	hex := pk.Hex()
-	out := make([]any, 0)
-	for _, b := range s.eng.BlastRecords() {
-		if b.Pubkey == hex {
-			out = append(out, b)
-		}
-	}
-	writeJSON(w, out)
+	writeJSON(w, s.eng.BlastRecordsFor(pk))
 }
 
 // handleEvents serves one paginated page of the caller's own inbox or outbox
@@ -156,32 +131,44 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-	if err != nil {
-		http.Error(w, "read error", http.StatusBadRequest)
-		return
-	}
-	var evt nostr.Event
-	if err := json.Unmarshal(body, &evt); err != nil {
-		http.Error(w, "malformed event", http.StatusBadRequest)
-		return
-	}
-	if evt.Kind != 5 {
-		http.Error(w, "not a kind:5 deletion", http.StatusBadRequest)
-		return
-	}
-	if evt.PubKey != pk {
-		http.Error(w, "you can only delete your own events", http.StatusForbidden)
-		return
-	}
-	if !evt.CheckID() || !evt.VerifySignature() {
-		http.Error(w, "invalid signature", http.StatusBadRequest)
+	evt, ok := readSignedEvent(w, r, pk, 5)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
 	defer cancel()
 	deleted, okRelays, failed := s.eng.PublishDeletion(ctx, evt)
 	writeJSON(w, map[string]any{"deleted": deleted, "published": len(okRelays), "failed": len(failed)})
+}
+
+// readSignedEvent reads a NIP-07-signed event of the given kind from the request
+// body, verifying it belongs to pk (id + signature checked). On any failure it
+// writes the error response and returns ok=false. Centralizing the verify keeps
+// the next signed-event handler from forgetting CheckID/VerifySignature.
+func readSignedEvent(w http.ResponseWriter, r *http.Request, pk nostr.PubKey, kind nostr.Kind) (nostr.Event, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return nostr.Event{}, false
+	}
+	var evt nostr.Event
+	if err := json.Unmarshal(body, &evt); err != nil {
+		http.Error(w, "malformed event", http.StatusBadRequest)
+		return nostr.Event{}, false
+	}
+	if evt.Kind != kind {
+		http.Error(w, "unexpected event kind", http.StatusBadRequest)
+		return nostr.Event{}, false
+	}
+	if evt.PubKey != pk {
+		http.Error(w, "you can only publish your own events", http.StatusForbidden)
+		return nostr.Event{}, false
+	}
+	if !evt.CheckID() || !evt.VerifySignature() {
+		http.Error(w, "invalid signature", http.StatusBadRequest)
+		return nostr.Event{}, false
+	}
+	return evt, true
 }
 
 // handleDismiss hides an inbox item from the caller's own inbox (self-scoped).
@@ -198,10 +185,15 @@ func (s *Server) handleDismiss(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
 	}
-	s.eng.DismissInbox(pk, body.ID)
+	id, err := nostr.IDFromHex(body.ID)
+	if err != nil {
+		http.Error(w, "invalid event id", http.StatusBadRequest)
+		return
+	}
+	s.eng.DismissInbox(pk, id.Hex())
 	writeJSON(w, map[string]any{"ok": true})
 }

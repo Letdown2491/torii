@@ -40,7 +40,7 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 
 	var delivered map[string]string
 	if !inbox {
-		delivered = e.blastStatus() // annotate the archive with fan-out results
+		delivered = e.blastStatus(member) // annotate the archive with fan-out results
 	}
 
 	memberHex := member.Hex()
@@ -78,9 +78,10 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 	return out, next
 }
 
-// blastStatus maps recently-blasted event ids to their "ok/total" delivery.
-func (e *Engine) blastStatus() map[string]string {
-	recs := e.BlastRecords()
+// blastStatus maps a member's recently-blasted event ids to their "ok/total"
+// delivery, for annotating that member's own archive.
+func (e *Engine) blastStatus(member nostr.PubKey) map[string]string {
+	recs := e.BlastRecordsFor(member)
 	m := make(map[string]string, len(recs))
 	for _, b := range recs {
 		m[b.ID] = fmt.Sprintf("%d/%d", b.OK, b.OK+b.Failed)

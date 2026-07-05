@@ -40,9 +40,14 @@ func (e *Engine) PublishDeletion(ctx context.Context, del nostr.Event) (deleted 
 	return deleted, ok, failed
 }
 
+// maxDismissedPerMember bounds a member's dismissed-inbox set so it can't grow
+// without limit (each dismiss rewrites the file, so this also bounds that cost).
+const maxDismissedPerMember = 5000
+
 // DismissInbox hides an event from a member's inbox view without deleting it from
 // the store (it may still belong to another member's inbox or feed — isolation).
-// Persisted per-member and applied as a display filter in EventPage.
+// Persisted per-member and applied as a display filter in EventPage. Caller must
+// pass a validated event id.
 func (e *Engine) DismissInbox(member nostr.PubKey, id string) {
 	mh := member.Hex()
 	e.dismissMu.Lock()
@@ -51,6 +56,10 @@ func (e *Engine) DismissInbox(member nostr.PubKey, id string) {
 	}
 	if e.dismissed[mh] == nil {
 		e.dismissed[mh] = map[string]bool{}
+	}
+	if _, exists := e.dismissed[mh][id]; !exists && len(e.dismissed[mh]) >= maxDismissedPerMember {
+		e.dismissMu.Unlock()
+		return // cap reached — ignore further dismissals rather than grow unbounded
 	}
 	e.dismissed[mh][id] = true
 	e.dismissMu.Unlock()
@@ -73,17 +82,22 @@ func loadDismissed(path string) map[string]map[string]bool {
 }
 
 func (e *Engine) saveDismissed() {
-	if e.dismissPath == "" {
-		return
-	}
 	e.dismissMu.RLock()
 	b, err := json.Marshal(e.dismissed)
 	e.dismissMu.RUnlock()
-	if err != nil {
+	if err == nil {
+		writeFileAtomic(e.dismissPath, b)
+	}
+}
+
+// writeFileAtomic writes b to path via a temp file + rename (best-effort). No-op
+// on an empty path. Callers marshal under their own locking, then hand off here.
+func writeFileAtomic(path string, b []byte) {
+	if path == "" {
 		return
 	}
-	tmp := e.dismissPath + ".tmp"
+	tmp := path + ".tmp"
 	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, e.dismissPath)
+		_ = os.Rename(tmp, path)
 	}
 }

@@ -114,32 +114,48 @@ func (e *Engine) publishAll(ctx context.Context, urls []string, evt nostr.Event)
 	return ok, failed
 }
 
+// urlSet accumulates normalized, deduplicated relay URLs, optionally skipping our
+// own host so torii never targets or advertises itself.
+type urlSet struct {
+	seen     map[string]bool
+	out      []string
+	skipHost string
+}
+
+func (s *urlSet) add(urls ...string) {
+	for _, r := range urls {
+		n := nostr.NormalizeURL(r)
+		if n == "" || s.seen[n] {
+			continue
+		}
+		if s.skipHost != "" && strings.Contains(n, s.skipHost) {
+			continue // never point at / advertise ourselves
+		}
+		if s.seen == nil {
+			s.seen = map[string]bool{}
+		}
+		s.seen[n] = true
+		s.out = append(s.out, n)
+	}
+}
+
+// selfHost is torii's own hostname (scheme-stripped), used to filter it out of
+// any relay set so it stays private and unadvertised.
+func (e *Engine) selfHost() string {
+	self := e.conf().ServiceURL
+	return strings.TrimPrefix(strings.TrimPrefix(self, "wss://"), "ws://")
+}
+
 // blastTargets returns where a member's event should be published, per the outbox
 // model's rule: the author's own write relays (their outbox) always, plus — for
 // events that tag people (replies, mentions, reactions, reposts) — each tagged
 // recipient's inbox (read) relays, so the note actually reaches their inbox and
 // not just wherever the author happens to publish.
 func (e *Engine) blastTargets(ctx context.Context, evt nostr.Event) []string {
-	self := e.conf().ServiceURL
-	selfHost := strings.TrimPrefix(strings.TrimPrefix(self, "wss://"), "ws://")
-	seen := map[string]bool{}
-	var out []string
-	add := func(urls []string) {
-		for _, r := range urls {
-			n := nostr.NormalizeURL(r)
-			if n == "" || seen[n] {
-				continue
-			}
-			if selfHost != "" && strings.Contains(n, selfHost) {
-				continue // don't re-publish to ourselves
-			}
-			seen[n] = true
-			out = append(out, n)
-		}
-	}
+	set := urlSet{skipHost: e.selfHost()}
 
 	// 1. the author's declared outbox (their write relays).
-	add(e.declaredWriteRelays(ctx, evt.PubKey))
+	set.add(e.declaredWriteRelays(ctx, evt.PubKey)...)
 
 	// 2. for a note that tags people, each tagged recipient's inbox (read) relays.
 	if notifyKind(evt.Kind) {
@@ -154,13 +170,13 @@ func (e *Engine) blastTargets(ctx context.Context, evt nostr.Event) []string {
 				continue
 			}
 			p[pk] = true
-			add(e.sys.FetchInboxRelays(ctx, pk, 4))
+			set.add(e.sys.FetchInboxRelays(ctx, pk, 4)...)
 			if n++; n >= maxBlastRecipients {
 				break
 			}
 		}
 	}
-	return out
+	return set.out
 }
 
 // declaredWriteRelays returns the author's literal NIP-65 write relays (from their
@@ -180,6 +196,23 @@ func (e *Engine) declaredWriteRelays(ctx context.Context, pk nostr.PubKey) []str
 	return write
 }
 
+// declaredReadRelays returns a member's literal NIP-65 read relays (from their
+// kind:10002) — the mirror of declaredWriteRelays, used to collect their own
+// inbox from exactly where they said they receive. Falls back to the SDK's
+// hint-augmented inbox set only if we have no kind:10002 for them yet.
+func (e *Engine) declaredReadRelays(ctx context.Context, pk nostr.PubKey) []string {
+	var read []string
+	for evt := range e.store.QueryEvents(nostr.Filter{
+		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10002}, Limit: 1,
+	}, 1) {
+		read, _ = nip65.ParseRelayList(evt)
+	}
+	if len(read) == 0 {
+		read = e.sys.FetchInboxRelays(ctx, pk, 10)
+	}
+	return read
+}
+
 func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {
 	rec := BlastRecord{
 		ID: evt.ID.Hex(), Kind: int(evt.Kind), Pubkey: evt.PubKey.Hex(),
@@ -191,40 +224,51 @@ func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {
 	for _, u := range failed {
 		rec.Relays = append(rec.Relays, BlastRelay{URL: u, OK: false})
 	}
+	key := rec.Pubkey
 	e.blastMu.Lock()
-	e.blasts = append(e.blasts, rec)
-	if len(e.blasts) > blastHistory {
-		e.blasts = e.blasts[len(e.blasts)-blastHistory:]
+	if e.blasts == nil {
+		e.blasts = map[string][]BlastRecord{}
 	}
-	snapshot := append([]BlastRecord(nil), e.blasts...)
+	ring := append(e.blasts[key], rec)
+	if len(ring) > blastHistory {
+		ring = ring[len(ring)-blastHistory:]
+	}
+	e.blasts[key] = ring
+	snapshot := snapshotBlasts(e.blasts)
 	e.blastMu.Unlock()
 	e.saveBlasts(snapshot) // persist so the Outbox tab survives a restart
 }
 
-// loadBlasts reads the persisted blast ring (missing/corrupt = empty).
-func loadBlasts(path string) []BlastRecord {
-	var recs []BlastRecord
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &recs)
+// snapshotBlasts deep-copies the per-member rings for a lock-free save.
+func snapshotBlasts(m map[string][]BlastRecord) map[string][]BlastRecord {
+	out := make(map[string][]BlastRecord, len(m))
+	for k, v := range m {
+		cp := make([]BlastRecord, len(v))
+		copy(cp, v)
+		out[k] = cp
 	}
-	if len(recs) > blastHistory {
-		recs = recs[len(recs)-blastHistory:]
-	}
-	return recs
+	return out
 }
 
-// saveBlasts writes the blast ring atomically (best-effort).
-func (e *Engine) saveBlasts(recs []BlastRecord) {
-	if e.blastPath == "" {
-		return
+// loadBlasts reads the persisted per-member blast rings (missing/corrupt = empty).
+func loadBlasts(path string) map[string][]BlastRecord {
+	m := map[string][]BlastRecord{}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &m)
 	}
-	b, err := json.Marshal(recs)
-	if err != nil {
-		return
+	for k, recs := range m {
+		if len(recs) > blastHistory {
+			m[k] = recs[len(recs)-blastHistory:]
+		}
 	}
-	tmp := e.blastPath + ".tmp"
-	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, e.blastPath)
+	return m
+}
+
+// saveBlasts writes the per-member blast rings atomically (best-effort). m is a
+// snapshot taken under blastMu by the caller.
+func (e *Engine) saveBlasts(m map[string][]BlastRecord) {
+	if b, err := json.Marshal(m); err == nil {
+		writeFileAtomic(e.blastPath, b)
 	}
 }
 
@@ -243,28 +287,25 @@ var relayListIndexers = []string{
 func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
 	_, _ = e.store.ReplaceEvent(evt)
 	_, write := nip65.ParseRelayList(evt)
-	seen := map[string]bool{}
-	var targets []string
-	for _, r := range append(append([]string{}, write...), relayListIndexers...) {
-		n := nostr.NormalizeURL(r)
-		if n == "" || seen[n] {
-			continue
-		}
-		seen[n] = true
-		targets = append(targets, n)
-	}
+	// skipHost keeps torii out of the published list even if the member's kind:10002
+	// happens to name it — torii must never advertise itself to the indexers.
+	set := urlSet{skipHost: e.selfHost()}
+	set.add(write...)
+	set.add(relayListIndexers...)
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return e.publishAll(pctx, targets, evt)
+	return e.publishAll(pctx, set.out, evt)
 }
 
 // BlastRecords returns the recent outbox publishes, most recent first.
-func (e *Engine) BlastRecords() []BlastRecord {
+// BlastRecordsFor returns a member's recent outbox blasts, most recent first.
+func (e *Engine) BlastRecordsFor(pk nostr.PubKey) []BlastRecord {
 	e.blastMu.Lock()
 	defer e.blastMu.Unlock()
-	out := make([]BlastRecord, len(e.blasts))
-	for i, r := range e.blasts {
-		out[len(e.blasts)-1-i] = r
+	recs := e.blasts[pk.Hex()]
+	out := make([]BlastRecord, len(recs))
+	for i, r := range recs {
+		out[len(recs)-1-i] = r
 	}
 	return out
 }

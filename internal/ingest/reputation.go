@@ -106,10 +106,7 @@ func (r *Reputation) Save() {
 		return
 	}
 	if b, err := json.Marshal(r.m); err == nil {
-		tmp := r.path + ".tmp"
-		if os.WriteFile(tmp, b, 0o644) == nil {
-			_ = os.Rename(tmp, r.path)
-			r.dirty = false
-		}
+		writeFileAtomic(r.path, b)
+		r.dirty = false
 	}
 }

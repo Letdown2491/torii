@@ -23,6 +23,12 @@ const negRecheck = 24 * time.Hour
 // only clutter the log; genuine notices still surface. Exported so the log filter
 // in main can drop them — nip77 opens its own connection and logs incapable-relay
 // notices through the std logger, bypassing the pool's notice handler.
+//
+// NOTE: the last two substrings ("unknown envelope"/"unknown message type") are
+// generic and could in theory swallow an unrelated genuine notice with that
+// wording. It's a deliberate, contained trade-off: torii only ever sends standard
+// messages plus NEG-*, so in practice such a notice is always the NEG probe. If a
+// relay's phrasing ever needs distinguishing, tighten these to require a NEG token.
 func IsNegNotice(notice string) bool {
 	s := strings.ToLower(notice)
 	return strings.Contains(s, "neg-open") ||

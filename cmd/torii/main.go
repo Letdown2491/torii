@@ -132,6 +132,22 @@ func main() {
 		}
 	}
 
+	// COUNT (NIP-45) takes a different code path than REQ and would otherwise
+	// bypass the scoping above — leaking another member's archive/inbox size or
+	// probing event existence by id. Only allow a member to count their own data.
+	if innerCount := rl.Count; innerCount != nil {
+		rl.Count = func(ctx context.Context, filter nostr.Filter) (uint32, error) {
+			if khatru.IsInternalCall(ctx) {
+				return innerCount(ctx, filter)
+			}
+			who, ok := khatru.GetAuthed(ctx)
+			if !ok || !eng.CountAllowed(who, filter) {
+				return 0, nil
+			}
+			return innerCount(ctx, filter)
+		}
+	}
+
 	// Log raw websocket connects so a client reaching torii is visible even
 	// before it does anything — a bare "can I open the socket?" check never
 	// triggers NIP-42 auth, so without this it would leave no trace.
