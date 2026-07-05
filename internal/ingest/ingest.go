@@ -223,7 +223,9 @@ func (e *Engine) TriggerResolve() {
 	ctx := e.runCtx
 	e.mu.Unlock()
 	if ctx != nil {
-		go e.startStream(ctx, e.resolveAuthors(ctx), true)
+		// Fully async — resolveAuthors does network lookups, so keep it off the
+		// caller's path (settings save / relay-list publish return immediately).
+		go func() { e.startStream(ctx, e.resolveAuthors(ctx), true) }()
 	}
 }
 

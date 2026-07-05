@@ -700,7 +700,7 @@ $('dmrelaysave').onclick=async()=>{
   try{
     const signed=await window.nostr.signEvent({kind:10050,created_at:Math.floor(Date.now()/1000),tags,content:''});
     const r=await fetch('/api/dmrelays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
-    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''} · takes effect on next resolve`; note.style.color='var(--jade)'; }
+    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''} · applied now`; note.style.color='var(--jade)'; }
     else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
   }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
 };

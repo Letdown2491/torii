@@ -312,7 +312,9 @@ func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, fai
 	set.add(relayListIndexers...)
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return e.publishAll(pctx, set.out, evt)
+	ok, failed = e.publishAll(pctx, set.out, evt)
+	e.TriggerResolve() // apply the new list now — restart the streams with the new read relays
+	return ok, failed
 }
 
 // PublishDMRelayList stores a member's signed kind:10050 as the local source of
@@ -325,7 +327,9 @@ func (e *Engine) PublishDMRelayList(ctx context.Context, evt nostr.Event) (ok, f
 	set.add(relayListIndexers...)
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return e.publishAll(pctx, set.out, evt)
+	ok, failed = e.publishAll(pctx, set.out, evt)
+	e.TriggerResolve() // apply now — restart the DM stream with the new kind:10050 relays
+	return ok, failed
 }
 
 // BlastRecords returns the recent outbox publishes, most recent first.
