@@ -8,12 +8,13 @@ import (
 
 // EventCard is one row in a paginated inbox/outbox listing for the dashboard.
 type EventCard struct {
-	ID        string `json:"id"`
-	Pubkey    string `json:"pubkey"`
-	Kind      int    `json:"kind"`
-	Content   string `json:"content"`
-	At        int64  `json:"at"`
-	Delivered string `json:"delivered,omitempty"` // outbox only: "ok/total" when a blast record exists
+	ID        string       `json:"id"`
+	Pubkey    string       `json:"pubkey"`
+	Kind      int          `json:"kind"`
+	Content   string       `json:"content"`
+	At        int64        `json:"at"`
+	Delivered string       `json:"delivered,omitempty"` // outbox only: "ok/total" when a blast record exists
+	Delivery  []BlastRelay `json:"delivery,omitempty"`  // outbox only: per-relay accept/fail for the drill-down
 }
 
 // EventPage returns one newest-first page of a member's own view, older than
@@ -38,9 +39,9 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 		filter.Authors = []nostr.PubKey{member}
 	}
 
-	var delivered map[string]string
+	var blasts map[string]BlastRecord
 	if !inbox {
-		delivered = e.blastStatus(member) // annotate the archive with fan-out results
+		blasts = e.blastsByID(member) // annotate the archive with fan-out results
 	}
 
 	memberHex := member.Hex()
@@ -65,8 +66,9 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 			ID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: int(ev.Kind),
 			Content: c, At: int64(ev.CreatedAt),
 		}
-		if delivered != nil {
-			card.Delivered = delivered[card.ID]
+		if rec, ok := blasts[card.ID]; ok {
+			card.Delivered = fmt.Sprintf("%d/%d", rec.OK, rec.OK+rec.Failed)
+			card.Delivery = rec.Relays
 		}
 		out = append(out, card)
 	}
@@ -78,13 +80,13 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 	return out, next
 }
 
-// blastStatus maps a member's recently-blasted event ids to their "ok/total"
-// delivery, for annotating that member's own archive.
-func (e *Engine) blastStatus(member nostr.PubKey) map[string]string {
+// blastsByID maps a member's recently-blasted event ids to their full blast
+// record (per-relay outcomes), for annotating that member's own archive.
+func (e *Engine) blastsByID(member nostr.PubKey) map[string]BlastRecord {
 	recs := e.BlastRecordsFor(member)
-	m := make(map[string]string, len(recs))
+	m := make(map[string]BlastRecord, len(recs))
 	for _, b := range recs {
-		m[b.ID] = fmt.Sprintf("%d/%d", b.OK, b.OK+b.Failed)
+		m[b.ID] = b
 	}
 	return m
 }

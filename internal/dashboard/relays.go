@@ -71,17 +71,6 @@ func (s *Server) handleRelays(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, entries)
 }
 
-// handleBlasts returns the signed-in member's recent outbox publishes for the
-// Outbox tab. Self-scoped: only your own events.
-func (s *Server) handleBlasts(w http.ResponseWriter, r *http.Request) {
-	pk, ok := s.currentPubkey(r)
-	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	writeJSON(w, s.eng.BlastRecordsFor(pk))
-}
-
 // handleEvents serves one paginated page of the caller's own inbox or outbox
 // (self-scoped). Query params: view=inbox|outbox, before=<unix cursor>, limit.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
