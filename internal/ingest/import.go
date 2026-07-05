@@ -222,6 +222,11 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 	}
 	wg.Wait()
 
+	// Now that the member's bookmark/pin lists have landed, hydrate the notes they
+	// point at so a torii-only client can render them (the lists reference events
+	// by id that torii otherwise never ingested).
+	e.hydrateMemberLists(member)
+
 	e.log.Printf("import: pulled %d events+DMs for %s across %d targets (since %d)",
 		j.pulled.Load(), member.Hex()[:8], len(targets), since)
 }

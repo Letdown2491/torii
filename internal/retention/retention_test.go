@@ -108,3 +108,53 @@ func TestExemptsMemberOwnEvents(t *testing.T) {
 		t.Fatalf("stranger's old note after GC = %d, want 0 (others are pruned)", got)
 	}
 }
+
+func TestKeepsBookmarkedEvents(t *testing.T) {
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("lmdb init: %v", err)
+	}
+	defer db.Close()
+
+	member, stranger := nostr.Generate(), nostr.Generate()
+	now := time.Now()
+	mkNote := func(content string) nostr.Event {
+		evt := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(now.AddDate(0, 0, -100).Unix()), Content: content}
+		if err := evt.Sign(stranger); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return evt
+	}
+	// Both old (past the 30d window), by a stranger; distinct content -> distinct ids.
+	bookmarked, orphan := mkNote("bookmarked"), mkNote("orphan")
+
+	// The member's bookmark list points at `bookmarked` by id.
+	bm := nostr.Event{Kind: 10003, CreatedAt: nostr.Timestamp(now.Unix()),
+		Tags: nostr.Tags{{"e", bookmarked.ID.Hex()}}}
+	if err := bm.Sign(member); err != nil {
+		t.Fatalf("sign bookmark: %v", err)
+	}
+	for _, e := range []nostr.Event{bookmarked, orphan, bm} {
+		if err := db.SaveEvent(e); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	}
+
+	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365,
+		0, map[nostr.PubKey]bool{member.Public(): true}, log.New(io.Discard, "", 0))
+	gc.Once(context.Background())
+
+	exists := func(id nostr.ID) bool {
+		for range db.QueryEvents(nostr.Filter{IDs: []nostr.ID{id}}, 1) {
+			return true
+		}
+		return false
+	}
+	if !exists(bookmarked.ID) {
+		t.Errorf("bookmarked note pruned; want kept (referenced by member's bookmark list)")
+	}
+	if exists(orphan.ID) {
+		t.Errorf("un-bookmarked old note kept; want pruned")
+	}
+}

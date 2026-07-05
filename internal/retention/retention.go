@@ -98,6 +98,7 @@ func (g *GC) Once(ctx context.Context) {
 	now := time.Now()
 	windows, _, _ := g.policy()
 	exempt := g.exemptSet()
+	refIDs := g.referencedIDs(exempt)
 	deleted := 0
 	for kind, days := range windows {
 		cutoff := nostr.Timestamp(now.AddDate(0, 0, -days).Unix())
@@ -105,7 +106,7 @@ func (g *GC) Once(ctx context.Context) {
 		// events: backfill never inserts a kind older than its retention window,
 		// so the deep tail is only exempt (member/imported) events. The floor is
 		// in-memory (reset on restart, where the first pass runs full).
-		deleted += g.pruneOlderThan(ctx, kind, cutoff, g.cleaned[kind], exempt)
+		deleted += g.pruneOlderThan(ctx, kind, cutoff, g.cleaned[kind], exempt, refIDs)
 		if ctx.Err() != nil {
 			return
 		}
@@ -117,12 +118,43 @@ func (g *GC) Once(ctx context.Context) {
 	g.enforceGlobalCap(ctx, now, exempt)
 }
 
+// bookmarkListKinds are the member lists whose referenced notes are kept as long
+// as they're listed, mirroring ingest's hydration: pins (10001), bookmarks
+// (10003), bookmark sets (30003).
+var bookmarkListKinds = []nostr.Kind{10001, 10003, 30003}
+
+// referencedIDs collects the event ids that members' bookmark/pin lists point at.
+// Those notes aren't the members' own events, so they'd age out of their kind
+// tier; keeping them is what makes a bookmark stay resolvable. Rebuilt each prune
+// pass so removing a bookmark lets its note age out normally.
+func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
+	if len(members) == 0 {
+		return nil
+	}
+	authors := make([]nostr.PubKey, 0, len(members))
+	for pk := range members {
+		authors = append(authors, pk)
+	}
+	ids := make(map[nostr.ID]bool)
+	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: bookmarkListKinds}, 512) {
+		for t := range evt.Tags.FindAll("e") {
+			if len(t) >= 2 {
+				if id, err := nostr.IDFromHex(t[1]); err == nil {
+					ids[id] = true
+				}
+			}
+		}
+	}
+	return ids
+}
+
 // pruneOlderThan deletes events of kind with created_at <= cutoff (but > floor),
 // except those authored by a member (their own events are kept until they delete
-// them). It pages backward by a created_at cursor rather than relying on deletion
-// to advance the window: exempt events are left in place and would otherwise be
-// re-returned by every query, looping forever.
-func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff, floor nostr.Timestamp, exempt map[nostr.PubKey]bool) int {
+// them) or referenced by a member's bookmark/pin list. It pages backward by a
+// created_at cursor rather than relying on deletion to advance the window: exempt
+// events are left in place and would otherwise be re-returned by every query,
+// looping forever.
+func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff, floor nostr.Timestamp, exempt map[nostr.PubKey]bool, refIDs map[nostr.ID]bool) int {
 	const batch = 1000
 	total := 0
 	until := cutoff
@@ -140,6 +172,9 @@ func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff, floor 
 			}
 			if exempt[evt.PubKey] {
 				continue // never auto-delete a member's own events
+			}
+			if refIDs[evt.ID] {
+				continue // kept: referenced by a member's bookmark/pin list
 			}
 			ids = append(ids, evt.ID)
 		}
@@ -175,7 +210,9 @@ func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nos
 	cutoff := nostr.Timestamp(now.AddDate(0, 0, -maxDays/2).Unix())
 	pruned := 0
 	for kind := range windows {
-		pruned += g.pruneOlderThan(ctx, kind, cutoff, 0, exempt)
+		// refIDs=nil: under disk pressure, bookmarked notes are droppable; only a
+		// member's own events stay exempt.
+		pruned += g.pruneOlderThan(ctx, kind, cutoff, 0, exempt, nil)
 		if ctx.Err() != nil {
 			return
 		}

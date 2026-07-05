@@ -30,6 +30,26 @@ const (
 	resolveTimeout = 20 * time.Second
 )
 
+// maxListRefs caps how many references torii hydrates from a single bookmark or
+// pin list. Generous (these lists are meant to be deep) but bounded so a
+// pathological list can't fan out without limit.
+const maxListRefs = 500
+
+// bookmarkKinds are the member lists whose referenced events torii hydrates so a
+// client pointed only at torii can render them: pinned notes (10001), bookmarks
+// (10003), and categorized bookmark sets (30003). Kept in sync with retention's
+// exemption of the same references.
+var bookmarkKinds = []nostr.Kind{10001, 10003, 30003}
+
+func isBookmarkKind(k nostr.Kind) bool {
+	for _, bk := range bookmarkKinds {
+		if bk == k {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) startResolver(ctx context.Context) {
 	e.resolveMu.Lock()
 	if e.resolveQ != nil { // already started
@@ -72,8 +92,12 @@ func (e *Engine) resolveWorker(ctx context.Context) {
 
 func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 	ptrs := referencePointers(evt)
-	if len(ptrs) > maxResolveRefs {
-		ptrs = ptrs[:maxResolveRefs]
+	refLimit := maxResolveRefs
+	if isBookmarkKind(evt.Kind) {
+		refLimit = maxListRefs // bookmark/pin lists are meant to be deep
+	}
+	if len(ptrs) > refLimit {
+		ptrs = ptrs[:refLimit]
 	}
 	for _, ptr := range ptrs {
 		if !e.markResolveSeen(ptr.AsTagReference()) {
@@ -150,7 +174,31 @@ func referencePointers(evt nostr.Event) []nostr.Pointer {
 			addEvent(p)
 		}
 	}
+	// Bookmark/pin lists point at their contents by e (events) and a (addressable
+	// coordinates); hydrate both so a torii-only client can render the list.
+	if isBookmarkKind(evt.Kind) {
+		for t := range evt.Tags.FindAll("e") {
+			if p, err := nostr.EventPointerFromTag(t); err == nil {
+				addEvent(p)
+			}
+		}
+		for t := range evt.Tags.FindAll("a") {
+			if p, err := nostr.EntityPointerFromTag(t); err == nil {
+				addEvent(p)
+			}
+		}
+	}
 	return append(events, profiles...)
+}
+
+// hydrateMemberLists enqueues a member's stored bookmark/pin lists for reference
+// resolution, so the notes they point at get fetched into the local store. Used
+// after an import lands (those lists reference events by id that torii never
+// ingested); live list publishes are hydrated via OnMemberPublish.
+func (e *Engine) hydrateMemberLists(member nostr.PubKey) {
+	for evt := range e.store.QueryEvents(nostr.Filter{Authors: []nostr.PubKey{member}, Kinds: bookmarkKinds}, 128) {
+		e.enqueueRefs(evt)
+	}
 }
 
 func (e *Engine) markResolveSeen(key string) bool {

@@ -89,6 +89,9 @@ func (e *Engine) OnMemberPublish(who nostr.PubKey, evt nostr.Event) {
 		go e.blastDM(who, evt)
 		return
 	}
+	if isBookmarkKind(evt.Kind) {
+		e.enqueueRefs(evt) // hydrate the notes this bookmark/pin list points at
+	}
 	e.Blast(evt)
 }
 
