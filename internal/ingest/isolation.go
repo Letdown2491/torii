@@ -61,7 +61,7 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	// filter. DMs (kind:1059) are not inbox kinds, so they are never WoT-filtered.
 	// The filter is snapshotted once here, like fs, so the loop needs no per-event
 	// lock. Clients have no bypass by design; the dashboard is the raw view.
-	applyWoT := e.conf().Ingest.WoTInbox
+	applyWoT := e.conf().WoTInboxEnabled()
 	wf := e.wotFor(who)
 	ts := e.trustFor(who)
 
@@ -131,7 +131,7 @@ func (e *Engine) countScoped(who nostr.PubKey, filter nostr.Filter) uint32 {
 	e.followMu.RLock()
 	fs := e.follows[who]
 	e.followMu.RUnlock()
-	applyWoT := e.conf().Ingest.WoTInbox
+	applyWoT := e.conf().WoTInboxEnabled()
 	wf := e.wotFor(who)
 	ts := e.trustFor(who)
 	var n uint32
@@ -151,7 +151,7 @@ func (e *Engine) countScoped(who nostr.PubKey, filter nostr.Filter) uint32 {
 // (#p == who) when the WoT filter is on, matching what a REQ would actually return;
 // ok is false to fall through to the raw (cheaper) store count in every other case.
 func (e *Engine) WoTCount(who nostr.PubKey, filter nostr.Filter) (uint32, bool) {
-	if !e.conf().Ingest.WoTInbox {
+	if !e.conf().WoTInboxEnabled() {
 		return 0, false
 	}
 	ps := filter.Tags["p"]
@@ -201,7 +201,7 @@ func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
 	inboxFilter := nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}, Kinds: inboxKinds}
 	total, _ := e.store.CountEvents(inboxFilter)
 	inbox := int64(total)
-	if e.conf().Ingest.WoTInbox {
+	if e.conf().WoTInboxEnabled() {
 		inbox = int64(e.countScoped(member, inboxFilter))
 	}
 	s := MemberStats{Following: following, Notes: int64(notes), Inbox: inbox, InboxTotal: int64(total)}

@@ -32,7 +32,7 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 	}
 
 	inbox := view == "inbox"
-	wotOn := inbox && e.conf().Ingest.WoTInbox
+	wotOn := inbox && e.conf().WoTInboxEnabled()
 	applyWoT := wotOn && wotOnly && !hiddenOnly // normal filtering; the review mode inverts it below
 	var wotFollows map[nostr.PubKey]struct{}
 	var ts *trustSet

@@ -152,7 +152,11 @@ func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allow, block := s.eng.TrustOverrides(pk)
-	writeJSON(w, map[string]any{"allow": allow, "block": block})
+	ms := s.eng.MemberStats(pk) // caller's own numbers, so the Trust tab works for the owner too
+	writeJSON(w, map[string]any{
+		"allow": allow, "block": block,
+		"wotSize": s.eng.WoTSize(pk), "inbox": ms.Inbox, "inboxTotal": ms.InboxTotal,
+	})
 }
 
 // handleLists returns the caller's own content-list events (bookmarks, pins,

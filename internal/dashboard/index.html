@@ -902,9 +902,8 @@ TABLOADERS.trust=async function(){
   let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={allow:[],block:[]}; }
   $('trust-allow').innerHTML=(ov.allow&&ov.allow.length)?ov.allow.map(trustRow).join(''):'<p class="hint">none yet</p>';
   $('trust-block').innerHTML=(ov.block&&ov.block.length)?ov.block.map(trustRow).join(''):'<p class="hint">none yet</p>';
-  let st; try{ st=await (await fetch('/api/stats')).json(); }catch(e){ st={}; }
-  const flt=(st.inboxTotal||0)-(st.inbox||0), parts=[];
-  if(st.wotSize) parts.push(fmt(st.wotSize)+' accounts');
+  const flt=(ov.inboxTotal||0)-(ov.inbox||0), parts=[];
+  if(ov.wotSize) parts.push(fmt(ov.wotSize)+' accounts');
   if(flt>0) parts.push(fmt(flt)+' filtered');
   parts.push((ov.allow||[]).length+' allowed');
   parts.push((ov.block||[]).length+' blocked');

@@ -384,7 +384,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.Advanced.MaxAuthorsPerReq = ing.MaxAuthorsPerReq
 	p.Advanced.NegentropySync = ing.NegentropySync
 	p.Advanced.AvoidDeadRelays = ing.AvoidDeadRelays
-	p.Advanced.WoTInbox = ing.WoTInbox
+	p.Advanced.WoTInbox = s.conf().WoTInboxEnabled()
 	p.Advanced.DefaultDays = ret.DefaultDays
 	p.Advanced.GCIntervalMinutes = ret.GCIntervalMinutes
 	if pk, ok := s.currentPubkey(r); ok {
@@ -440,7 +440,7 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	nc.Ingest.MaxAuthorsPerReq = p.Advanced.MaxAuthorsPerReq
 	nc.Ingest.NegentropySync = p.Advanced.NegentropySync
 	nc.Ingest.AvoidDeadRelays = p.Advanced.AvoidDeadRelays
-	nc.Ingest.WoTInbox = p.Advanced.WoTInbox
+	nc.Ingest.WoTInbox = &p.Advanced.WoTInbox
 	nc.Retention.DefaultDays = p.Advanced.DefaultDays
 	nc.Retention.GCIntervalMinutes = p.Advanced.GCIntervalMinutes
 

@@ -145,7 +145,7 @@ type Ingest struct {
 	ReconcileHours       int   `toml:"reconcile_hours"`        // negentropy reconcile interval
 	MaxAuthorsPerReq     int   `toml:"max_authors_per_req"`    // split big per-relay author batches so queries aren't capped-thin
 	AvoidDeadRelays      bool  `toml:"avoid_dead_relays"`      // stop routing to relays that have proven to deliver ~nothing
-	WoTInbox             bool  `toml:"wot_inbox"`              // filter the inbox to your web of trust (degree<=2) to cut mention/reaction spam
+	WoTInbox             *bool `toml:"wot_inbox"`              // filter the inbox to your web of trust (degree<=2); nil = on (default), false = off
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -395,6 +395,12 @@ func (c *Config) DashboardGated() bool { return len(c.members) > 0 }
 
 // MapSize returns the configured LMDB map size in bytes.
 func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }
+
+// WoTInboxEnabled reports whether the web-of-trust inbox filter is on. It defaults
+// on: an unset wot_inbox (nil) enables it; set wot_inbox = false to turn it off.
+func (c *Config) WoTInboxEnabled() bool {
+	return c.Ingest.WoTInbox == nil || *c.Ingest.WoTInbox
+}
 
 // TrustedProxyPrefixes returns the parsed reverse-proxy prefixes whose
 // X-Forwarded-For torii will trust for client-IP extraction. Empty = trust none.

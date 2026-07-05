@@ -131,7 +131,6 @@ func TestScopeReadFiltersAndPassesById(t *testing.T) {
 func TestScopeReadWoTFilter(t *testing.T) {
 	me, friend, trusted := nostr.Generate(), nostr.Generate(), nostr.Generate()
 	e := engineWithMember(t, me.Public())
-	e.conf().Ingest.WoTInbox = true
 	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
 		me.Public(): {me.Public(): {}, friend.Public(): {}},
 	}
@@ -234,7 +233,6 @@ func TestCountScopedWoT(t *testing.T) {
 
 	e := engineWithMember(t, me.Public())
 	e.store = db
-	e.conf().Ingest.WoTInbox = true
 	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
 		me.Public(): {me.Public(): {}, friend.Public(): {}},
 	}
