@@ -469,6 +469,10 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 	// read relays. torii stays invisible in everyone's public relay list.
 	e.startInbox(streamCtx, since, doBackfill)
 
+	// Collect each member's NIP-17 DMs (opaque gift wraps) from their kind:10050
+	// DM relays — the blind-transport mirror of the DM outbox.
+	e.startDMInbox(streamCtx)
+
 	// Fill history behind the live window in the background, store-only so old
 	// events don't spam connected clients as if they were new.
 	if doBackfill {

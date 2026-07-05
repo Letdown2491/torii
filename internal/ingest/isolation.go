@@ -168,7 +168,7 @@ func entitled(fs map[nostr.PubKey]struct{}, who nostr.PubKey, evt *nostr.Event) 
 			return true
 		}
 	}
-	if !isInboxKind(evt.Kind) {
+	if !isInboxKind(evt.Kind) && !isDMKind(evt.Kind) {
 		return false
 	}
 	for tag := range evt.Tags.FindAll("p") {

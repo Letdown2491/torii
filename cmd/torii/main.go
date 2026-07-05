@@ -98,16 +98,19 @@ func main() {
 		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), cfg.AllowedReaders(), log.Default())
 
 	// Outbox blaster: re-publish a member's own signed events to their NIP-65
-	// write relays. We hook OnEvent (the write gate) rather than OnEventSaved so
-	// blasting fires for every *accepted* client publish — including one torii
-	// already has in its store (khatru returns OK on a store-dup but skips
-	// OnEventSaved, and "we already have it" doesn't mean it's on your other
-	// write relays). OnEvent only fires for client writes; ingestion bypasses it.
+	// write relays (and route gift wraps to recipients' DM relays). We hook OnEvent
+	// (the write gate) rather than OnEventSaved so it fires for every *accepted*
+	// client publish — including one torii already has in its store (khatru returns
+	// OK on a store-dup but skips OnEventSaved, and "we already have it" doesn't mean
+	// it's on your other relays). OnEvent only fires for client writes; ingestion
+	// bypasses it. Reaching the !reject branch means the connection is an authed
+	// member (writeGate enforced it), which is how gift-wrap sends are gated —
+	// their author is a random key, so pubkey can't be trusted.
 	if gate := rl.OnEvent; gate != nil {
 		rl.OnEvent = func(ctx context.Context, evt nostr.Event) (bool, string) {
 			reject, msg := gate(ctx, evt)
 			if !reject {
-				eng.Blast(evt)
+				eng.OnMemberPublish(evt)
 			}
 			return reject, msg
 		}

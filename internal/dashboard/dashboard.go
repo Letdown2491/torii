@@ -268,7 +268,9 @@ func (s *Server) kindCounts() ([]kindCount, int64) {
 	}
 	kinds := make([]kindCount, 0)
 	var stored int64
-	for _, k := range s.conf().IngestKinds() {
+	// Count the feed kinds plus 1059 (DM gift wraps) — collected via the DM stream,
+	// not the feed, but worth surfacing as a "DMs" row in the Sources breakdown.
+	for _, k := range append(s.conf().IngestKinds(), 1059) {
 		if n, err := s.store.CountEvents(nostr.Filter{Kinds: []nostr.Kind{k}}); err == nil && n > 0 {
 			kinds = append(kinds, kindCount{Kind: int(k), Count: n})
 			stored += int64(n)

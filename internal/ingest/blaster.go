@@ -213,6 +213,24 @@ func (e *Engine) declaredReadRelays(ctx context.Context, pk nostr.PubKey) []stri
 	return read
 }
 
+// declaredDMRelays returns a pubkey's NIP-17 DM relays from their kind:10050
+// (whose tags are `["relay", "wss://…"]`, distinct from kind:10002's `r` tags).
+// No SDK fallback — a DM must go exactly where the recipient said they receive it.
+func (e *Engine) declaredDMRelays(ctx context.Context, pk nostr.PubKey) []string {
+	var out []string
+	for evt := range e.store.QueryEvents(nostr.Filter{
+		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10050}, Limit: 1,
+	}, 1) {
+		for _, tag := range evt.Tags {
+			if len(tag) >= 2 && tag[0] == "relay" {
+				out = append(out, tag[1])
+			}
+		}
+		break
+	}
+	return out
+}
+
 func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {
 	rec := BlastRecord{
 		ID: evt.ID.Hex(), Kind: int(evt.Kind), Pubkey: evt.PubKey.Hex(),
