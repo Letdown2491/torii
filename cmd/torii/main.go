@@ -108,8 +108,16 @@ func main() {
 	// member (writeGate enforced it), which is how gift-wrap sends are gated —
 	// their author is a random key, so pubkey can't be trusted.
 	if gate := rl.OnEvent; gate != nil {
-		rl.OnEvent = func(ctx context.Context, evt nostr.Event) (bool, string) {
-			reject, msg := gate(ctx, evt)
+		rl.OnEvent = func(ctx context.Context, evt nostr.Event) (reject bool, msg string) {
+			// khatru handles each message in its own goroutine with no recover, so
+			// an unrecovered panic here is fatal to the whole relay. Contain it.
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("panic in OnEvent (recovered): %v", r)
+					reject, msg = true, "error: could not process event"
+				}
+			}()
+			reject, msg = gate(ctx, evt)
 			if !reject {
 				who, _ := khatru.GetAuthed(ctx)
 				eng.OnMemberPublish(who, evt)
@@ -127,13 +135,13 @@ func main() {
 	if inner := rl.QueryStored; inner != nil {
 		rl.QueryStored = func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
 			if khatru.IsInternalCall(ctx) {
-				return inner(ctx, filter)
+				return recoverSeq(inner(ctx, filter))
 			}
 			who, ok := khatru.GetAuthed(ctx)
 			if !ok {
 				return func(yield func(nostr.Event) bool) {}
 			}
-			return eng.ScopeRead(ctx, who, filter, inner)
+			return recoverSeq(eng.ScopeRead(ctx, who, filter, inner))
 		}
 	}
 
@@ -144,7 +152,13 @@ func main() {
 	// are kept. Ingestion writes via the publisher, not StoreEvent, so this only
 	// touches client publishes.
 	if inner := rl.StoreEvent; inner != nil {
-		rl.StoreEvent = func(ctx context.Context, evt nostr.Event) error {
+		rl.StoreEvent = func(ctx context.Context, evt nostr.Event) (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("panic in StoreEvent (recovered): %v", r)
+					err = errors.New("error: could not store event")
+				}
+			}()
 			if eng.RouteOnly(evt) {
 				return nil // accepted (client gets OK) + routed, just not stored
 			}
@@ -156,7 +170,13 @@ func main() {
 	// bypass the scoping above — leaking another member's archive/inbox size or
 	// probing event existence by id. Only allow a member to count their own data.
 	if innerCount := rl.Count; innerCount != nil {
-		rl.Count = func(ctx context.Context, filter nostr.Filter) (uint32, error) {
+		rl.Count = func(ctx context.Context, filter nostr.Filter) (n uint32, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("panic in Count (recovered): %v", r)
+					n, err = 0, nil
+				}
+			}()
 			if khatru.IsInternalCall(ctx) {
 				return innerCount(ctx, filter)
 			}
@@ -321,6 +341,20 @@ func main() {
 		if err := dashSrv.Shutdown(ctx); err != nil {
 			log.Printf("dashboard shutdown: %v", err)
 		}
+	}
+}
+
+// recoverSeq wraps an event iterator so a panic during iteration is logged and
+// ends the sequence, instead of propagating up khatru's per-message goroutine
+// (which has no recover of its own) and taking down the whole relay.
+func recoverSeq(seq iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
+	return func(yield func(nostr.Event) bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("panic in QueryStored (recovered): %v", r)
+			}
+		}()
+		seq(yield)
 	}
 }
 
