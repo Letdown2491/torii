@@ -142,3 +142,66 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, s.eng.ImportStatus(pk))
 }
+
+// handleDelete applies a member's signed NIP-09 deletion of their own events:
+// verifies the kind:5 is theirs, then removes the referenced events locally and
+// propagates the deletion to their write relays.
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return
+	}
+	var evt nostr.Event
+	if err := json.Unmarshal(body, &evt); err != nil {
+		http.Error(w, "malformed event", http.StatusBadRequest)
+		return
+	}
+	if evt.Kind != 5 {
+		http.Error(w, "not a kind:5 deletion", http.StatusBadRequest)
+		return
+	}
+	if evt.PubKey != pk {
+		http.Error(w, "you can only delete your own events", http.StatusForbidden)
+		return
+	}
+	if !evt.CheckID() || !evt.VerifySignature() {
+		http.Error(w, "invalid signature", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+	defer cancel()
+	deleted, okRelays, failed := s.eng.PublishDeletion(ctx, evt)
+	writeJSON(w, map[string]any{"deleted": deleted, "published": len(okRelays), "failed": len(failed)})
+}
+
+// handleDismiss hides an inbox item from the caller's own inbox (self-scoped).
+func (s *Server) handleDismiss(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+		http.Error(w, "missing id", http.StatusBadRequest)
+		return
+	}
+	s.eng.DismissInbox(pk, body.ID)
+	writeJSON(w, map[string]any{"ok": true})
+}

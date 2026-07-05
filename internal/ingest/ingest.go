@@ -56,6 +56,10 @@ type Engine struct {
 	importMu sync.Mutex
 	imports  map[nostr.PubKey]*importJob // in-flight/last history import per member
 
+	dismissMu   sync.RWMutex
+	dismissed   map[string]map[string]bool // memberHex -> inbox event ids hidden from their view
+	dismissPath string
+
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
 	resolveSeen map[string]struct{} // ids already resolved this session
@@ -71,6 +75,8 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 		rep:       LoadReputation(filepath.Join(dataDir, "relay-reputation.json")),
 		blastPath: filepath.Join(dataDir, "blasts.json")}
 	e.blasts = loadBlasts(e.blastPath) // survive restarts so the Outbox tab isn't empty
+	e.dismissPath = filepath.Join(dataDir, "dismissed.json")
+	e.dismissed = loadDismissed(e.dismissPath)
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence

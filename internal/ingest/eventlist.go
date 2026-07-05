@@ -43,9 +43,20 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 		delivered = e.blastStatus() // annotate the archive with fan-out results
 	}
 
+	memberHex := member.Hex()
 	out := make([]EventCard, 0, limit)
 	var oldest int64
+	scanned := 0
 	for ev := range e.store.QueryEvents(filter, limit) {
+		scanned++
+		oldest = int64(ev.CreatedAt) // cursor advances even for rows we filter out
+		if inbox {
+			if e.dismissedBy(memberHex, ev.ID.Hex()) {
+				continue // hidden from this member's inbox
+			}
+		} else if ev.Kind == 5 {
+			continue // deletion tombstones aren't archive content
+		}
 		c := ev.Content
 		if r := []rune(c); len(r) > 400 {
 			c = string(r[:400])
@@ -58,11 +69,10 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 			card.Delivered = delivered[card.ID]
 		}
 		out = append(out, card)
-		oldest = int64(ev.CreatedAt)
 	}
 
 	next := int64(0)
-	if len(out) == limit && oldest > 0 {
+	if scanned == limit && oldest > 0 { // a full page from the store — more may follow
 		next = oldest - 1
 	}
 	return out, next

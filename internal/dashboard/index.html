@@ -205,9 +205,12 @@
   .relayhead .rcol{width:52px;text-align:center;flex:none}
   .relayhead .rsp{width:16px;flex:none}
   .relayhead .rurl{flex:1}
+  .importbar{border:1px solid var(--hair);border-radius:8px;padding:.5rem .7rem;margin:0 0 1.2rem}
+  .importbar summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
+  .importbar[open] summary{margin-bottom:.6rem;color:var(--fg,inherit)}
   .importrow{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
   .importrow .implab{font-size:11px;color:var(--dim);display:flex;align-items:center;gap:.4rem}
-  .importlink a{color:var(--shu);text-decoration:none;font-size:12px}
+  .importrow #import-relays{flex:1;min-width:180px}
   .impstrip{margin:0 0 1rem}
   .impbar{height:6px;border-radius:3px;background:var(--hair);overflow:hidden}
   .impfill{height:100%;background:var(--shu);border-radius:3px;transition:width .4s ease;width:0}
@@ -227,6 +230,8 @@
   .inboxrow .ik{text-transform:uppercase;letter-spacing:.06em;font-size:9.5px;color:var(--shu)}
   .inboxrow .idel{font-size:10px;color:var(--dim)}
   .inboxrow .iat{margin-left:auto}
+  .inboxrow .evx{margin-left:.5rem;background:none;border:none;color:var(--faint);cursor:pointer;font-size:12px;line-height:1;padding:0 .15rem}
+  .inboxrow .evx:hover{color:var(--shu)}
   .inboxrow .ic{margin-top:.35rem;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--fg,inherit)}
   .relayrow .rrm:hover{color:var(--shu)}
   @media (max-width:640px){.setmain{flex-direction:column;padding-bottom:0}.settabs{width:auto;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--hair);padding:.5rem 0}.setpanes{padding:1.2rem 0}}
@@ -342,7 +347,15 @@
         <select class="field evsort" id="outbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
       </div>
       <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
-      <p class="cap importlink" id="import-link" hidden><a href="#" id="import-go">Import your history →</a></p>
+      <details class="importbar">
+        <summary>Import your history</summary>
+        <p class="cap">Pull your own past events into torii from your NIP-65 write relays, plus any extra relays you've used before (old relays no longer on your list). Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
+        <div class="importrow">
+          <label class="implab">since <input type="date" class="field" id="import-since"></label>
+          <input class="field" id="import-relays" placeholder="extra relays — optional, comma or space separated">
+          <button class="btn p" id="import-btn">Start import</button>
+        </div>
+      </details>
       <div class="evlist" id="outbox-list"></div>
       <div class="evfoot"><span class="evcount" id="outbox-count"></span><button class="btn" id="outbox-more" hidden>Load more</button></div>
     </div>
@@ -352,7 +365,6 @@
   <div class="setmain">
     <nav class="settabs" id="settabs">
       <button class="settab active" data-tab="relays">Relays</button>
-      <button class="settab" data-tab="import">Import</button>
       <button class="settab" data-tab="aggregator">Aggregator</button>
       <button class="settab" data-tab="network">Network</button>
     </nav>
@@ -364,16 +376,6 @@
         <div id="relaylist"></div>
         <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
-      </section>
-      <section class="setpane" data-pane="import" hidden>
-        <h3 class="paneh">Import history <span class="sub">claim your past events</span></h3>
-        <p class="cap">Pull your own past events into torii from your NIP-65 write relays, plus any extra relays you've used before (old relays no longer on your list). Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
-        <div class="importrow">
-          <label class="implab">since <input type="date" class="field" id="import-since"></label>
-        </div>
-        <input class="field" id="import-relays" placeholder="extra relays — optional, comma or space separated" style="margin:.6rem 0">
-        <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
-        <div class="panefoot"><span class="savenote" id="import-note"></span><button class="btn p" id="import-btn">Start import</button></div>
       </section>
       <section class="setpane" data-pane="aggregator" hidden>
         <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
@@ -561,7 +563,6 @@ function applyIdentity(r,pubkey){
     $('toptabs').hidden=false;
     $('toptab-settings').hidden = r!=='owner';
     $('toptab-sources').hidden = r!=='owner';   // operational internals: owner only
-    $('import-link').hidden = r!=='owner';       // import form lives in owner-only Settings
     const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
     $('avfb').style.background='hsl('+hue+' 50% 42%)';
     $('avfb').textContent=pubkey.slice(0,2).toUpperCase();
@@ -684,7 +685,21 @@ async function evFetch(view,more){
 function evCard(m,view){
   const who=view==='outbox'?'you':(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4));
   const deliv=m.delivered?`<span class="idel" title="relays that accepted">↑ ${esc(m.delivered)}</span>`:'';
-  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span></div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`;
+  const act=view==='outbox'
+    ?`<button class="evx" data-del="${esc(m.id)}" title="delete — signs a NIP-09 deletion to your relays">✕</button>`
+    :`<button class="evx" data-dismiss="${esc(m.id)}" title="remove from your inbox">✕</button>`;
+  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`;
+}
+async function deleteEvent(id){
+  if(!window.nostr){ alert('A NIP-07 signer is required to delete.'); return; }
+  if(!confirm('Delete this event? A signed NIP-09 deletion will be published to your write relays.')) return;
+  let signed; try{ signed=await window.nostr.signEvent({kind:5,created_at:Math.floor(Date.now()/1000),tags:[['e',id]],content:''}); }catch(e){ return; }
+  try{ await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); }catch(e){ return; }
+  evFetch('outbox',false);
+}
+async function dismissInbox(id){
+  try{ await fetch('/api/inbox/dismiss',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id})}); }catch(e){ return; }
+  evFetch('inbox',false);
 }
 function evRender(view){
   const st=EVLIST[view];
@@ -737,15 +752,16 @@ async function pollImport(){
     try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
     btn.disabled=false; pollImport();
   };
-  const go=$('import-go');
-  if(go) go.onclick=(e)=>{ e.preventDefault(); showTop('settings'); showTab('import'); };
 })();
-TABLOADERS.import=()=>pollImport();
 ['inbox','outbox'].forEach(v=>{
-  const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more');
+  const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more'),list=$(v+'-list');
   if(q) q.oninput=()=>evRender(v);
   if(s) s.onchange=()=>evRender(v);
   if(more) more.onclick=()=>evFetch(v,true);
+  if(list) list.onclick=(e)=>{
+    const del=e.target.closest('[data-del]'); if(del){ deleteEvent(del.dataset.del); return; }
+    const dis=e.target.closest('[data-dismiss]'); if(dis){ dismissInbox(dis.dataset.dismiss); return; }
+  };
 });
 TABLOADERS.network=()=>loadNetwork();
 

@@ -63,6 +63,25 @@ A bare-metal systemd unit is in `deploy/torii.service`. A future
 service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
 `/healthz`), so the packaging is mostly a manifest.
 
+## Dashboard
+
+Served at the relay URL in a browser (`http://127.0.0.1:3334/`) — nostr clients
+get NIP-11 + websockets there, browsers get the dashboard. Sign in with your
+nostr key (NIP-07); the owner sees everything, other members get a view scoped to
+only their own data.
+
+- **Overview** — relay identity, addresses, and at-a-glance stats (yours, or the
+  relay aggregate for the owner).
+- **Inbox** — replies and mentions collected for you (searchable, paged); remove
+  items you don't want to see.
+- **Outbox** — your event archive (searchable, paged) with per-event delivery
+  status. Import your history here, and delete your own events (signed NIP-09,
+  propagated to your write relays).
+- **Sources** *(owner)* — the source-relay fleet, kind breakdown, and manual
+  controls (backfill / reconcile / re-resolve / prune).
+- **Settings** *(owner)* — NIP-65 relay list, aggregation config, retention, Tor,
+  and network access; changes apply live (hot-reload).
+
 ## NIP compliance
 
 torii is a *relay*, so it speaks the relay wire protocol strictly and stores
@@ -98,6 +117,7 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 | **9** | Inbox aggregation — collect your mentions from your read relays (private, backfilled) — **done ✓** |
 | **10** | Per-member read isolation — each member an isolated tenant (feed / inbox / archive) — **done ✓** |
 | **11** | Personal archive — member events kept indefinitely + on-demand history import — **done ✓** |
-| 12 | *(optional)* Web-of-Trust ingestion / inbox filtering |
-| 13 | *(optional)* NIP-17/59 gift-wrapped DM zone; delete UI (NIP-09 + local inbox remove) |
+| **12** | Delete — signed NIP-09 for your own events + local inbox remove — **done ✓** |
+| 13 | *(optional)* Web-of-Trust ingestion / inbox filtering |
+| 14 | *(optional)* NIP-17/59 gift-wrapped DM zone |
 | — | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
