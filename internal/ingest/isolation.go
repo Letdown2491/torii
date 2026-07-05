@@ -164,9 +164,10 @@ func (e *Engine) WoTCount(who nostr.PubKey, filter nostr.Filter) (uint32, bool) 
 // MemberStats is a member's personal, isolation-scoped view for the dashboard:
 // only their own numbers, never the trusted group's aggregate.
 type MemberStats struct {
-	Following int   `json:"following"` // accounts they follow
-	Notes     int64 `json:"notes"`     // their own stored events
-	Inbox     int64 `json:"inbox"`     // events that tag them
+	Following  int   `json:"following"`  // accounts they follow
+	Notes      int64 `json:"notes"`      // their own stored events
+	Inbox      int64 `json:"inbox"`      // inbox events they'd see (WoT-filtered when on)
+	InboxTotal int64 `json:"inboxTotal"` // all inbox events before filtering; the difference is filtered
 }
 
 type memberStatEntry struct {
@@ -198,14 +199,12 @@ func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
 	// on) WoT-filtered, so the stat matches the Notifications list rather than
 	// over-counting non-inbox p-tags and filtered spam.
 	inboxFilter := nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}, Kinds: inboxKinds}
-	var inbox int64
+	total, _ := e.store.CountEvents(inboxFilter)
+	inbox := int64(total)
 	if e.conf().Ingest.WoTInbox {
 		inbox = int64(e.countScoped(member, inboxFilter))
-	} else {
-		c, _ := e.store.CountEvents(inboxFilter)
-		inbox = int64(c)
 	}
-	s := MemberStats{Following: following, Notes: int64(notes), Inbox: inbox}
+	s := MemberStats{Following: following, Notes: int64(notes), Inbox: inbox, InboxTotal: int64(total)}
 
 	e.memberStatMu.Lock()
 	if e.memberStat == nil {

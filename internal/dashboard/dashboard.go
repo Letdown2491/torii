@@ -182,10 +182,12 @@ type statsResponse struct {
 
 	// Scoped member view (non-owner): only the caller's own numbers, never the
 	// aggregate. Operational fields above stay zero and are withheld from members.
-	Scoped    bool  `json:"scoped,omitempty"`
-	Following int   `json:"following,omitempty"`
-	Notes     int64 `json:"notes,omitempty"`
-	Inbox     int64 `json:"inbox,omitempty"`
+	Scoped     bool  `json:"scoped,omitempty"`
+	Following  int   `json:"following,omitempty"`
+	Notes      int64 `json:"notes,omitempty"`
+	Inbox      int64 `json:"inbox,omitempty"`
+	InboxTotal int64 `json:"inboxTotal,omitempty"` // inbox before WoT filtering
+	WoTSize    int   `json:"wotSize,omitempty"`    // accounts in the caller's web of trust
 }
 
 type kindCount struct {
@@ -222,6 +224,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 			Members:   len(s.conf().ResolvedMembers()),
 			Scoped:    true,
 			Following: ms.Following, Notes: ms.Notes, Inbox: ms.Inbox,
+			InboxTotal: ms.InboxTotal, WoTSize: s.eng.WoTSize(pk),
 		})
 		return
 	}

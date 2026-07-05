@@ -549,8 +549,10 @@ function renderSpark(d){
 function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'-';
+  const filtered=(d.inboxTotal||0)-(d.inbox||0);
+  const inboxVal=fmt(d.inbox)+(filtered>0?` <small style="color:var(--dim);font-weight:400">· ${fmt(filtered)} filtered</small>`:'');
   const cells = d.scoped
-    ? [['following',fmt(d.following),true,'accounts you follow'],['your notes',fmt(d.notes),false,'events you have authored, stored here'],['your inbox',fmt(d.inbox),false,'replies, mentions, reactions and zaps addressed to you']]
+    ? [['following',fmt(d.following),true,'accounts you follow'],['your notes',fmt(d.notes),false,'events you have authored, stored here'],['your inbox',inboxVal,false,'replies, mentions, reactions and zaps addressed to you'+(filtered>0?' (web-of-trust filter hid '+filtered+')':'')]]
     : [['events stored',fmt(d.stored),true,'total events in the local store'],['authors',fmt(d.authors),false,'distinct authors across your aggregated feed'],
        ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,'share of source relays currently delivering events'],
        ['negentropy',neg,false,'relays that speak negentropy (NIP-77) set-reconciliation / relays checked'],
@@ -896,6 +898,13 @@ TABLOADERS.trust=async function(){
   let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={allow:[],block:[]}; }
   $('trust-allow').innerHTML=(ov.allow&&ov.allow.length)?ov.allow.map(trustRow).join(''):'<p class="hint">none yet</p>';
   $('trust-block').innerHTML=(ov.block&&ov.block.length)?ov.block.map(trustRow).join(''):'<p class="hint">none yet</p>';
+  let st; try{ st=await (await fetch('/api/stats')).json(); }catch(e){ st={}; }
+  const flt=(st.inboxTotal||0)-(st.inbox||0), parts=[];
+  if(st.wotSize) parts.push(fmt(st.wotSize)+' accounts');
+  if(flt>0) parts.push(fmt(flt)+' filtered');
+  parts.push((ov.allow||[]).length+' allowed');
+  parts.push((ov.block||[]).length+' blocked');
+  $('trust-status').textContent='Web of trust: '+parts.join(' · ')+'.';
 };
 async function setTrust(pk,mode){
   $('trust-note').textContent='';
