@@ -127,7 +127,7 @@ func main() {
 			// an unrecovered panic here is fatal to the whole relay. Contain it.
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("panic in OnEvent (recovered): %v", r)
+					logRecover("OnEvent", r)
 					reject, msg = true, "error: could not process event"
 				}
 			}()
@@ -148,14 +148,16 @@ func main() {
 	// nothing rather than the whole store.
 	if inner := rl.QueryStored; inner != nil {
 		rl.QueryStored = func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
-			if khatru.IsInternalCall(ctx) {
-				return recoverSeq(inner(ctx, filter))
-			}
-			who, ok := khatru.GetAuthed(ctx)
-			if !ok {
-				return func(yield func(nostr.Event) bool) {}
-			}
-			return recoverSeq(eng.ScopeRead(ctx, who, filter, inner))
+			return recoverSeq(func() iter.Seq[nostr.Event] {
+				if khatru.IsInternalCall(ctx) {
+					return inner(ctx, filter)
+				}
+				who, ok := khatru.GetAuthed(ctx)
+				if !ok {
+					return nil // no auth: yield nothing
+				}
+				return eng.ScopeRead(ctx, who, filter, inner)
+			})
 		}
 	}
 
@@ -169,7 +171,7 @@ func main() {
 		rl.StoreEvent = func(ctx context.Context, evt nostr.Event) (err error) {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("panic in StoreEvent (recovered): %v", r)
+					logRecover("StoreEvent", r)
 					err = errors.New("error: could not store event")
 				}
 			}()
@@ -187,8 +189,10 @@ func main() {
 		rl.Count = func(ctx context.Context, filter nostr.Filter) (n uint32, err error) {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("panic in Count (recovered): %v", r)
-					n, err = 0, nil
+					logRecover("Count", r)
+					// Return an error, not a misleading 0 (which reads as "you have
+					// no events"); the client sees the count failed.
+					n, err = 0, errors.New("error: count failed")
 				}
 			}()
 			if khatru.IsInternalCall(ctx) {
@@ -385,17 +389,24 @@ func (c *connLogger) log(ip string) {
 	c.suppressed = 0
 }
 
-// recoverSeq wraps an event iterator so a panic during iteration is logged and
-// ends the sequence, instead of propagating up khatru's per-message goroutine
-// (which has no recover of its own) and taking down the whole relay.
-func recoverSeq(seq iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
+// logRecover reports a contained panic from one of torii's khatru hooks.
+func logRecover(hook string, r any) { log.Printf("panic in %s (recovered): %v", hook, r) }
+
+// recoverSeq wraps event-query construction AND iteration so a panic in either is
+// logged and ends the sequence, instead of propagating up khatru's per-message
+// goroutine (which has no recover of its own) and taking down the whole relay.
+// build runs inside the deferred recover, so eager work (ScopeRead's setup) is
+// covered too, not just yield-time panics.
+func recoverSeq(build func() iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("panic in QueryStored (recovered): %v", r)
+				logRecover("QueryStored", r)
 			}
 		}()
-		seq(yield)
+		if seq := build(); seq != nil {
+			seq(yield)
+		}
 	}
 }
 

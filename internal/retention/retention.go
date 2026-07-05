@@ -118,17 +118,21 @@ func (g *GC) Once(ctx context.Context) {
 	g.enforceGlobalCap(ctx, now, exempt)
 }
 
-// listKinds are the member lists/sets whose e-referenced events are kept as long
-// as they're listed. Broader than ingest's hydration (which only *fetches* items
-// for pins/bookmarks): any NIP-51 list a member holds protects the notes it
-// points at from age-pruning. Addressable (a-tag) targets are replaceable and
-// never age-pruned, so only e refs need protecting here.
-var listKinds = []nostr.Kind{
-	// standard lists (10000-10099)
-	10000, 10001, 10003, 10004, 10005, 10015, 10030,
-	// sets (30000-30099, addressable)
-	30000, 30001, 30003, 30004, 30005, 30015, 30030,
-}
+// listKinds are the member lists/sets whose e-referenced notes are kept as long
+// as they're listed: pins (10001), bookmarks (10003), and the note-collecting
+// sets (30001 legacy lists, 30003 bookmark sets, 30004 curation sets, 30005 video
+// curation sets). Broader than ingest's hydration (which only *fetches* items for
+// pins/bookmarks/bookmark-sets), narrower than "every NIP-51 kind": mute lists
+// (10000) are excluded on purpose (their e-refs are threads the member wants
+// hidden, not kept), and list kinds that carry no note e-refs (relay/interest/
+// emoji/follow lists) are omitted as they'd never contribute an id. Addressable
+// (a-tag) targets are replaceable and never age-pruned, so only e refs matter.
+var listKinds = []nostr.Kind{10001, 10003, 30001, 30003, 30004, 30005}
+
+// listScanCap bounds how many member list events referencedIDs scans per pass.
+// Generous (a member has at most a handful of lists plus per-category sets); a
+// warning fires if it's ever hit so protection can't silently go incomplete.
+const listScanCap = 4096
 
 // referencedIDs collects the event ids that members' lists point at. Those notes
 // aren't the members' own events, so they'd age out of their kind tier; keeping
@@ -143,7 +147,9 @@ func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
 		authors = append(authors, pk)
 	}
 	ids := make(map[nostr.ID]bool)
-	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: listKinds}, 1024) {
+	scanned := 0
+	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: listKinds}, listScanCap) {
+		scanned++
 		for t := range evt.Tags.FindAll("e") {
 			if len(t) >= 2 {
 				if id, err := nostr.IDFromHex(t[1]); err == nil {
@@ -151,6 +157,9 @@ func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
 				}
 			}
 		}
+	}
+	if scanned >= listScanCap {
+		g.log.Printf("gc: WARNING list scan hit the %d cap; some listed events may not be protected from pruning", listScanCap)
 	}
 	return ids
 }

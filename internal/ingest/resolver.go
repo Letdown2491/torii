@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -42,14 +43,7 @@ const maxListRefs = 500
 // a listed event if it's already present, but only hydrates these three.
 var bookmarkKinds = []nostr.Kind{10001, 10003, 30003}
 
-func isBookmarkKind(k nostr.Kind) bool {
-	for _, bk := range bookmarkKinds {
-		if bk == k {
-			return true
-		}
-	}
-	return false
-}
+func isBookmarkKind(k nostr.Kind) bool { return slices.Contains(bookmarkKinds, k) }
 
 func (e *Engine) startResolver(ctx context.Context) {
 	e.resolveMu.Lock()
@@ -98,6 +92,10 @@ func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 		refLimit = maxListRefs // bookmark/pin lists are meant to be deep
 	}
 	if len(ptrs) > refLimit {
+		if isBookmarkKind(evt.Kind) {
+			e.log.Printf("resolve: list %s references %d items, hydrating the first %d",
+				evt.ID.Hex()[:8], len(ptrs), refLimit)
+		}
 		ptrs = ptrs[:refLimit]
 	}
 	for _, ptr := range ptrs {
@@ -137,16 +135,26 @@ func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 	}
 }
 
-// referencePointers extracts what a note points at: reply parent + thread root
-// (NIP-10), quoted notes (NIP-18 q tags), repost targets (kind 6/16), and — the
-// coverage that tags alone miss — nostr:nevent/note/naddr/npub references embedded
-// in the content (linked/quoted notes and mentions). Event references come first
-// so a note full of @mentions can't crowd a linked note out of the per-event cap.
+// referencePointers extracts what an event points at: for notes, the reply parent
+// + thread root (NIP-10), quoted notes (NIP-18 q tags), repost targets (kind
+// 6/16), and the nostr:nevent/note/naddr/npub references embedded in the content
+// (the coverage tags alone miss). For bookmark/pin lists, the e (events) and a
+// (addressable) entries they collect. Event references come first so a note full
+// of @mentions can't crowd a linked note out of the per-event cap.
 func referencePointers(evt nostr.Event) []nostr.Pointer {
 	var events, profiles []nostr.Pointer
 	addEvent := func(p nostr.Pointer) {
 		if p != nil {
 			events = append(events, p)
+		}
+	}
+	evPtr := func(t nostr.Tag) (nostr.Pointer, error) { return nostr.EventPointerFromTag(t) }
+	enPtr := func(t nostr.Tag) (nostr.Pointer, error) { return nostr.EntityPointerFromTag(t) }
+	addTagRefs := func(tag string, from func(nostr.Tag) (nostr.Pointer, error)) {
+		for t := range evt.Tags.FindAll(tag) {
+			if p, err := from(t); err == nil {
+				addEvent(p)
+			}
 		}
 	}
 	if evt.Kind == 1 || evt.Kind == 1111 {
@@ -170,24 +178,12 @@ func referencePointers(evt nostr.Event) []nostr.Pointer {
 			}
 		}
 	}
-	for t := range evt.Tags.FindAll("q") {
-		if p, err := nostr.EventPointerFromTag(t); err == nil {
-			addEvent(p)
-		}
-	}
+	addTagRefs("q", evPtr)
 	// Bookmark/pin lists point at their contents by e (events) and a (addressable
 	// coordinates); hydrate both so a torii-only client can render the list.
 	if isBookmarkKind(evt.Kind) {
-		for t := range evt.Tags.FindAll("e") {
-			if p, err := nostr.EventPointerFromTag(t); err == nil {
-				addEvent(p)
-			}
-		}
-		for t := range evt.Tags.FindAll("a") {
-			if p, err := nostr.EntityPointerFromTag(t); err == nil {
-				addEvent(p)
-			}
-		}
+		addTagRefs("e", evPtr)
+		addTagRefs("a", enPtr)
 	}
 	return append(events, profiles...)
 }
