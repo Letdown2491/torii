@@ -52,8 +52,9 @@ type Engine struct {
 	followMu sync.RWMutex
 	follows  map[nostr.PubKey]map[nostr.PubKey]struct{}
 
-	wotMu sync.RWMutex
-	wot   map[nostr.PubKey]sdk.WotXorFilter // per-member web-of-trust membership (degree<=2), for inbox filtering
+	wotMu        sync.RWMutex
+	wot          map[nostr.PubKey]sdk.WotXorFilter // per-member web-of-trust membership (degree<=2), for inbox filtering
+	wotResolving atomic.Bool                       // guards against overlapping resolveWoT runs
 
 	ingested atomic.Uint64
 
@@ -140,14 +141,10 @@ func (e *Engine) Run(ctx context.Context) {
 
 	// Back-fill bookmark/pin list references for lists already in the store, after
 	// a short warm-up so relay connections (and any Tor circuit) are up first.
-	go func() {
-		select {
-		case <-time.After(30 * time.Second):
-			e.hydrateAllMemberLists()
-			e.hydrateAllPrivateRefs()
-		case <-ctx.Done():
-		}
-	}()
+	afterWarmup(ctx, 30*time.Second, func() {
+		e.hydrateAllMemberLists()
+		e.hydrateAllPrivateRefs()
+	})
 
 	// Initial resolution + a warm-up pass. On a cold or flaky start — notably
 	// over Tor, where the follow-list and per-follow kind:10002 lookups are slow
@@ -168,26 +165,18 @@ func (e *Engine) Run(ctx context.Context) {
 	defer minute.Stop()
 	sample := time.NewTicker(3 * time.Minute) // feed the per-relay reputation profile
 	defer sample.Stop()
+	// Web-of-trust changes slowly and the SDK caches follow lists (~daily), so
+	// resolving it every follow-graph refresh would be wasted rebuilds. Own ticker.
+	wotTick := time.NewTicker(time.Hour)
+	defer wotTick.Stop()
 
 	// Load web-of-trust filters for inbox filtering (if enabled), after a warm-up
 	// so the follow-list fetches have relays to hit. No-op when wot_inbox is off.
-	go func() {
-		select {
-		case <-time.After(20 * time.Second):
-			e.resolveWoT(ctx)
-		case <-ctx.Done():
-		}
-	}()
+	afterWarmup(ctx, 20*time.Second, func() { e.resolveWoT(ctx) })
 
 	// Kick an initial negentropy reconcile once live + backfill have populated.
 	if e.conf().Ingest.NegentropySync {
-		go func() {
-			select {
-			case <-time.After(45 * time.Second):
-				e.reconcileAll(ctx)
-			case <-ctx.Done():
-			}
-		}()
+		afterWarmup(ctx, 45*time.Second, func() { e.reconcileAll(ctx) })
 	}
 
 	for {
@@ -197,8 +186,9 @@ func (e *Engine) Run(ctx context.Context) {
 			return
 		case <-refresh.C:
 			e.refresh(ctx)
-			go e.resolveWoT(ctx) // refresh the web-of-trust filters alongside the follow graph
 			e.log.Printf("ingest: %d events stored so far", e.ingested.Load())
+		case <-wotTick.C:
+			go e.resolveWoT(ctx)
 		case <-reconcile.C:
 			e.reconcileAll(ctx)
 		case <-minute.C:
@@ -212,6 +202,18 @@ func (e *Engine) Run(ctx context.Context) {
 			e.rep.Save()
 		}
 	}
+}
+
+// afterWarmup runs fn once after d, unless ctx is cancelled first. Defers startup
+// work (WoT load, negentropy kick, list back-fill) until relay connections are up.
+func afterWarmup(ctx context.Context, d time.Duration, fn func()) {
+	go func() {
+		select {
+		case <-time.After(d):
+			fn()
+		case <-ctx.Done():
+		}
+	}()
 }
 
 func (e *Engine) recordStore() {

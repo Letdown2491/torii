@@ -33,6 +33,13 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 
 	inbox := view == "inbox"
 	applyWoT := inbox && wotOnly && e.conf().Ingest.WoTInbox
+	var wotFollows map[nostr.PubKey]struct{}
+	wotFilter := e.wotFor(member)
+	if applyWoT {
+		e.followMu.RLock()
+		wotFollows = e.follows[member]
+		e.followMu.RUnlock()
+	}
 	if inbox {
 		filter.Tags = nostr.TagMap{"p": []string{member.Hex()}}
 		filter.Kinds = inboxKinds
@@ -56,7 +63,7 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 			if e.dismissedBy(memberHex, ev.ID.Hex()) {
 				continue // hidden from this member's inbox
 			}
-			if applyWoT && !e.inWoT(member, ev.PubKey) {
+			if applyWoT && wotHidden(member, ev.PubKey, wotFollows, wotFilter) {
 				continue // outside the member's web of trust
 			}
 		} else if ev.Kind == 5 {

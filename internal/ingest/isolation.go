@@ -59,7 +59,10 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	// member) is served only if its author is in the member's web of trust. Cuts
 	// mention/reaction/zap spam from what clients see, mirroring the dashboard
 	// filter. DMs (kind:1059) are not inbox kinds, so they are never WoT-filtered.
+	// The filter is snapshotted once here, like fs, so the loop needs no per-event
+	// lock. Clients have no bypass by design; the dashboard is the raw view.
 	applyWoT := e.conf().Ingest.WoTInbox
+	wf := e.wotFor(who)
 
 	return func(yield func(nostr.Event) bool) {
 		n := 0
@@ -67,10 +70,8 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 			if !entitled(fs, who, &evt) {
 				continue
 			}
-			if applyWoT && isInboxKind(evt.Kind) && evt.PubKey != who {
-				if _, follow := fs[evt.PubKey]; !follow && !e.inWoT(who, evt.PubKey) {
-					continue // inbox item from outside the member's web of trust
-				}
+			if applyWoT && isInboxKind(evt.Kind) && wotHidden(who, evt.PubKey, fs, wf) {
+				continue // inbox item from outside the member's web of trust
 			}
 			if !yield(evt) {
 				return
