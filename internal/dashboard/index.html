@@ -262,15 +262,15 @@
     <nav class="toptabs" id="toptabs" hidden>
       <button class="toptab active" data-top="overview">Overview</button>
       <button class="toptab" data-top="inbox" id="toptab-inbox">Notifications</button>
-      <button class="toptab" data-top="trust" id="toptab-trust" hidden>Trust</button>
       <button class="toptab" data-top="outbox" id="toptab-outbox">Archive</button>
       <button class="toptab" data-top="sources" id="toptab-sources">Sources</button>
-      <button class="toptab" data-top="settings" id="toptab-settings" hidden>Settings</button>
+      <button class="toptab" data-top="trust" id="toptab-trust" hidden>WoT</button>
     </nav>
     <div class="ident" id="ident" hidden>
       <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
       <div class="idmenu" id="idmenu" hidden>
         <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span></div>
+        <button class="idopt" id="opt_settings" hidden>Settings</button>
         <button class="idopt" id="opt_logout">Log out</button>
       </div>
     </div>
@@ -613,7 +613,7 @@ function applyIdentity(r,pubkey){
   if((r==='owner'||r==='member') && pubkey){
     id.hidden=false;
     $('toptabs').hidden=false;
-    $('toptab-settings').hidden = r!=='owner';
+    $('opt_settings').hidden = r!=='owner';      // settings live in the account menu
     $('toptab-sources').hidden = r!=='owner';   // operational internals: owner only
     const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
     $('avfb').style.background='hsl('+hue+' 50% 42%)';
@@ -699,6 +699,7 @@ async function signIn(){
 async function signOut(){ try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
+$('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
 $('opt_logout').onclick=signOut;
 $('signin').onclick=signIn;
 $('signout').onclick=signOut;
