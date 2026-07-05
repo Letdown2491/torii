@@ -23,6 +23,7 @@ import (
 	"torii/internal/config"
 	"torii/internal/dashboard"
 	"torii/internal/ingest"
+	"torii/internal/netx"
 	"torii/internal/relay"
 	"torii/internal/retention"
 	"torii/internal/store"
@@ -171,7 +172,11 @@ func main() {
 	// before it does anything — a bare "can I open the socket?" check never
 	// triggers NIP-42 auth, so without this it would leave no trace.
 	rl.OnConnect = func(ctx context.Context) {
-		log.Printf("client connected: %s (awaiting NIP-42 auth)", khatru.GetIP(ctx))
+		ip := khatru.GetIP(ctx)
+		if conn := khatru.GetConnection(ctx); conn != nil {
+			ip = netx.ClientIP(conn.Request, cfg.TrustedProxyPrefixes())
+		}
+		log.Printf("client connected: %s (awaiting NIP-42 auth)", ip)
 	}
 
 	// Log NIP-42 authentications so you can see who's actually connected (and

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,6 +14,8 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+
+	"torii/internal/netx"
 )
 
 // Dashboard access is gated by nostr identity. A client signs a NIP-98 HTTP-auth
@@ -187,12 +188,11 @@ func (s *Server) requestRole(r *http.Request) role {
 	return s.roleFor(pk)
 }
 
-// clientIP extracts the request's source IP for rate-limiting.
-func clientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
+// clientIP extracts the request's source IP for rate-limiting, honoring a
+// trusted reverse proxy's X-Forwarded-For (see config trusted_proxies). Without
+// a trusted proxy configured it uses the direct peer, so XFF can't be spoofed.
+func (s *Server) clientIP(r *http.Request) string {
+	return netx.ClientIP(r, s.conf().TrustedProxyPrefixes())
 }
 
 // cookieSecure reports whether session cookies should carry the Secure flag —
@@ -259,7 +259,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.sess.allowLogin(clientIP(r)) {
+	if !s.sess.allowLogin(s.clientIP(r)) {
 		http.Error(w, "too many sign-in attempts, wait a minute", http.StatusTooManyRequests)
 		return
 	}

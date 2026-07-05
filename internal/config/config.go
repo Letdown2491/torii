@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 
@@ -20,6 +21,13 @@ type Config struct {
 	MaxQueryLimit int    `toml:"max_query_limit"` // cap on events returned per REQ
 	MapSizeGB     int    `toml:"map_size_gb"`     // LMDB max map size (must exceed on-disk size)
 
+	// TrustedProxies lists the reverse proxies (IPs or CIDRs) whose
+	// X-Forwarded-For torii will believe. Empty (the default) means a directly
+	// exposed relay: XFF is ignored entirely so a client can't spoof its source
+	// IP past the per-IP rate limits. Set this to your Caddy/nginx address when
+	// running a public instance behind a proxy.
+	TrustedProxies []string `toml:"trusted_proxies"`
+
 	RelayInfo RelayInfo `toml:"relay_info"`
 	Members   []Member  `toml:"members"`
 	Retention Retention `toml:"retention"`
@@ -31,6 +39,7 @@ type Config struct {
 	members  []ResolvedMember // resolved from Members during Load
 	owner    nostr.PubKey     // resolved relay owner (dashboard.owner, else first member)
 	hasOwner bool
+	trusted  []netip.Prefix   // parsed TrustedProxies
 }
 
 // Dashboard configures the built-in operational dashboard. Access is gated by
@@ -268,6 +277,22 @@ func (c *Config) resolve() error {
 	if len(c.Retention.Tiers) == 0 {
 		c.Retention.Tiers = defaultRetentionTiers
 	}
+	for _, raw := range c.TrustedProxies {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			// Accept a bare address (1.2.3.4 / ::1) as a single-host prefix.
+			a, aerr := netip.ParseAddr(raw)
+			if aerr != nil {
+				return fmt.Errorf("trusted_proxies: invalid entry %q", raw)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		c.trusted = append(c.trusted, p)
+	}
 	seen := make(map[nostr.PubKey]bool, len(c.Members))
 	for _, m := range c.Members {
 		pk, err := parsePubKey(m.Pubkey)
@@ -323,6 +348,10 @@ func (c *Config) DashboardGated() bool { return len(c.members) > 0 }
 
 // MapSize returns the configured LMDB map size in bytes.
 func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }
+
+// TrustedProxyPrefixes returns the parsed reverse-proxy prefixes whose
+// X-Forwarded-For torii will trust for client-IP extraction. Empty = trust none.
+func (c *Config) TrustedProxyPrefixes() []netip.Prefix { return c.trusted }
 
 // RetentionWindows maps each regular ingest kind to its retention window in days.
 // Replaceable/addressable kinds are omitted (never age-pruned).

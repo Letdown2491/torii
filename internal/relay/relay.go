@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.9.9"
+const Version = "0.9.10"
 
 // New constructs the relay: NIP-11 info, storage wiring, and access control.
 //

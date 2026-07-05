@@ -12,6 +12,13 @@ data_dir = "./data"
 # challenges. Leave empty when testing locally.
 service_url = ""
 
+# Reverse proxies whose X-Forwarded-For torii should trust for the real client
+# IP (per-IP rate limiting). Leave empty for a directly exposed relay: XFF is
+# then ignored so a client can't spoof its address. Set to your proxy's address
+# when running a public instance behind Caddy/nginx (see deploy/Caddyfile.example).
+# Accepts IPs or CIDRs, e.g. trusted_proxies = ["127.0.0.1", "::1"]
+trusted_proxies = []
+
 # Max events returned per REQ.
 max_query_limit = 500
 

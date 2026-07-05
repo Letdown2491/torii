@@ -10,10 +10,10 @@
 #     Caddy is then the ONLY public listener. Do not also publish :3334.
 #   - set service_url = "wss://relay.example.com"  so session cookies get the
 #     Secure flag and the NIP-98 u-tag binding matches the public origin.
-#   - per-IP limits (login throttle, connection caps) only see the true client
-#     once torii trusts X-Forwarded-For from Caddy. Until that lands (tracked
-#     hardening item) those limits will see Caddy's IP, so lean on the edge caps
-#     below and your firewall.
+#   - tell torii to trust this proxy so per-IP limits see the true client:
+#     trusted_proxies = ["127.0.0.1", "::1"]   (in config.toml)
+#     Without it, XFF is ignored and per-IP throttles bucket everyone under
+#     Caddy's IP.
 
 # ---- global options ----
 {
