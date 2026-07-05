@@ -11,6 +11,8 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
 	"github.com/BurntSushi/toml"
+
+	"torii/internal/netx"
 )
 
 // Config is the fully-parsed relay configuration.
@@ -25,7 +27,7 @@ type Config struct {
 	// X-Forwarded-For torii will believe. Empty (the default) means a directly
 	// exposed relay: XFF is ignored entirely so a client can't spoof its source
 	// IP past the per-IP rate limits. Set this to your Caddy/nginx address when
-	// running a public instance behind a proxy.
+	// running a public instance behind a proxy. Restart to apply.
 	TrustedProxies []string `toml:"trusted_proxies"`
 
 	// MaxConnsPerIP caps concurrent websocket connections from one client IP, a
@@ -293,14 +295,9 @@ func (c *Config) resolve() error {
 		if raw == "" {
 			continue
 		}
-		p, err := netip.ParsePrefix(raw)
+		p, err := netx.ParsePrefix(raw)
 		if err != nil {
-			// Accept a bare address (1.2.3.4 / ::1) as a single-host prefix.
-			a, aerr := netip.ParseAddr(raw)
-			if aerr != nil {
-				return fmt.Errorf("trusted_proxies: invalid entry %q", raw)
-			}
-			p = netip.PrefixFrom(a, a.BitLen())
+			return fmt.Errorf("trusted_proxies: invalid entry %q", raw)
 		}
 		c.trusted = append(c.trusted, p)
 	}

@@ -176,19 +176,20 @@ func main() {
 	// the main lever left). Disabled by default; loopback/proxy sources exempt.
 	climit := netx.NewConnLimiter(cfg.MaxConnsPerIP, cfg.TrustedProxyPrefixes())
 	rl.RejectConnection = func(r *http.Request) bool {
-		if climit.Allowed(r) {
+		ip, admitted, logReject := climit.Acquire(r)
+		if admitted {
 			return false
 		}
-		log.Printf("conn: rejected %s (per-IP cap %d reached)",
-			netx.ClientIP(r, cfg.TrustedProxyPrefixes()), cfg.MaxConnsPerIP)
+		if logReject {
+			log.Printf("conn: rejecting connections from %s (per-IP cap %d reached)", ip, cfg.MaxConnsPerIP)
+		}
 		return true
 	}
 
 	rl.OnConnect = func(ctx context.Context) {
 		ip := khatru.GetIP(ctx)
 		if conn := khatru.GetConnection(ctx); conn != nil {
-			climit.Acquire(conn.Request)
-			ip = netx.ClientIP(conn.Request, cfg.TrustedProxyPrefixes())
+			ip = climit.ClientIP(conn.Request)
 		}
 		log.Printf("client connected: %s (awaiting NIP-42 auth)", ip)
 	}

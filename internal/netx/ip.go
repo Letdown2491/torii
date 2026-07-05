@@ -37,6 +37,20 @@ func ClientIP(r *http.Request, trusted []netip.Prefix) string {
 	return host
 }
 
+// ParsePrefix parses a CIDR (192.0.2.0/24) or a bare address (192.0.2.5, ::1)
+// treated as a single-host prefix. Shared so config parsing and its tests apply
+// the exact same rule for what counts as a trusted proxy.
+func ParsePrefix(s string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p, nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
 func contains(trusted []netip.Prefix, ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false

@@ -1,7 +1,6 @@
 package netx
 
 import (
-	"net/http"
 	"net/netip"
 	"testing"
 )
@@ -10,13 +9,9 @@ func prefixes(t *testing.T, ss ...string) []netip.Prefix {
 	t.Helper()
 	var out []netip.Prefix
 	for _, s := range ss {
-		p, err := netip.ParsePrefix(s)
+		p, err := ParsePrefix(s)
 		if err != nil {
-			a, aerr := netip.ParseAddr(s)
-			if aerr != nil {
-				t.Fatalf("bad prefix %q", s)
-			}
-			p = netip.PrefixFrom(a, a.BitLen())
+			t.Fatalf("bad prefix %q", s)
 		}
 		out = append(out, p)
 	}
@@ -41,11 +36,7 @@ func TestClientIP(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &http.Request{RemoteAddr: tc.remote, Header: http.Header{}}
-			if tc.xff != "" {
-				r.Header.Set("X-Forwarded-For", tc.xff)
-			}
-			got := ClientIP(r, prefixes(t, tc.trusted...))
+			got := ClientIP(req(tc.remote, tc.xff), prefixes(t, tc.trusted...))
 			if got != tc.want {
 				t.Errorf("ClientIP = %q, want %q", got, tc.want)
 			}

@@ -48,6 +48,12 @@ relay.example.com {
 	# 	respond @notadmin "forbidden" 403
 	# 	reverse_proxy 127.0.0.1:3334
 	# }
+	#
+	# Note: this covers the browser dashboard API only, NOT the NIP-86 relay
+	# management API (member allow/ban), which is served at "/" by content-type
+	# and stays owner-signature-gated regardless. And `remote_ip` matches the
+	# direct peer, so it equals the real client only when Caddy is the outermost
+	# hop; behind a CDN, match the CDN's forwarded header instead.
 
 	# Relay websocket, NIP-11, and (if not locked down above) the dashboard.
 	# Caddy proxies websockets transparently with no stream timeout, which is what

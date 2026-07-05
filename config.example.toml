@@ -16,7 +16,7 @@ service_url = ""
 # IP (per-IP rate limiting). Leave empty for a directly exposed relay: XFF is
 # then ignored so a client can't spoof its address. Set to your proxy's address
 # when running a public instance behind Caddy/nginx (see deploy/Caddyfile.example).
-# Accepts IPs or CIDRs, e.g. trusted_proxies = ["127.0.0.1", "::1"]
+# Accepts IPs or CIDRs, e.g. trusted_proxies = ["127.0.0.1", "::1"]. Restart to apply.
 trusted_proxies = []
 
 # Max concurrent websocket connections per client IP (anonymous flood defense on
