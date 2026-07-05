@@ -6,6 +6,9 @@ map_size_gb = 10
 # Proxies whose X-Forwarded-For to trust for the real client IP (public instances
 # behind Caddy/nginx). Empty = ignore XFF so it can't be spoofed. IPs or CIDRs.
 trusted_proxies = []
+# Max concurrent websocket connections per client IP (0 disables; loopback and
+# trusted proxies are exempt). Anonymous-flood defense for public instances.
+max_conns_per_ip = 0
 
 [relay_info]
   name = "torii"

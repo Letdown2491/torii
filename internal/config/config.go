@@ -28,6 +28,13 @@ type Config struct {
 	// running a public instance behind a proxy.
 	TrustedProxies []string `toml:"trusted_proxies"`
 
+	// MaxConnsPerIP caps concurrent websocket connections from one client IP, a
+	// defense against anonymous connection floods on a public instance. 0 (the
+	// default) disables it. Loopback and trusted-proxy sources are never capped,
+	// since they aggregate many real clients (localhost, Tor, an onion, or a
+	// proxy that didn't forward XFF). Restart to apply.
+	MaxConnsPerIP int `toml:"max_conns_per_ip"`
+
 	RelayInfo RelayInfo `toml:"relay_info"`
 	Members   []Member  `toml:"members"`
 	Retention Retention `toml:"retention"`
@@ -263,6 +270,10 @@ func (c *Config) resolve() error {
 	if c.Retention.GlobalMaxGB < 0 {
 		c.Retention.GlobalMaxGB = 0
 	}
+	if c.MaxConnsPerIP < 0 {
+		c.MaxConnsPerIP = 0
+	}
+	clampMax(&c.MaxConnsPerIP, 100000)
 	// Upper bounds: keep runaway values (or a Duration overflow that would panic
 	// NewTicker) out of the tickers and fan-out loops.
 	clampMax(&c.Ingest.RefreshMinutes, 1440)

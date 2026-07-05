@@ -171,12 +171,32 @@ func main() {
 	// Log raw websocket connects so a client reaching torii is visible even
 	// before it does anything — a bare "can I open the socket?" check never
 	// triggers NIP-42 auth, so without this it would leave no trace.
+	// Per-IP connection cap for public instances: bound anonymous connection
+	// floods (reads/writes are already AUTH-gated, so an unauthenticated flood is
+	// the main lever left). Disabled by default; loopback/proxy sources exempt.
+	climit := netx.NewConnLimiter(cfg.MaxConnsPerIP, cfg.TrustedProxyPrefixes())
+	rl.RejectConnection = func(r *http.Request) bool {
+		if climit.Allowed(r) {
+			return false
+		}
+		log.Printf("conn: rejected %s (per-IP cap %d reached)",
+			netx.ClientIP(r, cfg.TrustedProxyPrefixes()), cfg.MaxConnsPerIP)
+		return true
+	}
+
 	rl.OnConnect = func(ctx context.Context) {
 		ip := khatru.GetIP(ctx)
 		if conn := khatru.GetConnection(ctx); conn != nil {
+			climit.Acquire(conn.Request)
 			ip = netx.ClientIP(conn.Request, cfg.TrustedProxyPrefixes())
 		}
 		log.Printf("client connected: %s (awaiting NIP-42 auth)", ip)
+	}
+
+	rl.OnDisconnect = func(ctx context.Context) {
+		if conn := khatru.GetConnection(ctx); conn != nil {
+			climit.Release(conn.Request)
+		}
 	}
 
 	// Log NIP-42 authentications so you can see who's actually connected (and

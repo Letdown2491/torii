@@ -60,8 +60,10 @@ relay.example.com {
 }
 
 # ---- per-IP rate / connection limiting ----
-# Standard Caddy has no rate limiter built in. For per-IP request-rate and
-# concurrent-connection caps, either:
+# torii has a built-in per-IP concurrent-connection cap: set max_conns_per_ip in
+# config.toml (it uses the trusted_proxies XFF above to see the real client). For
+# request-RATE limiting (as opposed to concurrent connections), standard Caddy
+# has none built in, so either:
 #   - build Caddy with the caddy-ratelimit plugin
 #     (https://github.com/mholt/caddy-ratelimit), or
 #   - enforce at the firewall (nftables "ct count" per source), or

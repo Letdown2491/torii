@@ -19,6 +19,12 @@ service_url = ""
 # Accepts IPs or CIDRs, e.g. trusted_proxies = ["127.0.0.1", "::1"]
 trusted_proxies = []
 
+# Max concurrent websocket connections per client IP (anonymous flood defense on
+# a public instance). 0 disables it. Loopback and trusted-proxy sources are never
+# capped, so this is safe to leave off for localhost/Tor deployments. A public
+# instance behind a proxy that forwards XFF might set e.g. 32. Restart to apply.
+max_conns_per_ip = 0
+
 # Max events returned per REQ.
 max_query_limit = 500
 
