@@ -110,6 +110,6 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 		}(relayURL, batch)
 	}
 	wg.Wait()
-	e.log.Printf("ingest: negentropy reconcile done — %d/%d relays NIP-77 capable, %d skipped (known incapable), +%d events gap-filled",
+	e.log.Printf("ingest: negentropy reconcile done: %d/%d relays NIP-77 capable, %d skipped (known incapable), +%d events gap-filled",
 		capable.Load(), len(routing)-int(skipped.Load()), skipped.Load(), gained.Load())
 }

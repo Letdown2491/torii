@@ -231,7 +231,7 @@ func (s *Server) verifyNIP98(r *http.Request, body []byte) (nostr.PubKey, error)
 		return nostr.PubKey{}, fmt.Errorf("invalid signature")
 	}
 	if age := time.Since(evt.CreatedAt.Time()); age > authWindow || age < -authWindow {
-		return nostr.PubKey{}, fmt.Errorf("auth event is stale — check your clock and retry")
+		return nostr.PubKey{}, fmt.Errorf("auth event is stale, check your clock and retry")
 	}
 	if m := evt.Tags.Find("method"); len(m) < 2 || !strings.EqualFold(m[1], http.MethodPost) {
 		return nostr.PubKey{}, fmt.Errorf("auth event method mismatch")
@@ -260,7 +260,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.sess.allowLogin(clientIP(r)) {
-		http.Error(w, "too many sign-in attempts — wait a minute", http.StatusTooManyRequests)
+		http.Error(w, "too many sign-in attempts, wait a minute", http.StatusTooManyRequests)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))

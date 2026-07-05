@@ -78,7 +78,7 @@ func main() {
 		log.Printf("tor: outbound connections routed through SOCKS5 %s", cfg.Tor.Socks5)
 	}
 	if len(cfg.ResolvedMembers()) == 0 {
-		log.Printf("WARNING: no [[members]] configured — every read will be rejected " +
+		log.Printf("WARNING: no [[members]] configured; every read will be rejected " +
 			"as unauthorized. Add at least your own npub to config.")
 	}
 
@@ -181,7 +181,7 @@ func main() {
 		if acc.Allows(pk) {
 			log.Printf("auth: member %s connected", pk.Hex()[:8])
 		} else {
-			log.Printf("auth: non-member %s authenticated — reads/writes restricted", pk.Hex()[:8])
+			log.Printf("auth: non-member %s authenticated, reads/writes restricted", pk.Hex()[:8])
 		}
 	}
 
@@ -235,7 +235,7 @@ func main() {
 		if torx.WaitReady(cfg.Tor.Socks5, 120*time.Second) {
 			log.Printf("tor: circuit ready")
 		} else {
-			log.Printf("tor: WARNING no circuit after 120s — resolution may be degraded")
+			log.Printf("tor: WARNING no circuit after 120s, resolution may be degraded")
 		}
 	}
 

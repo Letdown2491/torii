@@ -1,13 +1,13 @@
 # Security Policy
 
-torii is **experimental software** (0.x). It's designed to be run privately — bound
+torii is **experimental software** (0.x). It's designed to be run privately (bound
 to localhost and reached over Tailscale or a Tor hidden service, gated to a trusted
-allowlist via NIP-42 AUTH — and is **not** hardened to be exposed on the open
+allowlist via NIP-42 AUTH) and is **not** hardened to be exposed on the open
 internet. Please deploy it accordingly.
 
 ## Reporting a vulnerability
 
-Please report suspected vulnerabilities **privately** — do not open a public issue.
+Please report suspected vulnerabilities **privately**; do not open a public issue.
 
 Use GitHub's private reporting: **Security → Report a vulnerability** on this
 repository (Security Advisories). Include:
@@ -21,18 +21,18 @@ best-effort project there is no formal SLA, but security reports are prioritized
 
 ## Scope
 
-torii's security model rests on a few properties — issues that break these are
+torii's security model rests on a few properties; issues that break these are
 in scope:
 
-- **Access control** — all reads/writes are gated by NIP-42 AUTH to the configured
+- **Access control**: all reads/writes are gated by NIP-42 AUTH to the configured
   member allowlist. Unauthenticated access to events, counts, or metadata is a bug.
-- **Per-member isolation** — each member is an isolated tenant; one member reading
+- **Per-member isolation**: each member is an isolated tenant; one member reading
   another's feed, inbox, archive, or DMs is a bug.
-- **Blind DM transport** — torii never decrypts NIP-17 DMs and never stores a gift
+- **Blind DM transport**: torii never decrypts NIP-17 DMs and never stores a gift
   wrap addressed to a non-member. Any path that violates this is a bug.
-- **Private posture** — torii never advertises itself and must not appear in a
+- **Private posture**: torii never advertises itself and must not appear in a
   member's published relay lists.
-- **SSRF / resource abuse** — a member-supplied relay list should not be able to
+- **SSRF / resource abuse**: a member-supplied relay list should not be able to
   aim torii's outbound connections at internal hosts, nor turn it into a spam
   amplifier.
 
@@ -40,6 +40,6 @@ in scope:
 
 - Exposing torii directly on the public internet (unsupported deployment).
 - Attacks that require a **trusted member's** cooperation beyond the isolation and
-  anti-abuse guarantees above — members are, by definition, trusted.
+  anti-abuse guarantees above; members are, by definition, trusted.
 - Vulnerabilities in upstream dependencies (report those upstream), though we're
   glad to hear about them.

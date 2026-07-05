@@ -168,7 +168,7 @@ func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nos
 	if used <= globalBytes {
 		return
 	}
-	g.log.Printf("gc: WARNING disk usage %d MiB exceeds cap %d MiB — emergency pruning oldest regular events "+
+	g.log.Printf("gc: WARNING disk usage %d MiB exceeds cap %d MiB, emergency pruning oldest regular events "+
 		"(members' own events are exempt; consider shortening retention windows)", used>>20, globalBytes>>20)
 	// Prune everything older than half the largest window across all regular kinds.
 	// floor=0: the emergency cutoff is deeper than the per-kind ones, so scan full.

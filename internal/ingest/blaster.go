@@ -84,7 +84,7 @@ func (e *Engine) blast(evt nostr.Event) {
 
 	relays := e.blastTargets(ctx, evt)
 	if len(relays) == 0 {
-		e.log.Printf("outbox: no relays for %s — not blasting %s (kind %d)",
+		e.log.Printf("outbox: no relays for %s, not blasting %s (kind %d)",
 			evt.PubKey.Hex()[:8], evt.ID.Hex()[:8], evt.Kind)
 		return
 	}

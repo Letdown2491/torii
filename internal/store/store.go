@@ -143,7 +143,7 @@ func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after
 	// Instead we poll for a quiet moment and, if the store stays busy, defer
 	// compaction to the next cycle — readers keep flowing the whole time.
 	if !h.tryLockUntil(compactLockWait) {
-		logger.Printf("store: compaction deferred — store busy (will retry next cycle)")
+		logger.Printf("store: compaction deferred: store busy (will retry next cycle)")
 		return false, 0, 0
 	}
 	defer h.mu.Unlock()

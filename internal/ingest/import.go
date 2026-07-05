@@ -191,7 +191,7 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 		j.cursors[i] = j.now
 	}
 	if len(targets) == 0 {
-		j.err = "no relays found — add an extra relay"
+		j.err = "no relays found; add an extra relay"
 	}
 	j.mu.Unlock()
 	if len(targets) == 0 {

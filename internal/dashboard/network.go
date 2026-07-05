@@ -34,11 +34,11 @@ func (s *Server) handleNetwork(w http.ResponseWriter, r *http.Request) {
 		}
 		bind := strings.TrimSpace(body.Bind)
 		if !validBind(bind) {
-			http.Error(w, "invalid bind address — use 127.0.0.1, 0.0.0.0, or an IP", http.StatusBadRequest)
+			http.Error(w, "invalid bind address; use 127.0.0.1, 0.0.0.0, or an IP", http.StatusBadRequest)
 			return
 		}
 		if envFile == "" {
-			http.Error(w, "this deployment doesn't manage the bind here — set listen_addr in config and restart", http.StatusBadRequest)
+			http.Error(w, "this deployment doesn't manage the bind here; set listen_addr in config and restart", http.StatusBadRequest)
 			return
 		}
 		if err := setEnvVar(envFile, "TORII_BIND", bind); err != nil {

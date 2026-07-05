@@ -1,4 +1,4 @@
-# torii — private outbox aggregator relay
+# torii: private outbox aggregator relay
 # Copy to config.toml and edit. Run: torii -config config.toml
 
 # Bind address. Private by default (localhost only). Expose to your other
@@ -49,7 +49,7 @@ gc_interval_minutes = 60
 global_max_gb = 10
 
 # Default tiers (override by redefining these). Addressable kinds listed here are
-# informational — they're never age-pruned regardless.
+# informational, they're never age-pruned regardless.
 [[retention.tiers]]
 days = 30
 kinds = [1, 6, 16, 1111]           # notes, reposts, comments

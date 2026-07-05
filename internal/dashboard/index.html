@@ -269,7 +269,7 @@
     <div class="ident" id="ident" hidden>
       <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
       <div class="idmenu" id="idmenu" hidden>
-        <div class="idhead"><b id="idname">—</b><span class="idnpub" id="idnpub"></span></div>
+        <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span></div>
         <button class="idopt" id="opt_logout">Log out</button>
       </div>
     </div>
@@ -298,7 +298,7 @@
   <div id="ownerctl" hidden>
   <h3 class="paneh">Controls <span class="sub">manual ingestion &amp; maintenance</span></h3>
   <div class="controls">
-    <button class="act" data-act="backfill" title="Fetch older history from each relay, filling in past the live window — makes the feed deeper."><span class="g">↻</span> Backfill now</button>
+    <button class="act" data-act="backfill" title="Fetch older history from each relay, filling in past the live window, makes the feed deeper."><span class="g">↻</span> Backfill now</button>
     <button class="act" data-act="reconcile" title="Run a NIP-77 negentropy sync against capable relays to efficiently pull any events you're missing."><span class="g">⇄</span> Negentropy reconcile</button>
     <button class="act" data-act="resolve" title="Re-read your follows' kind:3/kind:10002 and rebuild the relay routing table (picks up new follows / relay changes)."><span class="g">⟳</span> Re-resolve follow graph</button>
     <button class="act" data-act="prune" title="Run retention now: delete events older than their kind's window and enforce the size cap."><span class="g">⌫</span> Prune now</button>
@@ -342,7 +342,7 @@
 
   <section class="toppane" id="pane-outbox" hidden>
     <div class="block">
-      <h3 class="paneh">Archive <span class="sub">your events — kept until you delete them</span></h3>
+      <h3 class="paneh">Archive <span class="sub">your events, kept until you delete them</span></h3>
       <div class="evtools">
         <input class="field evq" id="outbox-q" placeholder="search…" autocomplete="off">
         <select class="field evsort" id="outbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
@@ -350,10 +350,10 @@
       <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
       <details class="importbar">
         <summary>Import your history</summary>
-        <p class="cap">Pull your own past events and encrypted DMs into torii — from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
+        <p class="cap">Pull your own past events and encrypted DMs into torii, from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
         <div class="importrow">
           <label class="implab">since <input type="date" class="field" id="import-since"></label>
-          <input class="field" id="import-relays" placeholder="extra relays — optional, comma or space separated">
+          <input class="field" id="import-relays" placeholder="extra relays, optional, comma or space separated">
           <button class="btn p" id="import-btn">Start import</button>
         </div>
       </details>
@@ -372,7 +372,7 @@
     <div class="setpanes">
       <section class="setpane" data-pane="relays">
         <h3 class="paneh">Your relays <span class="sub">NIP-65 · your inbox &amp; outbox</span></h3>
-        <p class="cap"><b>Outbox</b> (write) — where torii publishes your notes and where your followers read you. <b>Inbox</b> (read) — where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
+        <p class="cap"><b>Outbox</b> (write), where torii publishes your notes and where your followers read you. <b>Inbox</b> (read), where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
         <div class="relayhead"><span class="rurl">relay</span><span class="rcol">outbox</span><span class="rcol">inbox</span><span class="rsp"></span></div>
         <div id="relaylist"></div>
         <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
@@ -412,14 +412,14 @@
           <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
           <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
           <div class="row2">
-            <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval — restart to apply"></div>
+            <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval, restart to apply"></div>
             <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
             <div><span class="lab">backfill page size</span><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
             <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
-            <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval — restart to apply"></div>
+            <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval, restart to apply"></div>
             <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
             <div><span class="lab">default retention (days)</span><input class="field" id="adv_default" title="window for regular kinds not in a tier"></div>
-            <div><span class="lab">GC interval (min)</span><input class="field" id="adv_gc" title="prune job interval — restart to apply"></div>
+            <div><span class="lab">GC interval (min)</span><input class="field" id="adv_gc" title="prune job interval, restart to apply"></div>
           </div>
         </details>
         <div class="panefoot"><span class="savenote" id="savenote"></span><button class="btn p" id="save">Save &amp; apply</button></div>
@@ -428,7 +428,7 @@
         <h3 class="paneh">Network &amp; access</h3>
         <div class="sect"><div class="st">network access <span class="hint">who can reach torii</span></div>
           <div class="netmodes" id="netmodes">
-            <label class="netmode"><input type="radio" name="bind" value="127.0.0.1"> <b>Localhost only</b><span>this machine — safest</span></label>
+            <label class="netmode"><input type="radio" name="bind" value="127.0.0.1"> <b>Localhost only</b><span>this machine, safest</span></label>
             <label class="netmode"><input type="radio" name="bind" value="0.0.0.0"> <b>LAN</b><span>any device on your network (ws://&lt;this-ip&gt;:3334)</span></label>
             <label class="netmode"><input type="radio" name="bind" value="custom"> <b>Specific IP</b><span>e.g. a Tailscale address</span></label>
           </div>
@@ -438,7 +438,7 @@
         </div>
         <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
           <span class="lab">relay owner (full control)</span>
-          <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">—</div>
+          <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">-</div>
           <p class="hint" style="line-height:1.5">The owner is the first member added. Other members can sign in but see this dashboard read-only. Change the owner by setting <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
           <button class="btn" id="signout">Sign out</button>
         </div>
@@ -461,7 +461,7 @@ const host=u=>(u||'').replace(/^wss?:\/\//,'');
 // center-truncate long strings (e.g. onion URLs): keep the head and the tail
 const midTrunc=(s,max)=>{ s=String(s||''); if(s.length<=max)return s; const keep=max-1,h=Math.ceil(keep/2); return s.slice(0,h)+'…'+s.slice(s.length-(keep-h)); };
 // Escape server-supplied strings (relay URLs, pubkeys) before they go into
-// innerHTML — relay URLs come from followed authors' kind:10002 and are untrusted.
+// innerHTML, relay URLs come from followed authors' kind:10002 and are untrusted.
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let lastD=null,lastSync=0,sortKey='events',sortDir=-1,role='none',pollTimer=null;
@@ -505,7 +505,7 @@ setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-
 document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
 function renderSpark(d){
   // Ingestion is bursty (quiet, then a spike when a generation resolves), so bars
-  // read more honestly than a line — and one tall bar looks intentional, not broken.
+  // read more honestly than a line, and one tall bar looks intentional, not broken.
   const s=d.series&&d.series.length?d.series:[0];
   const mx=Math.max(1,...s),now=s[s.length-1]||0,peak=Math.max(0,...s);
   document.querySelectorAll('.ingnow-v').forEach(el=>el.textContent=fmt(now));
@@ -523,11 +523,11 @@ function renderSpark(d){
 // ---- overview pane ----
 function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
-  const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'—';
+  const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'-';
   const cells = d.scoped
     ? [['following',fmt(d.following),true,'accounts you follow'],['your notes',fmt(d.notes),false,'events you have authored, stored here'],['your inbox',fmt(d.inbox),false,'replies, mentions, reactions and zaps addressed to you']]
     : [['events stored',fmt(d.stored),true,'total events in the local store'],['authors',fmt(d.authors),false,'distinct authors across your aggregated feed'],
-       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'—',false,'share of source relays currently delivering events'],
+       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,'share of source relays currently delivering events'],
        ['negentropy',neg,false,'relays that speak negentropy (NIP-77) set-reconciliation / relays checked'],
        ['db size',bytes(d.dbBytes),false,'on-disk size of the event store']];
   $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"${t?` title="${esc(t)}"`:''}><div class="v">${v}</div><div class="l lbl">${l}</div></div>`).join('');
@@ -542,7 +542,7 @@ async function fetchNip11(){
   const rows=[
     {k:'name',v:n.name||'torii'},
     {k:'about',v:n.description||''},
-    {k:'pubkey',v:'—',id:'n11pubkey',mono:true,keep:true},
+    {k:'pubkey',v:'-',id:'n11pubkey',mono:true,keep:true},
     {k:'software',v:n.software||'torii',mono:true,keep:true},
     {k:'version',v:n.version||'',mono:true,keep:true},
     {k:'nips',v:(n.supported_nips||[]).join(', '),mono:true},
@@ -557,8 +557,8 @@ function renderTable(d){
   live.sort((a,b)=>{ if(sortKey==='url')return sortDir*host(a.url).localeCompare(host(b.url)); return sortDir*((a[sortKey]||0)-(b[sortKey]||0)); });
   document.querySelectorAll('th[data-sort]').forEach(th=>{ const ar=th.querySelector('.ar'); if(ar)ar.remove(); if(th.dataset.sort===sortKey)th.insertAdjacentHTML('beforeend',`<span class="ar">${sortDir<0?'▼':'▲'}</span>`); });
   $('relaycount').textContent=d.dead?`${fmt(d.dead)} dead relays hidden`:'';
-  const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'—';
-  $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'—')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
+  const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'-';
+  $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
 const KNAME={0:'profiles',1:'notes',3:'follows',6:'reposts',16:'reposts',20:'pictures',21:'video',22:'video',34235:'video',34236:'video',1111:'comments',9802:'highlights',1337:'code',10002:'relay lists',30023:'articles',30818:'wiki',30402:'classifieds',7:'reactions',9735:'zaps',1059:'DMs',10050:'DM relays'};
@@ -669,14 +669,14 @@ $('adv_neg').onclick=()=>flip($('adv_neg'));
 $('adv_dead').onclick=()=>flip($('adv_dead'));
 
 // ---- relays tab (NIP-65 editor) ----
-function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox — torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox — people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
+function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox: torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox: people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
 function dmRelayRow(url){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><button class="rrm" title="remove">✕</button></div>`;}
 TABLOADERS.relays=async function(){
   let list; try{ const r=await fetch('/api/relays'); if(!r.ok){ if(r.status===401)showLogin(); return; } list=await r.json(); }catch(e){ return; }
-  $('relaylist').innerHTML=(list&&list.length)?list.map(r=>relayRow(r.url,r.read,r.write)).join(''):'<p class="hint">No relays yet — add your first below.</p>';
+  $('relaylist').innerHTML=(list&&list.length)?list.map(r=>relayRow(r.url,r.read,r.write)).join(''):'<p class="hint">No relays yet, add your first below.</p>';
   $('relaynote').textContent='';
   let dm; try{ dm=await (await fetch('/api/dmrelays')).json(); }catch(e){ dm=[]; }
-  $('dmrelaylist').innerHTML=(dm&&dm.length)?dm.map(u=>dmRelayRow(u)).join(''):'<p class="hint">No DM relays yet — add one to receive NIP-17 DMs.</p>';
+  $('dmrelaylist').innerHTML=(dm&&dm.length)?dm.map(u=>dmRelayRow(u)).join(''):'<p class="hint">No DM relays yet, add one to receive NIP-17 DMs.</p>';
   $('dmrelaynote').textContent='';
 };
 function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^wss?:\/\//.test(u))u='wss://'+u; return u.replace(/\/+$/,''); }
@@ -741,11 +741,11 @@ function evCard(m,view){
   const hasDetail=m.delivery&&m.delivery.length;
   const deliv=m.delivered
     ?(hasDetail
-      ?`<button class="idel" data-blast="${esc(m.id)}" title="delivery — click for per-relay detail">↑ ${esc(m.delivered)}</button>`
+      ?`<button class="idel" data-blast="${esc(m.id)}" title="delivery: click for per-relay detail">↑ ${esc(m.delivered)}</button>`
       :`<span class="idel" title="relays that accepted">↑ ${esc(m.delivered)}</span>`)
     :'';
   const act=view==='outbox'
-    ?`<button class="evx" data-del="${esc(m.id)}" title="delete — signs a NIP-09 deletion to your relays">✕</button>`
+    ?`<button class="evx" data-del="${esc(m.id)}" title="delete: signs a NIP-09 deletion to your relays">✕</button>`
     :`<button class="evx" data-dismiss="${esc(m.id)}" title="remove from your inbox">✕</button>`;
   const detail=hasDetail
     ?`<div class="bdetail" id="bd-${esc(m.id)}" hidden>${m.delivery.map(r=>`<div class="brow"><span class="bok ${r.ok?'y':'n'}">${r.ok?'✓':'✗'}</span><span class="burl" title="${esc(r.url)}">${esc(r.url)}</span></div>`).join('')}</div>`
@@ -790,7 +790,7 @@ function renderImport(p){
     const fill=s.querySelector('.impfill'), text=s.querySelector('.imptext');
     if(!indet) fill.style.width = p.running ? (p.percent>=0?p.percent+'%':'0') : '100%';
     text.textContent = p.running
-      ? `importing — ${fmt(p.pulled)} events`+(p.percent>=0?`, ${p.percent}%`:'')+` · ${p.done}/${p.relays} relays`+(p.oldest?` · reached ${dateShort(p.oldest)}`:'')
+      ? `importing… ${fmt(p.pulled)} events`+(p.percent>=0?`, ${p.percent}%`:'')+` · ${p.done}/${p.relays} relays`+(p.oldest?` · reached ${dateShort(p.oldest)}`:'')
       : (p.error||`imported ${fmt(p.pulled)} events`);
   });
 }
@@ -838,7 +838,7 @@ async function loadNetwork(){
   $('bind_custom').value = n.mode==='custom' ? n.bind : '';
   $('netnote').textContent = n.canApply
     ? 'Changing this rewrites .env; run `docker compose up -d` on the host to apply.'
-    : 'Read-only here — set listen_addr in config.toml and restart to change the bind.';
+    : 'Read-only here, set listen_addr in config.toml and restart to change the bind.';
   $('netsave').disabled = !n.canApply;
 }
 document.querySelectorAll('input[name=bind]').forEach(r=>r.addEventListener('change',()=>{

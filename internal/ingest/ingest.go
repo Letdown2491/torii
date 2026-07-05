@@ -338,7 +338,7 @@ func (e *Engine) warmup(ctx context.Context) {
 		if e.RelayCount() >= 10 {
 			break // routing looks healthy
 		}
-		e.log.Printf("ingest: routing still thin (%d relays) — re-resolving", e.RelayCount())
+		e.log.Printf("ingest: routing still thin (%d relays), re-resolving", e.RelayCount())
 		e.startStream(ctx, e.resolveAuthors(ctx), false)
 	}
 	e.TriggerBackfill()

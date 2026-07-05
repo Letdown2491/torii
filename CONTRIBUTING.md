@@ -1,6 +1,6 @@
 # Contributing to torii
 
-Thanks for your interest. torii is a small, deliberately thin codebase — a private
+Thanks for your interest. torii is a small, deliberately thin codebase, a private
 outbox-model nostr relay. Contributions are welcome; this doc covers how to build,
 test, and propose changes.
 
@@ -45,7 +45,7 @@ websockets at the same URL.
 ## Proposing changes
 
 For anything beyond a small fix, open an issue first to discuss the approach.
-Security issues should **not** be filed as public issues — see
+Security issues should **not** be filed as public issues, see
 [SECURITY.md](SECURITY.md).
 
 ## Versioning

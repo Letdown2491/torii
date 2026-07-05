@@ -4,24 +4,24 @@ A private, outbox-model nostr relay for you and a trusted group. Point your
 client at **one** relay and torii runs both directions of the outbox model on
 your behalf:
 
-- **Feed in** — ingests everyone you follow (from their NIP-65 write relays) into
+- **Feed in**: ingests everyone you follow (from their NIP-65 write relays) into
   a local store: one complete, fresh, deduplicated feed, no per-follow fan-out.
-- **Notes out** — re-publishes your signed events to your own write relays and
-  routes replies/mentions to the tagged recipients' read relays. Keyless — torii
+- **Notes out**: re-publishes your signed events to your own write relays and
+  routes replies/mentions to the tagged recipients' read relays. Keyless: torii
   never holds your key.
-- **Inbox** — collects the replies and mentions addressed to you from your read
+- **Inbox**: collects the replies and mentions addressed to you from your read
   relays, privately.
-- **Archive** — keeps your own events indefinitely (import your history; nothing
+- **Archive**: keeps your own events indefinitely (import your history; nothing
   of yours is auto-pruned) while everyone else's stays age-bounded.
 
-Each member is an isolated tenant — nobody sees another's feed, inbox, or archive.
+Each member is an isolated tenant; nobody sees another's feed, inbox, or archive.
 Not a public relay: reads and writes are gated to a trusted set of npubs via
 NIP-42 AUTH, and torii never advertises itself or appears in your public relay list.
 
 > ⚠️ **Status: experimental (0.x).** torii is usable and under active development,
 > but expect rough edges and breaking changes, and treat it as "for testing" until
-> `1.0.0`. It is designed to run **privately** — bound to localhost and reached over
-> Tailscale or a Tor hidden service — and is **not** hardened for direct exposure on
+> `1.0.0`. It is designed to run **privately** (bound to localhost and reached over
+> Tailscale or a Tor hidden service) and is **not** hardened for direct exposure on
 > the open internet. See [SECURITY.md](SECURITY.md).
 
 ## Stack
@@ -34,7 +34,7 @@ NIP-42 AUTH, and torii never advertises itself or appears in your public relay l
 ## Run with Docker (recommended)
 
 Brings up torii plus a Tor sidecar that provides both an outbound SOCKS5 proxy
-and an inbound `.onion` hidden service — no manual Tor setup.
+and an inbound `.onion` hidden service, no manual Tor setup.
 
 ```sh
 # create your config + env from the templates, then add your npub as a member:
@@ -49,11 +49,11 @@ docker compose exec tor cat /var/lib/tor/torii/hostname
 # dashboard (localhost): http://127.0.0.1:3334/
 ```
 
-(`config.docker.toml` and `.env` are gitignored — they're your live, editable
+(`config.docker.toml` and `.env` are gitignored, they're your live, editable
 config; the `.example` files are the checked-in templates.)
 
 The dashboard and local clients reach it on `127.0.0.1:3334`; anyone you trust
-reaches it over the `.onion`. Add its URL to your client (e.g. Satori) — it's a
+reaches it over the `.onion`. Add its URL to your client (e.g. Satori), it's a
 plain nostr relay.
 
 ## Run from source
@@ -77,21 +77,21 @@ service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
 
 ## Dashboard
 
-Served at the relay URL in a browser (`http://127.0.0.1:3334/`) — nostr clients
+Served at the relay URL in a browser (`http://127.0.0.1:3334/`); nostr clients
 get NIP-11 + websockets there, browsers get the dashboard. Sign in with your
 nostr key (NIP-07); the owner sees everything, other members get a view scoped to
 only their own data.
 
-- **Overview** — relay identity, addresses, and at-a-glance stats (yours, or the
+- **Overview**: relay identity, addresses, and at-a-glance stats (yours, or the
   relay aggregate for the owner).
-- **Inbox** — replies and mentions collected for you (searchable, paged); remove
+- **Inbox**: replies and mentions collected for you (searchable, paged); remove
   items you don't want to see.
-- **Outbox** — your event archive (searchable, paged) with per-event delivery
+- **Outbox**: your event archive (searchable, paged) with per-event delivery
   status. Import your history here, and delete your own events (signed NIP-09,
   propagated to your write relays).
-- **Sources** *(owner)* — the source-relay fleet, kind breakdown, and manual
+- **Sources** *(owner)*: the source-relay fleet, kind breakdown, and manual
   controls (backfill / reconcile / re-resolve / prune).
-- **Settings** *(owner)* — NIP-65 relay list, aggregation config, retention, Tor,
+- **Settings** *(owner)*: NIP-65 relay list, aggregation config, retention, Tor,
   and network access; changes apply live (hot-reload).
 
 ## NIP compliance
@@ -103,7 +103,7 @@ everything else type-agnostically.
   NIP-11, NIP-42 (auth), NIP-09 (author-only deletes), NIP-40 (expiration),
   NIP-45 (count), NIP-70 (protected), NIP-77 (negentropy).
 - **Consume for routing/discovery (not served/advertised):** NIP-65 (relay
-  lists), NIP-02 (follows), NIP-66 (relay-liveness monitors — used to *find*
+  lists), NIP-02 (follows), NIP-66 (relay-liveness monitors, used to *find*
   productive sources; torii never announces itself).
 - **Admin:** NIP-86 management API.
 - **Store type-agnostically:** every content kind (notes, comments, articles,
@@ -116,27 +116,27 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 
 | Phase | Delivers |
 |------:|----------|
-| **0** | Scaffold, config, khatru + LMDB serving NIP-11 — **done ✓** |
-| **1** | NIP-42 AUTH + trusted-group allowlist — **done ✓** |
-| **2** | Follow-graph resolver + relay-grouped live ingestion + replace-aware dedup — **done ✓** |
-| **3** | Backfill (until-cursor) + kind-tiered retention/GC — **done ✓** |
-| **4** | Relay profiler + seen-relays + operational dashboard — **done ✓** |
-| **5** | Negentropy (NIP-77): serve to clients + gap-fill from sources — **done ✓** |
-| **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops — **done ✓** |
-| **7** | Dashboard redesign + live data/sparkline + controls + settings — **done ✓** |
-| **7b** | NIP-86 management API + settings hot-reload — **done ✓** |
-| **8** | Outbox proxy — re-publish your signed notes to your NIP-65 write relays + route replies to the recipients' inbox relays — **done ✓** |
-| **9** | Inbox aggregation — collect your mentions from your read relays (private, backfilled) — **done ✓** |
-| **10** | Per-member read isolation — each member an isolated tenant (feed / inbox / archive) — **done ✓** |
-| **11** | Personal archive — member events kept indefinitely + on-demand history import — **done ✓** |
-| **12** | Delete — signed NIP-09 for your own events + local inbox remove — **done ✓** |
-| **13** | NIP-17/59 encrypted DM zone — blind transport (collect + route gift wraps), kind:10050 management, DM history import — **done ✓** |
+| **0** | Scaffold, config, khatru + LMDB serving NIP-11 · **done ✓** |
+| **1** | NIP-42 AUTH + trusted-group allowlist · **done ✓** |
+| **2** | Follow-graph resolver + relay-grouped live ingestion + replace-aware dedup · **done ✓** |
+| **3** | Backfill (until-cursor) + kind-tiered retention/GC · **done ✓** |
+| **4** | Relay profiler + seen-relays + operational dashboard · **done ✓** |
+| **5** | Negentropy (NIP-77): serve to clients + gap-fill from sources · **done ✓** |
+| **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops · **done ✓** |
+| **7** | Dashboard redesign + live data/sparkline + controls + settings · **done ✓** |
+| **7b** | NIP-86 management API + settings hot-reload · **done ✓** |
+| **8** | Outbox proxy, re-publish your signed notes to your NIP-65 write relays + route replies to the recipients' inbox relays · **done ✓** |
+| **9** | Inbox aggregation, collect your mentions from your read relays (private, backfilled) · **done ✓** |
+| **10** | Per-member read isolation, each member an isolated tenant (feed / inbox / archive) · **done ✓** |
+| **11** | Personal archive, member events kept indefinitely + on-demand history import · **done ✓** |
+| **12** | Delete, signed NIP-09 for your own events + local inbox remove · **done ✓** |
+| **13** | NIP-17/59 encrypted DM zone, blind transport (collect + route gift wraps), kind:10050 management, DM history import · **done ✓** |
 | 14 | *(optional)* Web-of-Trust ingestion / inbox filtering |
-| — | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
+|  | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
 
 ## Contributing & license
 
-Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for build/test/PR
+Contributions welcome, see [CONTRIBUTING.md](CONTRIBUTING.md) for build/test/PR
 guidance, and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
 Licensed under the [MIT License](LICENSE).

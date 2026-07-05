@@ -151,7 +151,7 @@ func (e *Engine) blastDM(who nostr.PubKey, evt nostr.Event) {
 
 	relays := e.dmBlastTargets(ctx, evt)
 	if len(relays) == 0 {
-		e.log.Printf("dm: no DM relays for gift wrap %s — not routed", evt.ID.Hex()[:8])
+		e.log.Printf("dm: no DM relays for gift wrap %s, not routed", evt.ID.Hex()[:8])
 		return
 	}
 	ok, failed := e.publishAll(ctx, relays, evt)

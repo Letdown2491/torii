@@ -221,7 +221,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	var negGained int64
 	rows := make([]relayRow, 0)
 	for _, st := range s.eng.Profiler().Snapshot() {
-		ago := "—"
+		ago := "-"
 		if !st.LastEventAt.IsZero() {
 			ago = shortDur(time.Since(st.LastEventAt))
 		}
@@ -431,7 +431,7 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	// Apply live by re-loading the file into the running subsystems.
 	if s.reload != nil {
 		if err := s.reload(); err != nil {
-			writeJSON(w, map[string]string{"status": "saved", "note": "saved, but live-apply failed (" + err.Error() + ") — restart to apply"})
+			writeJSON(w, map[string]string{"status": "saved", "note": "saved, but live-apply failed (" + err.Error() + "); restart to apply"})
 			return
 		}
 	}
