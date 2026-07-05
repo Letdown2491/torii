@@ -710,7 +710,7 @@ async function evFetch(view,more){
   if(more&&st.done) return;
   const before=more?st.next:0;
   if(!more){ st.items=[]; st.next=0; st.done=false; }
-  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=100`)).json(); }catch(e){ return; }
+  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=25`)).json(); }catch(e){ return; }
   st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
   evRender(view);
 }
