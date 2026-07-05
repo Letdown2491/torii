@@ -95,7 +95,7 @@ func main() {
 	eventsDir := filepath.Join(cfg.DataDir, "events")
 	eng := ingest.New(cfg, rl, db, cfg.DataDir, log.Default())
 	gc := retention.New(db, eventsDir,
-		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), log.Default())
+		cfg.RetentionWindows(), cfg.MaxRetentionDays(), cfg.GlobalMaxBytes(), cfg.AllowedReaders(), log.Default())
 
 	// Outbox blaster: re-publish a member's own signed events to their NIP-65
 	// write relays. We hook OnEvent (the write gate) rather than OnEventSaved so
@@ -163,6 +163,7 @@ func main() {
 		}
 		acc.Set(nc.AllowedReaders())
 		gc.SetPolicy(nc.RetentionWindows(), nc.MaxRetentionDays(), nc.GlobalMaxBytes())
+		gc.SetMembers(nc.AllowedReaders())
 		eng.Reload(nc)
 		dash.SetConfig(nc)
 		if nc.Tor.Enabled && !torx.Active() {

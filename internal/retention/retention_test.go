@@ -47,7 +47,7 @@ func TestAgePruneRegularKeepsAddressable(t *testing.T) {
 		t.Fatalf("replace: %v", err)
 	}
 
-	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365, 0, log.New(io.Discard, "", 0))
+	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365, 0, nil, log.New(io.Discard, "", 0))
 	gc.Once(context.Background())
 
 	count := func(kind nostr.Kind) int {
@@ -63,5 +63,48 @@ func TestAgePruneRegularKeepsAddressable(t *testing.T) {
 	}
 	if got := count(30023); got != 1 {
 		t.Fatalf("kind:30023 after GC = %d, want 1 (addressable must never be age-pruned)", got)
+	}
+}
+
+func TestExemptsMemberOwnEvents(t *testing.T) {
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("lmdb init: %v", err)
+	}
+	defer db.Close()
+
+	member, stranger := nostr.Generate(), nostr.Generate()
+	now := time.Now()
+	mk := func(sk nostr.SecretKey, ageDays int) nostr.Event {
+		evt := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(now.AddDate(0, 0, -ageDays).Unix()), Content: "x"}
+		if err := evt.Sign(sk); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return evt
+	}
+	// Both old and well past the 30d window.
+	for _, e := range []nostr.Event{mk(member, 100), mk(stranger, 100)} {
+		if err := db.SaveEvent(e); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	}
+
+	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365,
+		0, map[nostr.PubKey]bool{member.Public(): true}, log.New(io.Discard, "", 0))
+	gc.Once(context.Background())
+
+	count := func(pk nostr.PubKey) int {
+		n := 0
+		for range db.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{1}, Authors: []nostr.PubKey{pk}}, 100) {
+			n++
+		}
+		return n
+	}
+	if got := count(member.Public()); got != 1 {
+		t.Fatalf("member's old note after GC = %d, want 1 (own events are exempt)", got)
+	}
+	if got := count(stranger.Public()); got != 0 {
+		t.Fatalf("stranger's old note after GC = %d, want 0 (others are pruned)", got)
 	}
 }
