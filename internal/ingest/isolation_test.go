@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/lmdb"
 	"fiatjaf.com/nostr/sdk"
 	"github.com/FastFilter/xorfilter"
 )
@@ -180,5 +181,61 @@ func TestScopeReadWoTFilter(t *testing.T) {
 		if ev.PubKey == spammer.Public() && ev.Kind == 1 {
 			t.Error("spammer's non-WoT inbox mention leaked through the WoT filter")
 		}
+	}
+}
+
+func TestCountScopedWoT(t *testing.T) {
+	me, friend, trusted := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("lmdb init: %v", err)
+	}
+	defer db.Close()
+
+	e := engineWithMember(t, me.Public())
+	e.store = db
+	e.conf().Ingest.WoTInbox = true
+	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
+		me.Public(): {me.Public(): {}, friend.Public(): {}},
+	}
+	xf, err := xorfilter.Populate([]uint64{sdk.PubKeyToShid(trusted.Public())})
+	if err != nil {
+		t.Fatalf("populate: %v", err)
+	}
+	wf := sdk.WotXorFilter{Items: 1, Xor8: *xf}
+	e.wot = map[nostr.PubKey]sdk.WotXorFilter{me.Public(): wf}
+	var spammer nostr.SecretKey
+	for {
+		if spammer = nostr.Generate(); !wf.Contains(spammer.Public()) {
+			break
+		}
+	}
+
+	mk := func(author nostr.SecretKey, content string) nostr.Event {
+		ev := nostr.Event{Kind: 1, CreatedAt: 1700000000, Content: content, Tags: nostr.Tags{{"p", me.Public().Hex()}}}
+		if err := ev.Sign(author); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return ev
+	}
+	for _, ev := range []nostr.Event{mk(trusted, "t"), mk(friend, "f"), mk(spammer, "s")} {
+		if err := db.SaveEvent(ev); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	}
+
+	// trusted (in WoT) + friend (a follow) count; the spammer does not.
+	inbox := nostr.Filter{Tags: nostr.TagMap{"p": []string{me.Public().Hex()}}, Kinds: inboxKinds}
+	if got := e.countScoped(me.Public(), inbox); got != 2 {
+		t.Fatalf("countScoped = %d, want 2 (spammer excluded, matches the filtered view)", got)
+	}
+	// WoTCount intercepts a self inbox count and returns the same.
+	if c, ok := e.WoTCount(me.Public(), inbox); !ok || c != 2 {
+		t.Fatalf("WoTCount = (%d, %v), want (2, true)", c, ok)
+	}
+	// A non-inbox filter falls through to the raw store count.
+	if _, ok := e.WoTCount(me.Public(), nostr.Filter{Authors: []nostr.PubKey{me.Public()}}); ok {
+		t.Error("WoTCount intercepted a non-inbox filter; should fall through")
 	}
 }

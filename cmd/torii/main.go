@@ -205,6 +205,11 @@ func main() {
 			if !ok || !eng.CountAllowed(who, filter) {
 				return 0, nil
 			}
+			// When the WoT filter is on, a self inbox count must match what REQ
+			// returns (entitlement + WoT), not the raw store total.
+			if c, ok := eng.WoTCount(who, filter); ok {
+				return c, nil
+			}
 			return innerCount(ctx, filter)
 		}
 	}

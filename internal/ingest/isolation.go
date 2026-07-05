@@ -118,6 +118,47 @@ func (e *Engine) CountAllowed(who nostr.PubKey, filter nostr.Filter) bool {
 	return false // unscoped count would span the whole store
 }
 
+// maxCountScan bounds countScoped's enumeration so an accurate count can't scan an
+// unbounded store; a member's inbox is retention-bounded well under this.
+const maxCountScan = 100000
+
+// countScoped counts the events `who` would actually receive for filter: entitled,
+// and (for inbox kinds, when WoT is on) within their web of trust. It enumerates
+// the store because COUNT can't apply these predicates, so it's used only where an
+// accurate, view-consistent count matters more than COUNT's usual cheapness.
+func (e *Engine) countScoped(who nostr.PubKey, filter nostr.Filter) uint32 {
+	e.followMu.RLock()
+	fs := e.follows[who]
+	e.followMu.RUnlock()
+	applyWoT := e.conf().Ingest.WoTInbox
+	wf := e.wotFor(who)
+	var n uint32
+	for evt := range e.store.QueryEvents(filter, maxCountScan) {
+		if !entitled(fs, who, &evt) {
+			continue
+		}
+		if applyWoT && isInboxKind(evt.Kind) && wotHidden(who, evt.PubKey, fs, wf) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// WoTCount returns an entitlement+WoT-accurate count for a self-scoped inbox count
+// (#p == who) when the WoT filter is on, matching what a REQ would actually return;
+// ok is false to fall through to the raw (cheaper) store count in every other case.
+func (e *Engine) WoTCount(who nostr.PubKey, filter nostr.Filter) (uint32, bool) {
+	if !e.conf().Ingest.WoTInbox {
+		return 0, false
+	}
+	ps := filter.Tags["p"]
+	if len(ps) != 1 || ps[0] != who.Hex() {
+		return 0, false // not a self inbox count; the store count is correct
+	}
+	return e.countScoped(who, filter), true
+}
+
 // MemberStats is a member's personal, isolation-scoped view for the dashboard:
 // only their own numbers, never the trusted group's aggregate.
 type MemberStats struct {
@@ -151,8 +192,18 @@ func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
 		following-- // the set includes the member themselves
 	}
 	notes, _ := e.store.CountEvents(nostr.Filter{Authors: []nostr.PubKey{member}})
-	inbox, _ := e.store.CountEvents(nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}})
-	s := MemberStats{Following: following, Notes: int64(notes), Inbox: int64(inbox)}
+	// Count the inbox as the member's view shows it: inbox kinds only, and (when
+	// on) WoT-filtered, so the stat matches the Notifications list rather than
+	// over-counting non-inbox p-tags and filtered spam.
+	inboxFilter := nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}, Kinds: inboxKinds}
+	var inbox int64
+	if e.conf().Ingest.WoTInbox {
+		inbox = int64(e.countScoped(member, inboxFilter))
+	} else {
+		c, _ := e.store.CountEvents(inboxFilter)
+		inbox = int64(c)
+	}
+	s := MemberStats{Following: following, Notes: int64(notes), Inbox: inbox}
 
 	e.memberStatMu.Lock()
 	if e.memberStat == nil {
