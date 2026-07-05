@@ -152,11 +152,35 @@ func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allow, block := s.eng.TrustOverrides(pk)
-	ms := s.eng.MemberStats(pk) // caller's own numbers, so the Trust tab works for the owner too
+	ms := s.eng.MemberStats(pk) // caller's own numbers, so the WoT tab works for the owner too
 	writeJSON(w, map[string]any{
-		"allow": allow, "block": block,
+		"allow": s.withNames(allow), "block": s.withNames(block),
+		"senders": s.eng.FilteredSenders(pk, 60),
 		"wotSize": s.eng.WoTSize(pk), "inbox": ms.Inbox, "inboxTotal": ms.InboxTotal,
 	})
+}
+
+// namedPub is a pubkey with its resolved display name, for the WoT override lists.
+type namedPub struct {
+	Pubkey string `json:"pubkey"`
+	Name   string `json:"name"`
+}
+
+// withNames pairs each hex pubkey with its store-resolved display name so the WoT
+// allow/block lists can show who an entry is instead of a bare key.
+func (s *Server) withNames(hexes []string) []namedPub {
+	out := make([]namedPub, 0, len(hexes))
+	pks := make([]nostr.PubKey, 0, len(hexes))
+	for _, h := range hexes {
+		if pk, err := config.ParsePubKey(h); err == nil {
+			pks = append(pks, pk)
+		}
+	}
+	cards := s.eng.ProfileCards(pks)
+	for _, pk := range pks {
+		out = append(out, namedPub{Pubkey: pk.Hex(), Name: cards[pk].Name})
+	}
+	return out
 }
 
 // handleLists returns the caller's own content-list events (bookmarks, pins,

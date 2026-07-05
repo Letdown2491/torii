@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>torii · dashboard</title>
+<title>Torii</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 34' fill='%23e0533b'><rect x='1' y='3' width='38' height='4.4' rx='1.4'/><rect x='6.5' y='10.5' width='27' height='3.2' rx='1'/><rect x='9.5' y='5' width='4.2' height='27' rx='1'/><rect x='26.3' y='5' width='4.2' height='27' rx='1'/></svg>">
 <style>
   :root{
     --bg:#141210; --panel:#1a1613; --panel-2:#201b17; --line:#2a231e; --hair:#221d19;
@@ -154,6 +155,15 @@
   .mem{display:flex;align-items:center;gap:.6rem;padding:.5rem .6rem;border:1px solid var(--hair);border-radius:8px;margin-bottom:.45rem;font-size:11.5px}
   .mem .id{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
   .mem .rm{margin-left:auto;color:var(--faint);cursor:pointer;background:none;border:none;font-size:14px}
+  .iav{flex:none;width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--sans);font-size:11px;font-weight:600;color:#fff;letter-spacing:.01em}
+  .mname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+  .srow{display:flex;align-items:center;gap:.65rem;padding:.55rem .65rem;border:1px solid var(--hair);border-radius:9px;margin-bottom:.45rem}
+  .srow .sinfo{min-width:0;flex:1}
+  .srow .sname{display:flex;align-items:baseline;gap:.5rem;font-size:12.5px;color:var(--ink);overflow:hidden}
+  .srow .sname b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .srow .scount{flex:none;font-size:11px;color:var(--shu-ink)}
+  .srow .ssample{font-size:11px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:.15rem}
+  .srow .sact{flex:none;display:flex;gap:.35rem}
   .mem .rm:hover{color:var(--shu)}
   .tgl{flex:none;width:34px;height:19px;border-radius:99px;background:var(--panel-2);border:1px solid var(--line);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
   .tgl::after{content:"";position:absolute;top:1.5px;left:1.5px;width:14px;height:14px;border-radius:99px;background:var(--dim);transition:transform .15s,background .15s}
@@ -346,9 +356,8 @@
     <div class="block">
       <h3 class="paneh">Trust <span class="sub">tune your web-of-trust notification filter</span></h3>
       <p class="cap">Notifications are filtered to your web of trust (people you follow, plus their follows). <span id="trust-status"></span> Rescue anyone the graph missed with <b>allow</b>, or silence someone with <b>block</b>. Allow and block take effect only while the web-of-trust filter is on.</p>
-      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Filtered notifications</h4>
-      <div class="evlist" id="trust-filtered"><p class="hint">loading…</p></div>
-      <div class="evfoot"><span class="evcount" id="trust-count"></span><button class="btn" id="trust-more" hidden>Load more</button></div>
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Filtered accounts <span class="sub" style="text-transform:none;letter-spacing:0">busiest first</span></h4>
+      <div id="trust-senders"><p class="hint">loading…</p></div>
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .5rem">Always show</h4>
       <div id="trust-allow"></div>
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.2rem 0 .5rem">Never show</h4>
@@ -879,28 +888,26 @@ function evRender(view){
 function loadInbox(){ evFetch('inbox',false); }
 function loadOutbox(){ evFetch('outbox',false); }
 // ---- trust tab: web-of-trust filter review + allow/block overrides ----
-const TFILT={items:[],next:0,done:false};
 function trustShort(pk){ return pk.slice(0,10)+'…'+pk.slice(-6); }
-function trustReviewCard(m){
-  const who=m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4);
-  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span><span class="iat">${agoShort(m.at)} ago</span><button class="idel" data-trust="allow" data-pk="${esc(m.pubkey)}" title="always show this account">allow</button><button class="evx" data-trust="block" data-pk="${esc(m.pubkey)}" title="never show this account">block</button></div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`;
+// A deterministic identity chip (color + initials) — no avatar fetch, so a list of
+// many accounts stays cheap. Name from the store when we have it, else a short key.
+function idAv(pk,name){
+  const hue=parseInt(pk.slice(0,6),16)%360;
+  const init=(name&&name.trim()?name.trim():pk).slice(0,2).toUpperCase();
+  return `<span class="iav" style="background:hsl(${hue} 46% 40%)">${esc(init)}</span>`;
 }
-function trustRow(pk){
-  return `<div class="mem"><span class="ipk" style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span><button class="rm" data-trust="clear" data-pk="${esc(pk)}" title="remove">✕</button></div>`;
+function idNm(pk,name){ return name&&name.trim()?esc(name):`<span style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span>`; }
+function senderCard(s){
+  const sample=s.sample&&s.sample.trim()?s.sample:kindName(s.kind);
+  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact"><button class="idel" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="evx" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
 }
-async function loadTrustFiltered(more){
-  if(more&&TFILT.done) return;
-  const before=more?TFILT.next:0;
-  if(!more){ TFILT.items=[]; TFILT.next=0; TFILT.done=false; }
-  let d; try{ d=await (await fetch(`/api/events?view=inbox&hidden=1&before=${before}&limit=25`)).json(); }catch(e){ return; }
-  TFILT.items=TFILT.items.concat(d.items||[]); TFILT.next=d.nextBefore||0; TFILT.done=!TFILT.next;
-  $('trust-filtered').innerHTML=TFILT.items.length?TFILT.items.map(trustReviewCard).join(''):'<p class="hint">Nothing filtered right now.</p>';
-  $('trust-count').textContent=TFILT.items.length?TFILT.items.length+' filtered loaded':'';
-  $('trust-more').hidden=TFILT.done;
+function trustRow(o){
+  return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span><button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
 }
 TABLOADERS.trust=async function(){
-  await loadTrustFiltered(false);
-  let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={allow:[],block:[]}; }
+  let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={}; }
+  const senders=ov.senders||[];
+  $('trust-senders').innerHTML=senders.length?senders.map(senderCard).join(''):'<p class="hint">Nothing filtered right now.</p>';
   $('trust-allow').innerHTML=(ov.allow&&ov.allow.length)?ov.allow.map(trustRow).join(''):'<p class="hint">none yet</p>';
   $('trust-block').innerHTML=(ov.block&&ov.block.length)?ov.block.map(trustRow).join(''):'<p class="hint">none yet</p>';
   const flt=(ov.inboxTotal||0)-(ov.inbox||0), parts=[];
@@ -915,7 +922,6 @@ async function setTrust(pk,mode){
   try{ const r=await fetch('/api/trust',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pubkey:pk,mode})}); if(!r.ok){ $('trust-note').textContent=(await r.text())||'failed'; return; } }catch(e){ return; }
   TABLOADERS.trust();
 }
-$('trust-more').onclick=()=>loadTrustFiltered(true);
 $('pane-trust').onclick=(e)=>{ const b=e.target.closest('[data-trust]'); if(b) setTrust(b.dataset.pk,b.dataset.trust); };
 $('trust-allow-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'allow'); $('trust-add').value=''; } };
 $('trust-block-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'block'); $('trust-add').value=''; } };
