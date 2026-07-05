@@ -164,39 +164,52 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 	ctx, cancel := context.WithTimeout(context.Background(), importTimeout)
 	defer cancel()
 
-	// Resolve targets: the member's declared write relays + any (sanitized) extras.
-	set := urlSet{skipHost: e.selfHost()}
-	set.add(e.declaredWriteRelays(ctx, member)...)
-	set.add(sanitizeImportRelays(extra)...)
-	relays := set.out
+	// Build the target list. Two kinds of pull, each a (relay, filter) pair:
+	//   - the member's authored events, from their write relays + sanitized extras
+	//   - the member's NIP-17 DMs (opaque gift wraps), from their kind:10050 relays
+	// So "import your history" claims events *and* DMs in one deep pass.
+	events := nostr.Filter{Authors: []nostr.PubKey{member}} // all kinds — their archive
+	dms := nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}, Kinds: dmKinds}
+
+	var targets []importTarget
+	ws := urlSet{skipHost: e.selfHost()}
+	ws.add(e.declaredWriteRelays(ctx, member)...)
+	ws.add(sanitizeImportRelays(extra)...)
+	for _, u := range ws.out {
+		targets = append(targets, importTarget{url: u, filter: events})
+	}
+	dm := urlSet{skipHost: e.selfHost()}
+	dm.add(e.dmRelays(ctx, member)...)
+	for _, u := range dm.out {
+		targets = append(targets, importTarget{url: u, filter: dms})
+	}
 
 	j.mu.Lock()
-	j.cursors = make([]int64, len(relays))
-	j.dones = make([]bool, len(relays))
+	j.cursors = make([]int64, len(targets))
+	j.dones = make([]bool, len(targets))
 	for i := range j.cursors {
 		j.cursors[i] = j.now
 	}
-	if len(relays) == 0 {
-		j.err = "no write relays found — add an extra relay"
+	if len(targets) == 0 {
+		j.err = "no relays found — add an extra relay"
 	}
 	j.mu.Unlock()
-	if len(relays) == 0 {
+	if len(targets) == 0 {
 		return
 	}
 
 	from := nostr.Now()
 	horizon := nostr.Timestamp(since)
-	base := nostr.Filter{Authors: []nostr.PubKey{member}} // all kinds — it's their archive
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
-	for i, url := range relays {
+	for i, t := range targets {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, u string) {
+		go func(idx int, tg importTarget) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			e.backfillPages(ctx, u, base, from, horizon, importMaxPages, false, &j.pulled,
+			e.backfillPages(ctx, tg.url, tg.filter, from, horizon, importMaxPages, false, &j.pulled,
 				func(cursor nostr.Timestamp) {
 					j.mu.Lock()
 					j.cursors[idx] = int64(cursor)
@@ -205,10 +218,17 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 			j.mu.Lock()
 			j.dones[idx] = true // counts as a full sweep in status(); cursor kept for "oldest reached"
 			j.mu.Unlock()
-		}(i, url)
+		}(i, t)
 	}
 	wg.Wait()
 
-	e.log.Printf("import: pulled %d events for %s from %d relays (since %d)",
-		j.pulled.Load(), member.Hex()[:8], len(relays), since)
+	e.log.Printf("import: pulled %d events+DMs for %s across %d targets (since %d)",
+		j.pulled.Load(), member.Hex()[:8], len(targets), since)
+}
+
+// importTarget is one (relay, filter) pull in an import job — an author-scoped
+// event pull from a write relay, or a #p-scoped DM pull from a kind:10050 relay.
+type importTarget struct {
+	url    string
+	filter nostr.Filter
 }
