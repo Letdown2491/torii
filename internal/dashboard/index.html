@@ -390,6 +390,7 @@
       <button class="settab active" data-tab="relays">Relays</button>
       <button class="settab" data-tab="aggregator">Aggregator</button>
       <button class="settab" data-tab="network">Network</button>
+      <button class="settab" data-tab="advanced">Advanced</button>
     </nav>
     <div class="setpanes">
       <section class="setpane" data-pane="relays">
@@ -428,23 +429,6 @@
         <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
           <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
         </div>
-        <details class="importbar">
-          <summary>Advanced</summary>
-          <p class="cap">Ingestion &amp; retention tuning. Most apply live; interval changes (refresh / reconcile / GC) apply on restart. Leave a field blank to reset it to the default.</p>
-          <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
-          <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
-          <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
-          <div class="row2">
-            <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval, restart to apply"></div>
-            <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
-            <div><span class="lab">backfill page size</span><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
-            <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
-            <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval, restart to apply"></div>
-            <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
-            <div><span class="lab">default retention (days)</span><input class="field" id="adv_default" title="window for regular kinds not in a tier"></div>
-            <div><span class="lab">GC interval (min)</span><input class="field" id="adv_gc" title="prune job interval, restart to apply"></div>
-          </div>
-        </details>
         <div class="panefoot"><span class="savenote" id="savenote"></span><button class="btn p" id="save">Save &amp; apply</button></div>
       </section>
       <section class="setpane" data-pane="network" hidden>
@@ -465,6 +449,24 @@
           <p class="hint" style="line-height:1.5">The owner is the first member added. Other members can sign in but see this dashboard read-only. Change the owner by setting <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
           <button class="btn" id="signout">Sign out</button>
         </div>
+      </section>
+      <section class="setpane" data-pane="advanced" hidden>
+        <h3 class="paneh">Advanced <span class="sub">ingestion &amp; retention tuning</span></h3>
+        <p class="cap">Most apply live; interval changes (refresh / reconcile / GC) apply on restart. Leave a field blank to reset it to the default.</p>
+        <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
+        <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
+        <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
+        <div class="row2">
+          <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval, restart to apply"></div>
+          <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
+          <div><span class="lab">backfill page size</span><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
+          <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
+          <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval, restart to apply"></div>
+          <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
+          <div><span class="lab">default retention (days)</span><input class="field" id="adv_default" title="window for regular kinds not in a tier"></div>
+          <div><span class="lab">GC interval (min)</span><input class="field" id="adv_gc" title="prune job interval, restart to apply"></div>
+        </div>
+        <div class="panefoot"><span class="savenote" id="savenote2"></span><button class="btn p" id="advsave">Save &amp; apply</button></div>
       </section>
     </div>
   </div>
@@ -731,7 +733,9 @@ TABLOADERS.aggregator=async function(){
   $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
   $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
+  $('savenote2').textContent='';
 };
+TABLOADERS.advanced=TABLOADERS.aggregator; // same /api/config fetch populates the advanced fields
 $('adv_neg').onclick=()=>flip($('adv_neg'));
 $('adv_dead').onclick=()=>flip($('adv_dead'));
 $('adv_wot').onclick=()=>flip($('adv_wot'));
@@ -986,7 +990,7 @@ $('kindtoggles').addEventListener('click',e=>{const k=e.target.closest('.kt');if
 // keyboard operability for the custom switch/checkbox spans
 document.addEventListener('keydown',e=>{if((e.key===' '||e.key==='Enter')&&(e.target.classList.contains('tgl')||e.target.classList.contains('kt'))){e.preventDefault();e.target.click();}});
 $('tor_en').onclick=()=>flip($('tor_en'));
-$('save').onclick=async()=>{
+async function saveSettings(){
   const body={
     members:[...document.querySelectorAll('#members .mem')].map(el=>({pubkey:el.dataset.pk,ingest:el.querySelector('.tgl').classList.contains('on')})),
     kinds:[...document.querySelectorAll('#kindtoggles .kt.on')].map(el=>+el.dataset.k),
@@ -1001,11 +1005,14 @@ $('save').onclick=async()=>{
       negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on')
     }
   };
+  const notes=[$('savenote'),$('savenote2')];
+  const say=(txt,ok)=>notes.forEach(n=>{ if(n){ n.textContent=txt; n.style.color=ok?'var(--jade)':'var(--shu-ink)'; } });
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    const j=await r.json(); $('savenote').textContent=r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status));
-    $('savenote').style.color=r.ok?'var(--jade)':'var(--shu-ink)';
-  }catch(e){ $('savenote').textContent='Error saving'; $('savenote').style.color='var(--shu-ink)'; }
-};
+    const j=await r.json(); say(r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status)), r.ok);
+  }catch(e){ say('Error saving', false); }
+}
+$('save').onclick=saveSettings;
+$('advsave').onclick=saveSettings;
 </script>
 </body>
 </html>
