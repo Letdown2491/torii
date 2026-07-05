@@ -255,7 +255,7 @@
       <button class="toptab active" data-top="overview">Overview</button>
       <button class="toptab" data-top="inbox" id="toptab-inbox">Inbox</button>
       <button class="toptab" data-top="outbox" id="toptab-outbox">Outbox</button>
-      <button class="toptab" data-top="activity" id="toptab-activity">Activity</button>
+      <button class="toptab" data-top="sources" id="toptab-sources">Sources</button>
       <button class="toptab" data-top="settings" id="toptab-settings" hidden>Settings</button>
     </nav>
     <div class="ident" id="ident" hidden>
@@ -286,7 +286,7 @@
     </div>
   </section>
 
-  <section class="toppane" id="pane-activity" hidden>
+  <section class="toppane" id="pane-sources" hidden>
   <div id="ownerctl" hidden>
   <h2>Controls</h2>
   <div class="controls">
@@ -558,7 +558,7 @@ function applyIdentity(r,pubkey){
     id.hidden=false;
     $('toptabs').hidden=false;
     $('toptab-settings').hidden = r!=='owner';
-    $('toptab-activity').hidden = r!=='owner';   // operational internals: owner only
+    $('toptab-sources').hidden = r!=='owner';   // operational internals: owner only
     $('import-link').hidden = r!=='owner';       // import form lives in owner-only Settings
     const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
     $('avfb').style.background='hsl('+hue+' 50% 42%)';
