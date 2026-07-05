@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/sdk"
+	"github.com/FastFilter/xorfilter"
 )
 
 func TestEntitled(t *testing.T) {
@@ -122,5 +124,61 @@ func TestScopeReadFiltersAndPassesById(t *testing.T) {
 	}
 	if len(byID) != len(all) {
 		t.Fatalf("by-id query returned %d, want %d (must bypass scoping)", len(byID), len(all))
+	}
+}
+
+func TestScopeReadWoTFilter(t *testing.T) {
+	me, friend, trusted := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	e := engineWithMember(t, me.Public())
+	e.conf().Ingest.WoTInbox = true
+	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{
+		me.Public(): {me.Public(): {}, friend.Public(): {}},
+	}
+	// A web-of-trust filter containing only `trusted`.
+	xf, err := xorfilter.Populate([]uint64{sdk.PubKeyToShid(trusted.Public())})
+	if err != nil {
+		t.Fatalf("populate: %v", err)
+	}
+	wf := sdk.WotXorFilter{Items: 1, Xor8: *xf}
+	e.wot = map[nostr.PubKey]sdk.WotXorFilter{me.Public(): wf}
+	// The XOR filter has false positives; pick a spammer that is a true negative so
+	// the test is deterministic.
+	var spammer nostr.SecretKey
+	for {
+		if spammer = nostr.Generate(); !wf.Contains(spammer.Public()) {
+			break
+		}
+	}
+
+	inbox := func(kind nostr.Kind, author nostr.SecretKey) nostr.Event {
+		return nostr.Event{PubKey: author.Public(), Kind: kind, Tags: nostr.Tags{{"p", me.Public().Hex()}}}
+	}
+	all := []nostr.Event{
+		inbox(1, trusted),    // in WoT: keep
+		inbox(1, spammer),    // outside WoT: drop
+		inbox(1, friend),     // a follow: keep (WoT check bypassed for follows)
+		inbox(1059, spammer), // a DM is not an inbox kind: never WoT-filtered, keep
+	}
+	source := func(_ context.Context, _ nostr.Filter) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			for _, ev := range all {
+				if !yield(ev) {
+					return
+				}
+			}
+		}
+	}
+
+	var got []nostr.Event
+	for ev := range e.ScopeRead(context.Background(), me.Public(), nostr.Filter{Kinds: []nostr.Kind{1, 1059}}, source) {
+		got = append(got, ev)
+	}
+	if len(got) != 3 {
+		t.Fatalf("WoT-scoped query returned %d events, want 3 (spammer's mention filtered)", len(got))
+	}
+	for _, ev := range got {
+		if ev.PubKey == spammer.Public() && ev.Kind == 1 {
+			t.Error("spammer's non-WoT inbox mention leaked through the WoT filter")
+		}
 	}
 }

@@ -54,11 +54,23 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	fs := e.follows[who]
 	e.followMu.RUnlock()
 
+	// Web-of-trust inbox filter (phase 2): when enabled, an inbox item that is in
+	// the store only because it p-tags the member (not authored by a follow or the
+	// member) is served only if its author is in the member's web of trust. Cuts
+	// mention/reaction/zap spam from what clients see, mirroring the dashboard
+	// filter. DMs (kind:1059) are not inbox kinds, so they are never WoT-filtered.
+	applyWoT := e.conf().Ingest.WoTInbox
+
 	return func(yield func(nostr.Event) bool) {
 		n := 0
 		for evt := range query(ctx, q) {
 			if !entitled(fs, who, &evt) {
 				continue
+			}
+			if applyWoT && isInboxKind(evt.Kind) && evt.PubKey != who {
+				if _, follow := fs[evt.PubKey]; !follow && !e.inWoT(who, evt.PubKey) {
+					continue // inbox item from outside the member's web of trust
+				}
 			}
 			if !yield(evt) {
 				return
