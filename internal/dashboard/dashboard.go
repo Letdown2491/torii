@@ -55,9 +55,11 @@ func (s *Server) SetConfig(nc *config.Config) { s.cfg.Store(nc) }
 // SetReload registers the callback that applies persisted settings live.
 func (s *Server) SetReload(fn func() error) { s.reload = fn }
 
-// Register mounts the dashboard on the relay's HTTP mux. The page shell and the
+// Register mounts the dashboard on the given HTTP mux. The page shell and the
 // sign-in endpoints are open; data and admin endpoints are role-gated (members
-// read stats, only the owner controls and edits settings).
+// read stats, only the owner controls and edits settings). /healthz is mounted
+// separately (RegisterHealth) so it can stay on the public relay port even when
+// the dashboard binds to its own private address.
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", s.handleIndex) // shell only; the JS gates on /api/session
 	mux.HandleFunc("/api/login", s.handleLogin)
@@ -75,6 +77,12 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/import", s.require(roleMember, s.handleImport))         // per-member: claim your history
 	mux.HandleFunc("/api/delete", s.require(roleMember, s.handleDelete))         // per-member: NIP-09 delete your own events
 	mux.HandleFunc("/api/inbox/dismiss", s.require(roleMember, s.handleDismiss)) // per-member: hide an inbox item
+}
+
+// RegisterHealth mounts the unauthenticated liveness probe. It's separate from
+// Register so that when the dashboard binds to its own private address, /healthz
+// still lives on the public relay port for container and monitoring checks.
+func (s *Server) RegisterHealth(mux *http.ServeMux) {
 	mux.HandleFunc("/healthz", s.handleHealth)
 }
 

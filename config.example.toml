@@ -112,6 +112,11 @@ max_authors_per_req = 50
 # rejected. Leave owner blank to let the first member become owner, or set it to
 # pin/transfer ownership (npub or 64-char hex).
 # owner = "npub1..."
+# On a public instance, bind the dashboard to its own private address so the
+# relay is public but the login/settings control plane is not. Reach it over
+# SSH/Tailscale; the relay port keeps serving the wire protocol + /healthz.
+# Must differ from listen_addr. Restart to apply.
+# listen_addr = "127.0.0.1:3335"
 # Event kinds to aggregate. Empty = the "content feed" default set (profiles,
 # follows, relay lists, notes, comments, reposts, pictures, videos, highlights,
 # code, articles, wiki, classifieds). Add 7 (reactions) / 9735 (zaps) to opt in.

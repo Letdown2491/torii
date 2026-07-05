@@ -242,7 +242,30 @@ func main() {
 	// NIP-86 relay management API (member allow/ban/list), gated to the owner.
 	wireManagement(rl, *configPath, reload)
 
-	dash.Register(rl.Router())
+	// /healthz always lives on the (public) relay port for container/monitoring
+	// checks. When dashboard.listen_addr is set, the dashboard UI + API bind to
+	// that private address instead of the relay port, so a public relay doesn't
+	// expose the login/settings control plane; otherwise they share the port.
+	dash.RegisterHealth(rl.Router())
+	var dashSrv *http.Server
+	if addr := cfg.Dashboard.ListenAddr; addr != "" {
+		dmux := http.NewServeMux()
+		dash.Register(dmux)
+		dashSrv = &http.Server{
+			Addr:              addr,
+			Handler:           dmux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+		}
+		go func() {
+			log.Printf("dashboard on private listener %s (relay port serves the wire protocol + healthz only)", addr)
+			if err := dashSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("dashboard http server: %v", err)
+			}
+		}()
+	} else {
+		dash.Register(rl.Router())
+	}
 
 	// Tuned for a public-facing edge. ReadHeaderTimeout bounds how long a client
 	// may dribble request headers before the websocket upgrade is hijacked, which
@@ -312,6 +335,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("shutdown: %v", err)
+	}
+	if dashSrv != nil {
+		if err := dashSrv.Shutdown(ctx); err != nil {
+			log.Printf("dashboard shutdown: %v", err)
+		}
 	}
 }
 

@@ -57,6 +57,13 @@ type Config struct {
 // first member exists the dashboard is open so you can bootstrap.
 type Dashboard struct {
 	Owner string `toml:"owner"` // relay owner npub/hex; blank = the first member
+	// ListenAddr binds the dashboard to its own address, keeping the control
+	// plane off the public relay port. Blank (default) serves the dashboard on
+	// the relay port. On a public instance, set this to a private interface
+	// (e.g. "127.0.0.1:3335" reached over SSH/Tailscale) so the relay is public
+	// but the login/settings surface is not. /healthz stays on the relay port
+	// regardless. Restart to apply.
+	ListenAddr string `toml:"listen_addr"`
 }
 
 // RelayInfo populates the NIP-11 document.
@@ -276,6 +283,9 @@ func (c *Config) resolve() error {
 		c.MaxConnsPerIP = 0
 	}
 	clampMax(&c.MaxConnsPerIP, 100000)
+	if c.Dashboard.ListenAddr != "" && c.Dashboard.ListenAddr == c.ListenAddr {
+		return fmt.Errorf("dashboard.listen_addr must differ from listen_addr (%q)", c.ListenAddr)
+	}
 	// Upper bounds: keep runaway values (or a Duration overflow that would panic
 	// NewTicker) out of the tickers and fan-out loops.
 	clampMax(&c.Ingest.RefreshMinutes, 1440)

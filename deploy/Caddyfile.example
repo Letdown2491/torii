@@ -37,10 +37,13 @@ relay.example.com {
 	}
 
 	# ---- optional: keep the dashboard control plane private ----
-	# The relay (websocket + NIP-11) lives at "/" and MUST stay public. The
-	# dashboard's mutating API lives under "/api/*". torii already gates it with
-	# NIP-98 + role, but on a public box you usually want it unreachable from the
-	# open internet entirely. Uncomment and set your admin IP(s)/CIDRs:
+	# Strongest option: don't proxy the dashboard at all. Set dashboard.listen_addr
+	# in config.toml (e.g. 127.0.0.1:3335) so the dashboard binds to a private
+	# address and never touches this public site; reach it over SSH/Tailscale.
+	# /healthz stays on the relay port. If you'd rather keep it on this site, the
+	# relay (websocket + NIP-11) lives at "/" and MUST stay public, while the
+	# dashboard's mutating API lives under "/api/*"; torii already gates it with
+	# NIP-98 + role, but you can also restrict it here to your admin IP(s)/CIDRs:
 	#
 	# @dashboard_api path /api/*
 	# handle @dashboard_api {
