@@ -145,6 +145,7 @@ type Ingest struct {
 	ReconcileHours       int   `toml:"reconcile_hours"`        // negentropy reconcile interval
 	MaxAuthorsPerReq     int   `toml:"max_authors_per_req"`    // split big per-relay author batches so queries aren't capped-thin
 	AvoidDeadRelays      bool  `toml:"avoid_dead_relays"`      // stop routing to relays that have proven to deliver ~nothing
+	WoTInbox             bool  `toml:"wot_inbox"`              // filter the inbox to your web of trust (degree<=2) to cut mention/reaction spam
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds

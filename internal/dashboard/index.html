@@ -334,6 +334,7 @@
       <div class="evtools">
         <input class="field evq" id="inbox-q" placeholder="search…" autocomplete="off">
         <select class="field evsort" id="inbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
+        <select class="field evsort" id="inbox-wot" hidden title="filter notifications to your web of trust (people you follow + their follows)"><option value="wot">trusted only</option><option value="all">show all</option></select>
       </div>
       <div class="evlist" id="inbox-list"></div>
       <div class="evfoot"><span class="evcount" id="inbox-count"></span><button class="btn" id="inbox-more" hidden>Load more</button></div>
@@ -642,6 +643,8 @@ async function boot(){
   let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
   applyIdentity(s.role, s.pubkey);
   if(s.role==='none'){ showLogin(s.setup); return; }
+  const wsel=$('inbox-wot');
+  if(wsel && s.wot){ wsel.hidden=false; wsel.onchange=()=>evFetch('inbox',false); }
   startDashboard(); loadProfile(); syncPrivateLists();
 }
 async function signIn(){
@@ -768,7 +771,8 @@ async function evFetch(view,more,limit,quiet){
   if(more&&st.done) return;
   const before=more?st.next:0;
   if(!more){ st.items=[]; st.next=0; st.done=false; }
-  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}`)).json(); }catch(e){ return; }
+  const wsel=$('inbox-wot'), showAll=(view==='inbox'&&wsel&&wsel.value==='all')?'&all=1':'';
+  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}${showAll}`)).json(); }catch(e){ return; }
   st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
   if(quiet) $(view+'-count').textContent=`loading full archive… ${st.items.length} so far`; // skip the full re-render mid-bulk-load
   else evRender(view);

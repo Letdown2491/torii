@@ -307,6 +307,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		"role":  s.requestRole(r).String(),
 		"gated": s.conf().DashboardGated(),
 		"setup": !s.conf().DashboardGated(), // no members yet → seed one in config.toml
+		"wot":   s.conf().Ingest.WoTInbox,   // inbox web-of-trust filter available
 	}
 	if pk, ok := s.currentPubkey(r); ok {
 		m["pubkey"] = pk.Hex()

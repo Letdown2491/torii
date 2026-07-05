@@ -22,7 +22,7 @@ type EventCard struct {
 // is their outbox — their own authored events (the archive). The second return is
 // the cursor for the next page (0 when exhausted). Self-scoped by construction:
 // the filter pins either authors==member or #p==member.
-func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit int) ([]EventCard, int64) {
+func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit int, wotOnly bool) ([]EventCard, int64) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
@@ -32,6 +32,7 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 	}
 
 	inbox := view == "inbox"
+	applyWoT := inbox && wotOnly && e.conf().Ingest.WoTInbox
 	if inbox {
 		filter.Tags = nostr.TagMap{"p": []string{member.Hex()}}
 		filter.Kinds = inboxKinds
@@ -54,6 +55,9 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 		if inbox {
 			if e.dismissedBy(memberHex, ev.ID.Hex()) {
 				continue // hidden from this member's inbox
+			}
+			if applyWoT && !e.inWoT(member, ev.PubKey) {
+				continue // outside the member's web of trust
 			}
 		} else if ev.Kind == 5 {
 			continue // deletion tombstones aren't archive content

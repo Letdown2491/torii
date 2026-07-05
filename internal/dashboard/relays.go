@@ -109,7 +109,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit)
+	wotOnly := q.Get("all") != "1" // inbox WoT filter on by default; all=1 shows everything
+	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit, wotOnly)
 	writeJSON(w, map[string]any{"items": items, "nextBefore": next})
 }
 

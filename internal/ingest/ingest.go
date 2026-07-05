@@ -52,6 +52,9 @@ type Engine struct {
 	followMu sync.RWMutex
 	follows  map[nostr.PubKey]map[nostr.PubKey]struct{}
 
+	wotMu sync.RWMutex
+	wot   map[nostr.PubKey]sdk.WotXorFilter // per-member web-of-trust membership (degree<=2), for inbox filtering
+
 	ingested atomic.Uint64
 
 	seriesMu sync.Mutex
@@ -166,6 +169,16 @@ func (e *Engine) Run(ctx context.Context) {
 	sample := time.NewTicker(3 * time.Minute) // feed the per-relay reputation profile
 	defer sample.Stop()
 
+	// Load web-of-trust filters for inbox filtering (if enabled), after a warm-up
+	// so the follow-list fetches have relays to hit. No-op when wot_inbox is off.
+	go func() {
+		select {
+		case <-time.After(20 * time.Second):
+			e.resolveWoT(ctx)
+		case <-ctx.Done():
+		}
+	}()
+
 	// Kick an initial negentropy reconcile once live + backfill have populated.
 	if e.conf().Ingest.NegentropySync {
 		go func() {
@@ -184,6 +197,7 @@ func (e *Engine) Run(ctx context.Context) {
 			return
 		case <-refresh.C:
 			e.refresh(ctx)
+			go e.resolveWoT(ctx) // refresh the web-of-trust filters alongside the follow graph
 			e.log.Printf("ingest: %d events stored so far", e.ingested.Load())
 		case <-reconcile.C:
 			e.reconcileAll(ctx)
