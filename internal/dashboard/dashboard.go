@@ -284,7 +284,7 @@ func (s *Server) kindCounts() ([]kindCount, int64) {
 // handleControl triggers a one-off ingestion/maintenance action.
 func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	switch r.URL.Query().Get("action") {

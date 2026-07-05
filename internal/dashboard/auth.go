@@ -120,7 +120,7 @@ func (s *sessions) lookup(tok string) (nostr.PubKey, bool) {
 	return sess.pubkey, true
 }
 
-// newNonce returns a random base64 nonce for the page's Content-Security-Policy.
+// newNonce returns a random hex nonce for the page's Content-Security-Policy.
 func newNonce() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
@@ -256,7 +256,7 @@ func (s *Server) verifyNIP98(r *http.Request, body []byte) (nostr.PubKey, error)
 // session cookie.
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if !s.sess.allowLogin(clientIP(r)) {

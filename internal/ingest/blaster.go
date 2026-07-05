@@ -122,20 +122,20 @@ type urlSet struct {
 	skipHost string
 }
 
-func (s *urlSet) add(urls ...string) {
+func (u *urlSet) add(urls ...string) {
 	for _, r := range urls {
 		n := nostr.NormalizeURL(r)
-		if n == "" || s.seen[n] {
+		if n == "" || u.seen[n] {
 			continue
 		}
-		if s.skipHost != "" && strings.Contains(n, s.skipHost) {
+		if u.skipHost != "" && strings.Contains(n, u.skipHost) {
 			continue // never point at / advertise ourselves
 		}
-		if s.seen == nil {
-			s.seen = map[string]bool{}
+		if u.seen == nil {
+			u.seen = map[string]bool{}
 		}
-		s.seen[n] = true
-		s.out = append(s.out, n)
+		u.seen[n] = true
+		u.out = append(u.out, n)
 	}
 }
 
@@ -155,7 +155,7 @@ func (e *Engine) blastTargets(ctx context.Context, evt nostr.Event) []string {
 	set := urlSet{skipHost: e.selfHost()}
 
 	// 1. the author's declared outbox (their write relays).
-	set.add(e.declaredWriteRelays(ctx, evt.PubKey)...)
+	set.add(e.writeRelays(ctx, evt.PubKey)...)
 
 	// 2. for a note that tags people, each tagged recipient's inbox (read) relays.
 	if notifyKind(evt.Kind) {
@@ -179,11 +179,11 @@ func (e *Engine) blastTargets(ctx context.Context, evt nostr.Event) []string {
 	return set.out
 }
 
-// declaredWriteRelays returns the author's literal NIP-65 write relays (from their
+// writeRelays returns the author's literal NIP-65 write relays (from their
 // kind:10002), not the SDK's hint-augmented set — an outbox relay should publish
 // exactly where the author chose. Falls back to outbox resolution if we have no
 // kind:10002 for them yet.
-func (e *Engine) declaredWriteRelays(ctx context.Context, pk nostr.PubKey) []string {
+func (e *Engine) writeRelays(ctx context.Context, pk nostr.PubKey) []string {
 	var write []string
 	for evt := range e.store.QueryEvents(nostr.Filter{
 		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10002}, Limit: 1,
@@ -196,11 +196,11 @@ func (e *Engine) declaredWriteRelays(ctx context.Context, pk nostr.PubKey) []str
 	return write
 }
 
-// declaredReadRelays returns a member's literal NIP-65 read relays (from their
-// kind:10002) — the mirror of declaredWriteRelays, used to collect their own
+// readRelays returns a member's literal NIP-65 read relays (from their
+// kind:10002) — the mirror of writeRelays, used to collect their own
 // inbox from exactly where they said they receive. Falls back to the SDK's
 // hint-augmented inbox set only if we have no kind:10002 for them yet.
-func (e *Engine) declaredReadRelays(ctx context.Context, pk nostr.PubKey) []string {
+func (e *Engine) readRelays(ctx context.Context, pk nostr.PubKey) []string {
 	var read []string
 	for evt := range e.store.QueryEvents(nostr.Filter{
 		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{10002}, Limit: 1,
@@ -323,7 +323,7 @@ func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, fai
 func (e *Engine) PublishDMRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {
 	_, _ = e.store.ReplaceEvent(evt)
 	set := urlSet{skipHost: e.selfHost()}
-	set.add(e.declaredWriteRelays(ctx, evt.PubKey)...)
+	set.add(e.writeRelays(ctx, evt.PubKey)...)
 	set.add(relayListIndexers...)
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -332,7 +332,6 @@ func (e *Engine) PublishDMRelayList(ctx context.Context, evt nostr.Event) (ok, f
 	return ok, failed
 }
 
-// BlastRecords returns the recent outbox publishes, most recent first.
 // BlastRecordsFor returns a member's recent outbox blasts, most recent first.
 func (e *Engine) BlastRecordsFor(pk nostr.PubKey) []BlastRecord {
 	e.blastMu.Lock()

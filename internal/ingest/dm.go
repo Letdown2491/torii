@@ -19,11 +19,11 @@ var dmKinds = []nostr.Kind{1059}
 
 func isDMKind(k nostr.Kind) bool { return k == 1059 }
 
-// dmLookbackHours is the live-subscription window for gift wraps. It must exceed
+// dmLookback is the live-subscription window for gift wraps. It must exceed
 // NIP-59's up-to-2-day created_at fuzz, or the relay would filter out a freshly
 // sent wrap whose timestamp was randomized into the past. Deep history comes from
 // import, not here.
-const dmLookbackHours = 72
+const dmLookback = 72 * time.Hour
 
 // startDMInbox subscribes to each member's declared kind:10050 DM relays for gift
 // wraps addressed to them, pulling their (opaque) DMs into the local store. The
@@ -47,7 +47,7 @@ func (e *Engine) startDMInbox(ctx context.Context) {
 		return
 	}
 
-	since := nostr.Timestamp(time.Now().Add(-dmLookbackHours * time.Hour).Unix())
+	since := nostr.Timestamp(time.Now().Add(-dmLookback).Unix())
 	for relayURL, mems := range routing {
 		filter := nostr.Filter{Tags: nostr.TagMap{"p": pubkeyHexes(mems)}, Kinds: dmKinds, Since: since}
 		go func(url string, f nostr.Filter) {
@@ -100,6 +100,18 @@ func (e *Engine) blastDM(evt nostr.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
+	relays := e.dmBlastTargets(ctx, evt)
+	if len(relays) == 0 {
+		e.log.Printf("dm: no DM relays for gift wrap %s — not routed", evt.ID.Hex()[:8])
+		return
+	}
+	ok, failed := e.publishAll(ctx, relays, evt)
+	e.log.Printf("dm: routed gift wrap %s to %d/%d DM relays", evt.ID.Hex()[:8], len(ok), len(ok)+len(failed))
+}
+
+// dmBlastTargets returns the kind:10050 DM relays of each p-tagged recipient — the
+// DM mirror of blastTargets. Capped and self-filtered like the outbox path.
+func (e *Engine) dmBlastTargets(ctx context.Context, evt nostr.Event) []string {
 	set := urlSet{skipHost: e.selfHost()}
 	n := 0
 	for tag := range evt.Tags.FindAll("p") {
@@ -115,12 +127,7 @@ func (e *Engine) blastDM(evt nostr.Event) {
 			break
 		}
 	}
-	if len(set.out) == 0 {
-		e.log.Printf("dm: no DM relays for gift wrap %s — not routed", evt.ID.Hex()[:8])
-		return
-	}
-	ok, failed := e.publishAll(ctx, set.out, evt)
-	e.log.Printf("dm: routed gift wrap %s to %d/%d DM relays", evt.ID.Hex()[:8], len(ok), len(ok)+len(failed))
+	return set.out
 }
 
 // dmRelays resolves a pubkey's kind:10050 DM relays — from the local store, or

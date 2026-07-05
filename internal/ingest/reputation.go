@@ -98,15 +98,20 @@ func (r *Reputation) evict() {
 	}
 }
 
-// Save persists the profile to disk (best-effort).
+// Save persists the profile to disk (best-effort). Marshals under the lock, then
+// writes to disk lock-free — the same discipline as saveBlasts/saveDismissed, so
+// a slow disk never stalls readers.
 func (r *Reputation) Save() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.dirty || r.path == "" {
+		r.mu.Unlock()
 		return
 	}
-	if b, err := json.Marshal(r.m); err == nil {
-		writeFileAtomic(r.path, b)
-		r.dirty = false
+	b, err := json.Marshal(r.m)
+	r.dirty = false
+	path := r.path
+	r.mu.Unlock()
+	if err == nil {
+		writeFileAtomic(path, b)
 	}
 }

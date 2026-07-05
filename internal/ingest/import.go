@@ -48,10 +48,10 @@ func isLocalOrPrivateURL(raw string) bool {
 	return false // a hostname (e.g. relay.example.com) — allow
 }
 
-// importMaxPages bounds how deep an import walks each relay — generous, since the
+// maxImportPages bounds how deep an import walks each relay — generous, since the
 // whole point is to reach back through a member's history, not just the recent
 // window the normal backfill covers.
-const importMaxPages = 500
+const maxImportPages = 500
 
 // importTimeout caps a background import so a wedged relay can't run forever.
 const importTimeout = 30 * time.Minute
@@ -173,7 +173,7 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 
 	var targets []importTarget
 	ws := urlSet{skipHost: e.selfHost()}
-	ws.add(e.declaredWriteRelays(ctx, member)...)
+	ws.add(e.writeRelays(ctx, member)...)
 	ws.add(sanitizeImportRelays(extra)...)
 	for _, u := range ws.out {
 		targets = append(targets, importTarget{url: u, filter: events})
@@ -209,7 +209,7 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 		go func(idx int, tg importTarget) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			e.backfillPages(ctx, tg.url, tg.filter, from, horizon, importMaxPages, false, &j.pulled,
+			e.backfillPages(ctx, tg.url, tg.filter, from, horizon, maxImportPages, false, &j.pulled,
 				func(cursor nostr.Timestamp) {
 					j.mu.Lock()
 					j.cursors[idx] = int64(cursor)

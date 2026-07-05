@@ -35,7 +35,7 @@ func (e *Engine) PublishDeletion(ctx context.Context, del nostr.Event) (deleted 
 
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	relays := e.declaredWriteRelays(pctx, del.PubKey)
+	relays := e.writeRelays(pctx, del.PubKey)
 	ok, failed = e.publishAll(pctx, relays, del)
 	return deleted, ok, failed
 }

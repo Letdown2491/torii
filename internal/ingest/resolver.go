@@ -25,7 +25,7 @@ import (
 const (
 	resolveWorkers = 4
 	resolveQueue   = 512
-	resolveMaxRefs = 8 // cap refs per event so a tag-spam note can't fan out
+	maxResolveRefs = 8 // cap refs per event so a tag-spam note can't fan out
 	resolveSeenCap = 8000
 	resolveTimeout = 20 * time.Second
 )
@@ -72,8 +72,8 @@ func (e *Engine) resolveWorker(ctx context.Context) {
 
 func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 	ptrs := referencePointers(evt)
-	if len(ptrs) > resolveMaxRefs {
-		ptrs = ptrs[:resolveMaxRefs]
+	if len(ptrs) > maxResolveRefs {
+		ptrs = ptrs[:maxResolveRefs]
 	}
 	for _, ptr := range ptrs {
 		if !e.markResolveSeen(ptr.AsTagReference()) {
