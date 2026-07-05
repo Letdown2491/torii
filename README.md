@@ -21,8 +21,9 @@ NIP-42 AUTH, and torii never advertises itself or appears in your public relay l
 > ⚠️ **Status: experimental (0.x).** torii is usable and under active development,
 > but expect rough edges and breaking changes, and treat it as "for testing" until
 > `1.0.0`. It is designed to run **privately** (bound to localhost and reached over
-> Tailscale or a Tor hidden service) and is **not** hardened for direct exposure on
-> the open internet. See [SECURITY.md](SECURITY.md).
+> Tailscale or a Tor hidden service). A public instance is supported but hardened,
+> behind a TLS reverse proxy (see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md));
+> exposing the relay port directly with no proxy is not. See [SECURITY.md](SECURITY.md).
 
 ## Stack
 
@@ -70,7 +71,9 @@ Check the NIP-11 document:
 curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 ```
 
-A bare-metal systemd unit is in `deploy/torii.service`. A future
+A bare-metal systemd unit is in `deploy/torii.service`. To run torii on a public
+address, follow [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md) (TLS
+proxy, private dashboard, per-IP limits). A future
 [Start9](https://start9.com) package fits naturally: StartOS provides Tor per
 service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
 `/healthz`), so the packaging is mostly a manifest.

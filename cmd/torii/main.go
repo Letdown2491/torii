@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -59,6 +60,17 @@ func main() {
 	// (LMDB is single-writer — the running process holds it).
 	if *health {
 		os.Exit(healthProbe(cfg.ListenAddr))
+	}
+
+	// A public instance behind a TLS proxy needs service_url set to its wss:// URL:
+	// cookieSecure() and the NIP-98 endpoint binding both key off it, so a missing
+	// or non-wss value silently breaks dashboard login over TLS. Warn rather than
+	// fail (the operator may still be wiring things up).
+	if len(cfg.TrustedProxyPrefixes()) > 0 &&
+		!strings.HasPrefix(cfg.ServiceURL, "wss") && !strings.HasPrefix(cfg.ServiceURL, "https") {
+		log.Printf("WARNING: trusted_proxies is set (public TLS front) but service_url=%q is not wss://; "+
+			"dashboard session cookies won't be Secure and NIP-98 login binding may not match. "+
+			"Set service_url to your public wss:// URL.", cfg.ServiceURL)
 	}
 
 	// Quiet the SDK's per-event info spam unless asked for it.
