@@ -36,9 +36,19 @@ in scope:
   aim torii's outbound connections at internal hosts, nor turn it into a spam
   amplifier.
 
+## Public instances
+
+A public deployment is supported, but hardened: put a TLS reverse proxy in front
+(see `deploy/Caddyfile.example`), set `trusted_proxies` so per-IP limits see real
+clients, optionally cap connections with `max_conns_per_ip`, and keep the control
+plane private by binding it to its own address with `dashboard.listen_addr`
+(reached over SSH/Tailscale). Exposing the relay port directly, with no proxy, is
+still not a supported configuration.
+
 ## Out of scope
 
-- Exposing torii directly on the public internet (unsupported deployment).
+- Exposing torii's relay port directly on the public internet with no reverse
+  proxy (unsupported deployment).
 - Attacks that require a **trusted member's** cooperation beyond the isolation and
   anti-abuse guarantees above; members are, by definition, trusted.
 - Vulnerabilities in upstream dependencies (report those upstream), though we're

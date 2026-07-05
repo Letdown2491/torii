@@ -251,12 +251,7 @@ func main() {
 	if addr := cfg.Dashboard.ListenAddr; addr != "" {
 		dmux := http.NewServeMux()
 		dash.Register(dmux)
-		dashSrv = &http.Server{
-			Addr:              addr,
-			Handler:           dmux,
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       2 * time.Minute,
-		}
+		dashSrv = hardenedServer(addr, dmux)
 		go func() {
 			log.Printf("dashboard on private listener %s (relay port serves the wire protocol + healthz only)", addr)
 			if err := dashSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -267,21 +262,7 @@ func main() {
 		dash.Register(rl.Router())
 	}
 
-	// Tuned for a public-facing edge. ReadHeaderTimeout bounds how long a client
-	// may dribble request headers before the websocket upgrade is hijacked, which
-	// is the cheap slow-loris defense. IdleTimeout reaps idle plain-HTTP keep-alive
-	// (dashboard) connections; it does not apply to an already-hijacked websocket.
-	// We deliberately omit ReadTimeout/WriteTimeout: a nostr REQ subscription (and
-	// NIP-77 negentropy) is a long-lived, mostly-idle websocket that a whole-
-	// connection deadline would sever mid-stream. Full-request timeouts and per-IP
-	// connection/rate limits belong at the reverse proxy in front of a public
-	// instance (see deploy/Caddyfile.example); this is defense-in-depth.
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           rl,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-	}
+	srv := hardenedServer(cfg.ListenAddr, rl)
 	go func() {
 		log.Printf("torii %s listening on %s (%d members, %d ingesting)",
 			relay.Version, cfg.ListenAddr,
@@ -340,6 +321,24 @@ func main() {
 		if err := dashSrv.Shutdown(ctx); err != nil {
 			log.Printf("dashboard shutdown: %v", err)
 		}
+	}
+}
+
+// hardenedServer builds an edge-facing http.Server for the relay and (when split
+// out) the dashboard. ReadHeaderTimeout bounds how long a client may dribble
+// request headers before the websocket upgrade is hijacked, the cheap slow-loris
+// defense; IdleTimeout reaps idle plain-HTTP keep-alive connections but does not
+// apply to an already-hijacked websocket. We deliberately omit ReadTimeout/
+// WriteTimeout: a nostr REQ subscription (and NIP-77 negentropy) is a long-lived,
+// mostly-idle websocket that a whole-connection deadline would sever mid-stream.
+// Full-request timeouts and per-IP rate limits belong at the reverse proxy in
+// front of a public instance (see deploy/Caddyfile.example); this is defense-in-depth.
+func hardenedServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 }
 

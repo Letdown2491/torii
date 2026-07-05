@@ -561,7 +561,7 @@ function renderTable(d){
   $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
-const KNAME={0:'profiles',1:'notes',3:'follows',4:'legacy DMs',6:'reposts',7:'reactions',16:'reposts',20:'pictures',21:'video',22:'video',34235:'video',34236:'video',1063:'files',1111:'comments',1337:'code',1984:'reports',9802:'highlights',9735:'zaps',1059:'DMs',10000:'mute list',10001:'pinned notes',10002:'relay lists',10003:'bookmarks',10004:'communities',10005:'public chats',10006:'blocked relays',10007:'search relays',10015:'interests',10030:'emojis',10050:'DM relays',30000:'follow sets',30002:'relay sets',30003:'bookmark sets',30015:'interest sets',30023:'articles',30030:'emoji sets',30402:'classifieds',30818:'wiki'};
+const KNAME={0:'profiles',1:'notes',3:'follows',4:'legacy DMs',6:'reposts',7:'reactions',16:'reposts',20:'pictures',21:'videos',22:'videos',34235:'videos',34236:'videos',1063:'files',1111:'comments',1337:'code',1984:'reports',9802:'highlights',9735:'zaps',1059:'DMs',10000:'mute list',10001:'pinned notes',10002:'relay lists',10003:'bookmarks',10004:'communities',10005:'public chats',10006:'blocked relays',10007:'search relays',10015:'interests',10030:'emojis',10050:'DM relays',30000:'follow sets',30002:'relay sets',30003:'bookmark sets',30015:'interest sets',30023:'articles',30030:'emoji sets',30402:'classifieds',30818:'wiki'};
 function renderKinds(d){
   const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
   $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;
@@ -727,14 +727,15 @@ const kindName=k=>KNAME[k]||('kind '+k); // single source of truth (see KNAME)
 const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
 // ---- paginated inbox / outbox event lists ----
 const EVLIST={inbox:{items:[],next:0,done:false,loadingAll:false},outbox:{items:[],next:0,done:false,loadingAll:false}};
-async function evFetch(view,more,limit){
+async function evFetch(view,more,limit,quiet){
   const st=EVLIST[view];
   if(more&&st.done) return;
   const before=more?st.next:0;
   if(!more){ st.items=[]; st.next=0; st.done=false; }
   let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}`)).json(); }catch(e){ return; }
   st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
-  evRender(view);
+  if(quiet) $(view+'-count').textContent=`loading full archive… ${st.items.length} so far`; // skip the full re-render mid-bulk-load
+  else evRender(view);
 }
 // "oldest" / "by kind" order the whole archive, not just the loaded page, so
 // page everything in (larger batches) before sorting. The store only serves
@@ -743,14 +744,17 @@ async function evFetch(view,more,limit){
 async function evLoadAll(view){
   const st=EVLIST[view];
   if(st.done||st.loadingAll) return;
-  st.loadingAll=true; evRender(view);
-  let guard=0;
-  while(!st.done && guard++<2000){
+  st.loadingAll=true; $(view+'-more').hidden=true; $(view+'-count').textContent='loading full archive…';
+  let guard=0, capped=false;
+  while(!st.done){
+    if(guard++>=2000){ capped=true; break; } // ~400k-event ceiling; render newest-first below it
     const n=st.items.length;
-    await evFetch(view,true,200);
+    await evFetch(view,true,200,true); // quiet: accumulate without re-rendering each page (avoids O(n^2))
     if(!st.done && st.items.length===n) break; // stalled (fetch error): stop
   }
-  st.loadingAll=false; evRender(view);
+  st.loadingAll=false;
+  evRender(view); // single render of the full set
+  if(capped) $(view+'-count').textContent+=' · showing newest 400k only';
 }
 function evCard(m,view){
   const who=view==='outbox'?'you':(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4));
@@ -834,7 +838,8 @@ async function pollImport(){
 })();
 ['inbox','outbox'].forEach(v=>{
   const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more'),list=$(v+'-list');
-  if(q) q.oninput=()=>evRender(v);
+  let qt;
+  if(q) q.oninput=()=>{ clearTimeout(qt); qt=setTimeout(()=>evRender(v),150); }; // debounce: matters once load-all fills the list
   if(s) s.onchange=()=>{ const st=EVLIST[v]; if((s.value==='old'||s.value==='kind')&&!st.done) evLoadAll(v); else evRender(v); };
   if(more) more.onclick=()=>evFetch(v,true);
   if(list) list.onclick=(e)=>{

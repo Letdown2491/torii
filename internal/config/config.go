@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -242,6 +243,23 @@ func clampMax(v *int, max int) {
 	}
 }
 
+// addrsOverlap reports whether two listen addresses would contend for the same
+// socket: same port, and either the same host or one side binding a wildcard
+// (empty / 0.0.0.0 / ::). Catches "0.0.0.0:3334" vs "127.0.0.1:3334" at config
+// load instead of leaving it to a runtime bind race or a mis-routed health probe.
+func addrsOverlap(a, b string) bool {
+	ah, ap, err1 := net.SplitHostPort(a)
+	bh, bp, err2 := net.SplitHostPort(b)
+	if err1 != nil || err2 != nil {
+		return a == b
+	}
+	if ap != bp {
+		return false
+	}
+	wild := func(h string) bool { return h == "" || h == "0.0.0.0" || h == "::" }
+	return ah == bh || wild(ah) || wild(bh)
+}
+
 func (c *Config) resolve() error {
 	if c.MaxQueryLimit <= 0 {
 		c.MaxQueryLimit = 500
@@ -283,8 +301,9 @@ func (c *Config) resolve() error {
 		c.MaxConnsPerIP = 0
 	}
 	clampMax(&c.MaxConnsPerIP, 100000)
-	if c.Dashboard.ListenAddr != "" && c.Dashboard.ListenAddr == c.ListenAddr {
-		return fmt.Errorf("dashboard.listen_addr must differ from listen_addr (%q)", c.ListenAddr)
+	if c.Dashboard.ListenAddr != "" && addrsOverlap(c.Dashboard.ListenAddr, c.ListenAddr) {
+		return fmt.Errorf("dashboard.listen_addr %q overlaps listen_addr %q; bind them to distinct host:port",
+			c.Dashboard.ListenAddr, c.ListenAddr)
 	}
 	// Upper bounds: keep runaway values (or a Duration overflow that would panic
 	// NewTicker) out of the tickers and fan-out loops.
