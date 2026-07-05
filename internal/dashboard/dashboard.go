@@ -346,7 +346,9 @@ type settingsPayload struct {
 		GCIntervalMinutes    int  `json:"gcIntervalMinutes"`
 		NegentropySync       bool `json:"negentropySync"`
 		AvoidDeadRelays      bool `json:"avoidDeadRelays"`
+		WoTInbox             bool `json:"wotInbox"`
 	} `json:"advanced"`
+	WoTSize int `json:"wotSize"` // read-only: accounts in the viewer's web of trust
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -378,8 +380,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.Advanced.MaxAuthorsPerReq = ing.MaxAuthorsPerReq
 	p.Advanced.NegentropySync = ing.NegentropySync
 	p.Advanced.AvoidDeadRelays = ing.AvoidDeadRelays
+	p.Advanced.WoTInbox = ing.WoTInbox
 	p.Advanced.DefaultDays = ret.DefaultDays
 	p.Advanced.GCIntervalMinutes = ret.GCIntervalMinutes
+	if pk, ok := s.currentPubkey(r); ok {
+		p.WoTSize = s.eng.WoTSize(pk) // 0 until the trust graph loads
+	}
 	writeJSON(w, p)
 }
 
@@ -430,6 +436,7 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	nc.Ingest.MaxAuthorsPerReq = p.Advanced.MaxAuthorsPerReq
 	nc.Ingest.NegentropySync = p.Advanced.NegentropySync
 	nc.Ingest.AvoidDeadRelays = p.Advanced.AvoidDeadRelays
+	nc.Ingest.WoTInbox = p.Advanced.WoTInbox
 	nc.Retention.DefaultDays = p.Advanced.DefaultDays
 	nc.Retention.GCIntervalMinutes = p.Advanced.GCIntervalMinutes
 

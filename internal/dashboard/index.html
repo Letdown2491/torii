@@ -411,7 +411,8 @@
           <summary>Advanced</summary>
           <p class="cap">Ingestion &amp; retention tuning. Most apply live; interval changes (refresh / reconcile / GC) apply on restart. Leave a field blank to reset it to the default.</p>
           <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
-          <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
+          <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
+          <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
           <div class="row2">
             <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval, restart to apply"></div>
             <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
@@ -702,10 +703,13 @@ TABLOADERS.aggregator=async function(){
   $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;$('adv_default').value=a.defaultDays;$('adv_gc').value=a.gcIntervalMinutes;
   $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',!!a.negentropySync);
   $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',!!a.avoidDeadRelays);
+  $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
+  $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
 };
 $('adv_neg').onclick=()=>flip($('adv_neg'));
 $('adv_dead').onclick=()=>flip($('adv_dead'));
+$('adv_wot').onclick=()=>flip($('adv_wot'));
 
 // ---- relays tab (NIP-65 editor) ----
 function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox: torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox: people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
@@ -934,7 +938,7 @@ $('save').onclick=async()=>{
       backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
       reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
       defaultDays:+$('adv_default').value,gcIntervalMinutes:+$('adv_gc').value,
-      negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on')
+      negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on')
     }
   };
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});

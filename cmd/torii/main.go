@@ -273,6 +273,7 @@ func main() {
 		gc.SetPolicy(nc.RetentionWindows(), nc.MaxRetentionDays(), nc.GlobalMaxBytes())
 		gc.SetMembers(nc.AllowedReaders())
 		eng.Reload(nc)
+		eng.RefreshWoT() // pick up a wot_inbox toggle promptly (no-op when off)
 		dash.SetConfig(nc)
 		if nc.Tor.Enabled && !torx.Active() {
 			if err := torx.Enable(nc.Tor.Socks5); err != nil {

@@ -60,6 +60,23 @@ func (e *Engine) resolveWoT(ctx context.Context) {
 	e.log.Printf("wot: refreshed web-of-trust filters for %d member(s)", len(loaded))
 }
 
+// RefreshWoT kicks a web-of-trust reload, e.g. after wot_inbox is toggled on via
+// the dashboard settings, so it takes effect promptly instead of on the next
+// hourly tick. A no-op before Run has started, or when wot_inbox is off.
+func (e *Engine) RefreshWoT() {
+	if ctx := e.runCtx; ctx != nil {
+		go e.resolveWoT(ctx)
+	}
+}
+
+// WoTSize returns the number of accounts in member's loaded web-of-trust filter
+// (0 if not loaded or filtering is off), for the dashboard to show.
+func (e *Engine) WoTSize(member nostr.PubKey) int {
+	e.wotMu.RLock()
+	defer e.wotMu.RUnlock()
+	return e.wot[member].Items
+}
+
 // wotFor returns member's cached web-of-trust filter (zero value if not loaded),
 // snapshotted once per query so the hot filtering loop needs no per-event lock.
 func (e *Engine) wotFor(member nostr.PubKey) sdk.WotXorFilter {

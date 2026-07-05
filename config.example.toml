@@ -106,7 +106,7 @@ max_authors_per_req = 50
 # Filter your inbox (notifications) to your web of trust: people you follow plus
 # their follows (degree<=2). Cuts mention/reaction/zap spam from accounts with no
 # connection to your graph. Events are still stored; the dashboard has a "show all"
-# toggle. Off by default. Restart to apply (or wait for the next refresh cycle).
+# toggle. Off by default. Also toggleable live in the dashboard: Settings > Advanced.
 # wot_inbox = true
 
 [dashboard]
