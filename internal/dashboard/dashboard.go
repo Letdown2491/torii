@@ -72,6 +72,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/relays", s.require(roleMember, s.handleRelays)) // per-member: your own NIP-65
 	mux.HandleFunc("/api/blasts", s.require(roleMember, s.handleBlasts)) // per-member: recent blast receipts
 	mux.HandleFunc("/api/events", s.require(roleMember, s.handleEvents)) // per-member: paginated inbox/outbox
+	mux.HandleFunc("/api/import", s.require(roleMember, s.handleImport)) // per-member: claim your history
 	mux.HandleFunc("/healthz", s.handleHealth)
 }
 

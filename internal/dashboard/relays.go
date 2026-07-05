@@ -121,3 +121,28 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit)
 	writeJSON(w, map[string]any{"items": items, "nextBefore": next})
 }
+
+// handleImport pulls the caller's own past events (all kinds) from `since` to now,
+// from their write relays plus any extra relays, into the archive. Self-scoped:
+// the import author is always the authenticated caller.
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		Since  int64    `json:"since"`
+		Relays []string `json:"relays"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	n := s.eng.ImportHistory(ctx, pk, nostr.Timestamp(body.Since), body.Relays)
+	writeJSON(w, map[string]any{"imported": n})
+}
