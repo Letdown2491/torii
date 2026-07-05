@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"strings"
 	"time"
 
@@ -194,7 +196,36 @@ func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {
 	if len(e.blasts) > blastHistory {
 		e.blasts = e.blasts[len(e.blasts)-blastHistory:]
 	}
+	snapshot := append([]BlastRecord(nil), e.blasts...)
 	e.blastMu.Unlock()
+	e.saveBlasts(snapshot) // persist so the Outbox tab survives a restart
+}
+
+// loadBlasts reads the persisted blast ring (missing/corrupt = empty).
+func loadBlasts(path string) []BlastRecord {
+	var recs []BlastRecord
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &recs)
+	}
+	if len(recs) > blastHistory {
+		recs = recs[len(recs)-blastHistory:]
+	}
+	return recs
+}
+
+// saveBlasts writes the blast ring atomically (best-effort).
+func (e *Engine) saveBlasts(recs []BlastRecord) {
+	if e.blastPath == "" {
+		return
+	}
+	b, err := json.Marshal(recs)
+	if err != nil {
+		return
+	}
+	tmp := e.blastPath + ".tmp"
+	if os.WriteFile(tmp, b, 0o644) == nil {
+		_ = os.Rename(tmp, e.blastPath)
+	}
 }
 
 // relayListIndexers are well-known relays that index kind:10002 relay lists;

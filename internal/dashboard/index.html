@@ -203,6 +203,13 @@
   .relayhead .rcol{width:52px;text-align:center;flex:none}
   .relayhead .rsp{width:16px;flex:none}
   .relayhead .rurl{flex:1}
+  #inboxlist{display:flex;flex-direction:column;gap:.55rem}
+  .inboxrow{border:1px solid var(--hair);border-radius:8px;padding:.55rem .7rem;background:var(--card,transparent)}
+  .inboxrow .ih{display:flex;align-items:baseline;gap:.6rem;font-size:11px;color:var(--dim)}
+  .inboxrow .ipk{font-family:var(--mono,monospace)}
+  .inboxrow .ik{text-transform:uppercase;letter-spacing:.06em;font-size:9.5px;color:var(--shu)}
+  .inboxrow .iat{margin-left:auto}
+  .inboxrow .ic{margin-top:.35rem;font-size:13px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--fg,inherit)}
   .relayrow .rrm:hover{color:var(--shu)}
   @media (max-width:640px){.setmain{flex-direction:column;padding-bottom:0}.settabs{width:auto;flex-direction:row;overflow-x:auto;border-right:none;border-bottom:1px solid var(--hair);padding:.5rem 0}.setpanes{padding:1.2rem 0}}
   .btn{font-family:var(--mono);font-size:12px;border-radius:8px;padding:.5rem .95rem;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--ink-2)}
@@ -230,6 +237,8 @@
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
     <nav class="toptabs" id="toptabs" hidden>
       <button class="toptab active" data-top="overview">Overview</button>
+      <button class="toptab" data-top="inbox" id="toptab-inbox">Inbox</button>
+      <button class="toptab" data-top="outbox" id="toptab-outbox">Outbox</button>
       <button class="toptab" data-top="activity" id="toptab-activity">Activity</button>
       <button class="toptab" data-top="settings" id="toptab-settings" hidden>Settings</button>
     </nav>
@@ -312,11 +321,26 @@
   </div>
 </div>
 
+  <section class="toppane" id="pane-inbox" hidden>
+    <div class="block">
+      <h3 class="paneh">Inbox <span class="sub">replies &amp; mentions torii collected for you</span></h3>
+      <p class="cap">torii harvests events that tag you — replies, mentions, reposts, reactions, zaps — from your read relays into your private inbox.</p>
+      <div id="inboxlist"><p style="color:var(--faint)">nothing yet</p></div>
+    </div>
+  </section>
+
+  <section class="toppane" id="pane-outbox" hidden>
+    <div class="block">
+      <h3 class="paneh">Outbox <span class="sub">notes torii fanned out for you</span></h3>
+      <p class="cap">When you publish through torii, it re-publishes to your write relays (with retries) and routes replies to the recipients' inboxes. Recent activity:</p>
+      <div class="tblwrap"><table><thead><tr><th>event</th><th style="text-align:right">kind</th><th style="text-align:right">relays</th><th style="text-align:right">when</th></tr></thead><tbody id="blastrows"><tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr></tbody></table></div>
+    </div>
+  </section>
+
   <section class="toppane" id="pane-settings" hidden>
   <div class="setmain">
     <nav class="settabs" id="settabs">
       <button class="settab active" data-tab="relays">Relays</button>
-      <button class="settab" data-tab="outbox">Outbox</button>
       <button class="settab" data-tab="aggregator">Aggregator</button>
       <button class="settab" data-tab="network">Network</button>
     </nav>
@@ -328,11 +352,6 @@
         <div id="relaylist"></div>
         <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
-      </section>
-      <section class="setpane" data-pane="outbox" hidden>
-        <h3 class="paneh">Outbox <span class="sub">notes torii fanned out for you</span></h3>
-        <p class="cap">When you publish through torii, it re-publishes to your write relays with retries. Recent activity:</p>
-        <div class="tblwrap"><table><thead><tr><th>event</th><th style="text-align:right">kind</th><th style="text-align:right">relays</th><th style="text-align:right">when</th></tr></thead><tbody id="blastrows"><tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr></tbody></table></div>
       </section>
       <section class="setpane" data-pane="aggregator" hidden>
         <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
@@ -412,6 +431,9 @@ async function tick(){
   // Operational widgets (fleet, kinds, sparkline) are the owner's Activity tab;
   // a scoped member payload carries none of that data, so skip them.
   if(!d.scoped){ renderRail(d); renderRing(d); renderSpark(d); renderTable(d); renderKinds(d); }
+  // Keep the personal tabs live while they're open.
+  if(!$('pane-inbox').hidden) loadInbox();
+  if(!$('pane-outbox').hidden) loadOutbox();
 }
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
@@ -428,6 +450,8 @@ function showTop(name){
   document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
   document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
   if(name==='settings') showTab('relays');
+  if(name==='inbox') loadInbox();
+  if(name==='outbox') loadOutbox();
 }
 document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
 $('emptycta').onclick=()=>showTop('settings');
@@ -643,10 +667,14 @@ $('relaysave').onclick=async()=>{
 // ---- outbox tab ----
 const kindName=k=>({0:'profile',1:'note',3:'follows',6:'repost',7:'reaction',16:'repost',1111:'comment',10002:'relays',30023:'article'}[k]||('kind '+k));
 const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
-TABLOADERS.outbox=async function(){
+async function loadOutbox(){
   let list; try{ list=await (await fetch('/api/blasts')).json(); }catch(e){ return; }
   $('blastrows').innerHTML=(list&&list.length)?list.map(b=>`<tr><td title="${esc(b.id)}">${esc(b.id.slice(0,10))}…</td><td class="r">${kindName(b.kind)}</td><td class="r">${b.ok}/${b.ok+b.failed}</td><td class="r">${agoShort(b.at)} ago</td></tr>`).join(''):'<tr><td colspan="4" style="color:var(--faint)">nothing yet</td></tr>';
-};
+}
+async function loadInbox(){
+  let list; try{ list=await (await fetch('/api/inbox')).json(); }catch(e){ return; }
+  $('inboxlist').innerHTML=(list&&list.length)?list.map(m=>`<div class="inboxrow"><div class="ih"><span class="ipk">${esc(m.pubkey.slice(0,8))}…${esc(m.pubkey.slice(-4))}</span><span class="ik">${kindName(m.kind)}</span><span class="iat">${agoShort(m.at)} ago</span></div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}</div>`).join(''):'<p style="color:var(--faint)">nothing yet</p>';
+}
 TABLOADERS.network=()=>loadNetwork();
 
 // ---- network access ----

@@ -105,3 +105,13 @@ func (s *Server) handleBlasts(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, out)
 }
+
+// handleInbox returns the caller's own collected mentions (self-scoped: #p == you).
+func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, s.eng.Inbox(pk, 50))
+}

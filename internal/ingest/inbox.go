@@ -71,54 +71,63 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 // the feed backfill: store-only (these aren't live, so don't broadcast as new)
 // and paged with an Until cursor. Runs once per resolve, off the initial pass.
 func (e *Engine) inboxBackfill(ctx context.Context, routing map[string][]nostr.PubKey, from nostr.Timestamp) {
-	horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -e.conf().MaxRetentionDays()).Unix())
-	if from <= horizon {
-		return
-	}
-
 	var wg sync.WaitGroup
 	var total atomic.Uint64
 	sem := make(chan struct{}, 8) // cap concurrently-backfilling relays
-	for relayURL, mems := range routing {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(url string, hexes []string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			until := from
-			for page := 0; page < e.conf().Ingest.BackfillMaxPages; page++ {
-				if until <= horizon || ctx.Err() != nil {
-					return
-				}
-				filter := nostr.Filter{
-					Tags:  nostr.TagMap{"p": hexes},
-					Kinds: inboxKinds,
-					Until: until,
-					Limit: e.conf().Ingest.BackfillPageSize,
-				}
-				oldest := until
-				got := 0
-				for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, filter,
-					nostr.SubscriptionOptions{Label: "torii-inbox-backfill"}) {
-					if stored, _ := e.pub.Store(ev.Event); stored {
-						total.Add(1)
-					}
-					if ev.CreatedAt < oldest {
-						oldest = ev.CreatedAt
-					}
-					got++
-				}
-				if got == 0 || oldest >= until {
-					return // relay has nothing older
-				}
-				until = oldest - 1
-			}
-		}(relayURL, pubkeyHexes(mems))
+
+	// Page each inbox kind only as deep as it's retained (notes 30d, reactions/
+	// zaps at the default), not to the global max — same anti-churn rule as the
+	// feed. Inbox relays aren't part of the source fleet, so don't profile them.
+	for _, tier := range e.tierByWindow(inboxKinds) {
+		horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -tier.days).Unix())
+		if from <= horizon {
+			continue
+		}
+		for relayURL, mems := range routing {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(url string, hexes []string, kinds []nostr.Kind, h nostr.Timestamp) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				e.backfillPages(ctx, url,
+					nostr.Filter{Tags: nostr.TagMap{"p": hexes}, Kinds: kinds}, from, h, false, &total)
+			}(relayURL, pubkeyHexes(mems), tier.kinds, horizon)
+		}
 	}
 	wg.Wait()
 	if n := total.Load(); n > 0 {
 		e.log.Printf("ingest: inbox backfill added %d historical mentions", n)
 	}
+}
+
+// InboxItem is one collected mention, for the dashboard Inbox tab.
+type InboxItem struct {
+	ID      string `json:"id"`
+	Pubkey  string `json:"pubkey"`
+	Kind    int    `json:"kind"`
+	Content string `json:"content"`
+	At      int64  `json:"at"`
+}
+
+// Inbox returns a member's most recent collected mentions — events that tag them,
+// newest first. Inherently self-scoped: the filter is #p == member.
+func (e *Engine) Inbox(member nostr.PubKey, limit int) []InboxItem {
+	out := make([]InboxItem, 0, limit)
+	for ev := range e.store.QueryEvents(nostr.Filter{
+		Tags:  nostr.TagMap{"p": []string{member.Hex()}},
+		Kinds: inboxKinds,
+		Limit: limit,
+	}, limit) {
+		c := ev.Content
+		if r := []rune(c); len(r) > 280 {
+			c = string(r[:280])
+		}
+		out = append(out, InboxItem{
+			ID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: int(ev.Kind),
+			Content: c, At: int64(ev.CreatedAt),
+		})
+	}
+	return out
 }
 
 func memberPubkeys(c *config.Config) []nostr.PubKey {

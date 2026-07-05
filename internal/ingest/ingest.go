@@ -49,8 +49,9 @@ type Engine struct {
 	seriesMu sync.Mutex
 	series   []int // per-minute stored counts (ring), for the ingestion sparkline
 
-	blastMu sync.Mutex
-	blasts  []BlastRecord // recent outbox blasts (ring), for the dashboard
+	blastMu   sync.Mutex
+	blasts    []BlastRecord // recent outbox blasts (ring), for the dashboard
+	blastPath string        // where the blast ring is persisted across restarts
 
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
@@ -64,7 +65,9 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 
 	e := &Engine{sys: sys, relay: relay, log: logger, store: store,
 		prof: profile.New(), series: make([]int, 30),
-		rep: LoadReputation(filepath.Join(dataDir, "relay-reputation.json"))}
+		rep:       LoadReputation(filepath.Join(dataDir, "relay-reputation.json")),
+		blastPath: filepath.Join(dataDir, "blasts.json")}
+	e.blasts = loadBlasts(e.blastPath) // survive restarts so the Outbox tab isn't empty
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence
@@ -465,58 +468,105 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 // horizon, reusing the relay-grouped routing table (one batched REQ per page per
 // relay). Events are stored but not broadcast.
 func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey, from nostr.Timestamp) {
-	horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -e.conf().MaxRetentionDays()).Unix())
-	if from <= horizon {
-		return
-	}
-	kinds := e.conf().IngestKinds()
-
 	var wg sync.WaitGroup
 	var total atomic.Uint64
 	maxAuthors := e.conf().Ingest.MaxAuthorsPerReq
 	sem := make(chan struct{}, 8) // cap concurrently-backfilling chunks
-	for relayURL, batch := range routing {
-		for _, chunk := range chunkAuthors(batch, maxAuthors) {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(url string, authors []nostr.PubKey) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				until := from
-				for page := 0; page < e.conf().Ingest.BackfillMaxPages; page++ {
-					if until <= horizon || ctx.Err() != nil {
-						return
-					}
-					filter := nostr.Filter{
-						Authors: authors,
-						Kinds:   kinds,
-						Until:   until,
-						Limit:   e.conf().Ingest.BackfillPageSize,
-					}
-					oldest := until
-					got := 0
-					for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, filter,
-						nostr.SubscriptionOptions{Label: "torii-backfill"}) {
-						if stored, _ := e.pub.Store(ev.Event); stored {
-							total.Add(1)
-						}
-						e.prof.OnEvent(url) // attribute delivery to this relay
-						if ev.CreatedAt < oldest {
-							oldest = ev.CreatedAt
-						}
-						got++
-					}
-					if got == 0 || oldest >= until {
-						return // relay has nothing older
-					}
-					until = oldest - 1
-				}
-			}(relayURL, chunk)
+
+	// Backfill each kind only as deep as it's actually retained: pulling a note
+	// back 365 days when notes are pruned at 30 just re-fetches events GC will
+	// immediately delete again (churn). Regular kinds page to their tier window;
+	// replaceable/addressable kinds (kept forever) page to the max window.
+	for _, tier := range e.tierByWindow(e.conf().IngestKinds()) {
+		horizon := nostr.Timestamp(time.Now().AddDate(0, 0, -tier.days).Unix())
+		if from <= horizon {
+			continue
+		}
+		for relayURL, batch := range routing {
+			for _, chunk := range chunkAuthors(batch, maxAuthors) {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(url string, authors []nostr.PubKey, kinds []nostr.Kind, h nostr.Timestamp) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					e.backfillPages(ctx, url,
+						nostr.Filter{Authors: authors, Kinds: kinds}, from, h, true, &total)
+				}(relayURL, chunk, tier.kinds, horizon)
+			}
 		}
 	}
 	wg.Wait()
 	if n := total.Load(); n > 0 {
 		e.log.Printf("ingest: backfill added %d historical events", n)
+	}
+}
+
+// backfillTier is a set of kinds that share a retention window (page depth).
+type backfillTier struct {
+	days  int
+	kinds []nostr.Kind
+}
+
+// tierByWindow groups kinds by how deep backfill should page them: a regular
+// kind's own retention window, or the max window for replaceable/addressable
+// kinds (which are never age-pruned, so their history is worth keeping).
+func (e *Engine) tierByWindow(kinds []nostr.Kind) []backfillTier {
+	windows := e.conf().RetentionWindows() // regular kinds -> days
+	max := e.conf().MaxRetentionDays()
+	def := e.conf().Retention.DefaultDays
+	byDays := map[int][]nostr.Kind{}
+	for _, k := range kinds {
+		d := max
+		if k.IsRegular() {
+			if w, ok := windows[k]; ok {
+				d = w
+			} else {
+				d = def
+			}
+		}
+		byDays[d] = append(byDays[d], k)
+	}
+	out := make([]backfillTier, 0, len(byDays))
+	for d, ks := range byDays {
+		out = append(out, backfillTier{days: d, kinds: ks})
+	}
+	return out
+}
+
+// backfillPages walks one relay backward for base (an Authors or #p filter), from
+// `from` down to `horizon`, storing without broadcasting (old events shouldn't
+// look live). attribute records deliveries against the relay's profile — on for
+// the feed fleet, off for inbox relays (not part of the source fleet). Shared by
+// the feed and inbox backfills.
+func (e *Engine) backfillPages(ctx context.Context, url string, base nostr.Filter,
+	from, horizon nostr.Timestamp, attribute bool, total *atomic.Uint64) {
+	until := from
+	for page := 0; page < e.conf().Ingest.BackfillMaxPages; page++ {
+		if until <= horizon || ctx.Err() != nil {
+			return
+		}
+		f := base
+		f.Until = until
+		f.Limit = e.conf().Ingest.BackfillPageSize
+		oldest := until
+		got := 0
+		for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, f,
+			nostr.SubscriptionOptions{Label: "torii-backfill"}) {
+			if stored, _ := e.pub.Store(ev.Event); stored {
+				total.Add(1)
+			}
+			if attribute {
+				e.prof.OnEvent(url)
+			}
+			if ev.CreatedAt < oldest {
+				oldest = ev.CreatedAt
+			}
+			got++
+		}
+		if got == 0 || oldest >= until {
+			return // relay has nothing older
+		}
+		until = oldest - 1
 	}
 }
 
