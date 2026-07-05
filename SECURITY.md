@@ -30,6 +30,10 @@ in scope:
   another's feed, inbox, archive, or DMs is a bug.
 - **Blind DM transport**: torii never decrypts NIP-17 DMs and never stores a gift
   wrap addressed to a non-member. Any path that violates this is a bug.
+- **Keyless**: torii never holds or receives a member's private key. Private
+  (encrypted) NIP-51 list entries are decrypted by the member's own signer in the
+  dashboard; torii receives only the resulting reference tags. A path that needs a
+  member's key to function is a bug.
 - **Private posture**: torii never advertises itself and must not appear in a
   member's published relay lists.
 - **SSRF / resource abuse**: a member-supplied relay list should not be able to

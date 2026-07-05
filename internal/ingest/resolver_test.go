@@ -63,3 +63,22 @@ func TestReferencePointers(t *testing.T) {
 		t.Errorf("repost: missing reposted event ref")
 	}
 }
+
+func TestStripPrivateHints(t *testing.T) {
+	id, _ := nostr.IDFromHex(strings.Repeat("e", 64))
+	ptr := nostr.EventPointer{ID: id, Relays: []string{
+		"wss://relay.example.com",
+		"ws://127.0.0.1:7000", // loopback: must be dropped (SSRF)
+		"ws://10.1.2.3",       // private: must be dropped
+		"wss://good.example",
+	}}
+	got := stripPrivateHints(ptr).(nostr.EventPointer).Relays
+	if len(got) != 2 {
+		t.Fatalf("stripPrivateHints kept %v, want the 2 public relays", got)
+	}
+	for _, r := range got {
+		if r == "ws://127.0.0.1:7000" || r == "ws://10.1.2.3" {
+			t.Errorf("private/loopback hint %q survived", r)
+		}
+	}
+}

@@ -79,6 +79,7 @@ type Engine struct {
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
 	resolveSeen map[string]struct{} // ids already resolved this session
+	hydrateSem  chan struct{}       // shared ceiling on outbound list/private-ref hydration fetches
 
 	privMu   sync.RWMutex
 	priv     map[string]privRefs // memberHex -> ids/coords decrypted from their private lists
@@ -99,6 +100,10 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	e.dismissed = loadDismissed(e.dismissPath)
 	e.privPath = filepath.Join(dataDir, "privaterefs.json")
 	e.priv = loadPrivRefs(e.privPath)
+	// Init here (not in startResolver) so the dashboard's /api/privatelists path,
+	// which can arrive before Run starts the resolver, never writes a nil map.
+	e.resolveSeen = make(map[string]struct{})
+	e.hydrateSem = make(chan struct{}, 8)
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence

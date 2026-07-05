@@ -632,7 +632,10 @@ async function syncPrivateLists(){
       tags.push(t);
     }
   }
-  if(hadContent>0 && failed===hadContent) return; // decryption failed wholesale; don't wipe the set
+  // Skip on ANY decrypt failure: a replace-on-sync POST of a partial set would
+  // silently drop the failed lists' refs from protection. Better to keep the prior
+  // set intact and retry next login (when the signer can decrypt everything).
+  if(failed>0){ console.warn('torii: '+failed+' private list(s) could not be decrypted; skipping private-list sync'); return; }
   try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
 }
 async function boot(){

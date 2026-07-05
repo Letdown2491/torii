@@ -42,6 +42,56 @@ const maxListRefs = 500
 // (fetches referenced items for) and retention protects: see config.ContentListKinds.
 func isContentList(k nostr.Kind) bool { return slices.Contains(config.ContentListKinds, k) }
 
+// pointerFromTag maps a NIP-51 e/a reference tag to its pointer; ok is false for a
+// non-reference (p/t/word/relay) or malformed tag. Single source of the "which tags
+// are hydratable, and to what pointer type" rule.
+func pointerFromTag(t nostr.Tag) (nostr.Pointer, bool) {
+	if len(t) < 2 {
+		return nil, false
+	}
+	switch t[0] {
+	case "e":
+		if p, err := nostr.EventPointerFromTag(t); err == nil {
+			return p, true
+		}
+	case "a":
+		if p, err := nostr.EntityPointerFromTag(t); err == nil {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// stripPrivateHints returns ptr with any loopback/private relay hints removed, so a
+// hint from an untrusted tag can't aim torii's outbound fetch at an internal host.
+func stripPrivateHints(ptr nostr.Pointer) nostr.Pointer {
+	switch p := ptr.(type) {
+	case nostr.EventPointer:
+		p.Relays = publicHints(p.Relays)
+		return p
+	case nostr.EntityPointer:
+		p.Relays = publicHints(p.Relays)
+		return p
+	case nostr.ProfilePointer:
+		p.Relays = publicHints(p.Relays)
+		return p
+	}
+	return ptr
+}
+
+func publicHints(relays []string) []string {
+	if len(relays) == 0 {
+		return relays
+	}
+	out := make([]string, 0, len(relays))
+	for _, r := range relays {
+		if !isLocalOrPrivateURL(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (e *Engine) startResolver(ctx context.Context) {
 	e.resolveMu.Lock()
 	if e.resolveQ != nil { // already started
@@ -49,7 +99,6 @@ func (e *Engine) startResolver(ctx context.Context) {
 		return
 	}
 	e.resolveQ = make(chan nostr.Event, resolveQueue)
-	e.resolveSeen = make(map[string]struct{})
 	e.resolveMu.Unlock()
 	for i := 0; i < resolveWorkers; i++ {
 		go e.resolveWorker(ctx)
@@ -107,6 +156,10 @@ func (e *Engine) resolvePointer(ctx context.Context, ptr nostr.Pointer) {
 	if !e.markResolveSeen(ptr.AsTagReference()) {
 		return
 	}
+	// Drop loopback/private relay hints before handing the pointer to the SDK: the
+	// hints come from untrusted tags (a followed author's event, or a member's own
+	// bookmark) and would otherwise let torii be aimed at internal hosts (SSRF).
+	ptr = stripPrivateHints(ptr)
 	// A bare mention (nostr:npub / nprofile): hydrate the profile so the name
 	// renders; there's no event to fetch.
 	if pp, ok := ptr.(nostr.ProfilePointer); ok {
@@ -152,11 +205,9 @@ func referencePointers(evt nostr.Event) []nostr.Pointer {
 			events = append(events, p)
 		}
 	}
-	evPtr := func(t nostr.Tag) (nostr.Pointer, error) { return nostr.EventPointerFromTag(t) }
-	enPtr := func(t nostr.Tag) (nostr.Pointer, error) { return nostr.EntityPointerFromTag(t) }
-	addTagRefs := func(tag string, from func(nostr.Tag) (nostr.Pointer, error)) {
+	addTagRefs := func(tag string) {
 		for t := range evt.Tags.FindAll(tag) {
-			if p, err := from(t); err == nil {
+			if p, ok := pointerFromTag(t); ok {
 				addEvent(p)
 			}
 		}
@@ -182,12 +233,17 @@ func referencePointers(evt nostr.Event) []nostr.Pointer {
 			}
 		}
 	}
-	addTagRefs("q", evPtr)
+	// NIP-18 quotes are event references under the q tag name.
+	for t := range evt.Tags.FindAll("q") {
+		if p, err := nostr.EventPointerFromTag(t); err == nil {
+			addEvent(p)
+		}
+	}
 	// Bookmark/pin lists point at their contents by e (events) and a (addressable
 	// coordinates); hydrate both so a torii-only client can render the list.
 	if isContentList(evt.Kind) {
-		addTagRefs("e", evPtr)
-		addTagRefs("a", enPtr)
+		addTagRefs("e")
+		addTagRefs("a")
 	}
 	return append(events, profiles...)
 }

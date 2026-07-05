@@ -79,40 +79,30 @@ func (e *Engine) ProtectedIDs() map[nostr.ID]bool {
 func pointersFromTags(tags []nostr.Tag) []nostr.Pointer {
 	ptrs := make([]nostr.Pointer, 0, len(tags))
 	for _, t := range tags {
-		if len(t) < 2 {
-			continue
-		}
-		switch t[0] {
-		case "e":
-			if p, err := nostr.EventPointerFromTag(t); err == nil {
-				ptrs = append(ptrs, p)
-			}
-		case "a":
-			if p, err := nostr.EntityPointerFromTag(t); err == nil {
-				ptrs = append(ptrs, p)
-			}
+		if p, ok := pointerFromTag(t); ok {
+			ptrs = append(ptrs, p)
 		}
 	}
 	return ptrs
 }
 
-// hydratePointers fetches a batch of referenced pointers into the store with
-// bounded concurrency. Best-effort back-fill of missing items (resolvePointer
-// checks the local store first and dedups).
+// hydratePointers fetches a batch of referenced pointers into the store, bounded by
+// the engine-wide hydrateSem so many concurrent syncs can't multiply outbound fan-
+// out. Best-effort back-fill of missing items (resolvePointer checks the store
+// first and dedups).
 func (e *Engine) hydratePointers(ptrs []nostr.Pointer) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
 	for _, ptr := range ptrs {
 		if ctx.Err() != nil {
 			break
 		}
 		wg.Add(1)
-		sem <- struct{}{}
+		e.hydrateSem <- struct{}{}
 		go func(p nostr.Pointer) {
 			defer wg.Done()
-			defer func() { <-sem }()
+			defer func() { <-e.hydrateSem }()
 			e.resolvePointer(ctx, p)
 		}(ptr)
 	}
@@ -143,9 +133,13 @@ func loadPrivRefs(path string) map[string]privRefs {
 
 func (e *Engine) savePrivRefs() {
 	e.privMu.RLock()
-	b, err := json.Marshal(e.priv)
+	snap := make(map[string]privRefs, len(e.priv))
+	for k, v := range e.priv {
+		snap[k] = v
+	}
 	e.privMu.RUnlock()
-	if err == nil {
+	// Marshal the snapshot outside the lock (a maxed set is multi-MB).
+	if b, err := json.Marshal(snap); err == nil {
 		writeFileAtomic(e.privPath, b)
 	}
 }
