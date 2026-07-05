@@ -19,9 +19,10 @@ type RelayStat struct {
 	eosed       bool
 	gen         int // routing generation this relay belongs to
 
-	NegChecked   bool  // a negentropy reconcile has been attempted
-	NegSupported bool  // relay speaks NIP-77
-	NegGained    int64 // events pulled via negentropy
+	NegChecked   bool      // a negentropy reconcile has been attempted
+	NegSupported bool      // relay speaks NIP-77
+	NegCheckedAt time.Time // when we last probed NIP-77 support
+	NegGained    int64     // events pulled via negentropy
 }
 
 // DeadWeight is true for a relay we routed authors to that has produced nothing
@@ -96,7 +97,22 @@ func (p *Profiler) OnNegentropy(url string, supported bool, gained int64) {
 	}
 	s.NegChecked = true
 	s.NegSupported = supported
+	s.NegCheckedAt = time.Now()
 	s.NegGained += gained
+}
+
+// NegSkip reports whether a NIP-77 probe to url can be skipped right now: we
+// already checked it within `recheck` and it turned out not to speak negentropy.
+// Capable relays are never skipped, and an incapable one is re-probed once the
+// window elapses (in case it upgraded).
+func (p *Profiler) NegSkip(url string, recheck time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.relays[url]
+	if s == nil || !s.NegChecked || s.NegSupported {
+		return false
+	}
+	return time.Since(s.NegCheckedAt) < recheck
 }
 
 // Snapshot returns all relay stats, most productive first.

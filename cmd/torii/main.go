@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -28,6 +29,18 @@ import (
 	"torii/internal/torx"
 )
 
+// negNoticeFilter wraps the log output to swallow the SDK's expected negentropy
+// NOTICE lines. torii's own logs never contain "NOTICE from", so nothing of ours
+// is affected. log serializes Write calls, so this needs no locking.
+type negNoticeFilter struct{ w io.Writer }
+
+func (f negNoticeFilter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("NOTICE from")) && ingest.IsNegNotice(string(p)) {
+		return len(p), nil
+	}
+	return f.w.Write(p)
+}
+
 func main() {
 	configPath := flag.String("config", "config.toml", "path to the TOML config file")
 	verbose := flag.Bool("verbose", false, "keep the SDK's info-level logs (noisy)")
@@ -49,6 +62,13 @@ func main() {
 	if !*verbose {
 		nostr.InfoLogger.SetOutput(io.Discard)
 	}
+
+	// Drop the expected negentropy NOTICEs. The nip77 sync opens its own relay
+	// connection and logs incapable-relay notices through the std logger (bypassing
+	// the pool's notice handler), so this filter is the only place to catch them.
+	// They're handled — REQ backfill covers those relays and NegSkip stops us
+	// re-probing them — so they're pure noise. Real notices still pass through.
+	log.SetOutput(negNoticeFilter{log.Writer()})
 
 	// Route outbound source-relay connections (incl. .onion) through Tor.
 	if cfg.Tor.Enabled {

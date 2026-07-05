@@ -164,6 +164,13 @@ type statsResponse struct {
 	Series     []int       `json:"series"`
 	Kinds      []kindCount `json:"kinds"`
 	RelayRows  []relayRow  `json:"relayRows"`
+
+	// Scoped member view (non-owner): only the caller's own numbers, never the
+	// aggregate. Operational fields above stay zero and are withheld from members.
+	Scoped    bool  `json:"scoped,omitempty"`
+	Following int   `json:"following,omitempty"`
+	Notes     int64 `json:"notes,omitempty"`
+	Inbox     int64 `json:"inbox,omitempty"`
 }
 
 type kindCount struct {
@@ -182,7 +189,28 @@ type relayRow struct {
 	NegGained    int64  `json:"negGained"`
 }
 
-func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	owner := ""
+	if pk, ok := s.conf().OwnerPubkey(); ok {
+		owner = pk.Hex()
+	}
+
+	// A non-owner member sees only their own scoped numbers — never the relay's
+	// aggregate or operational internals (fleet, negentropy, DB size, other
+	// members' data). The owner operates the relay and sees everything.
+	if s.requestRole(r) < roleOwner {
+		pk, _ := s.currentPubkey(r)
+		ms := s.eng.MemberStats(pk)
+		writeJSON(w, statsResponse{
+			Name: s.conf().RelayInfo.Name, Owner: owner, ServiceURL: s.conf().ServiceURL,
+			Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled,
+			Members:   len(s.conf().ResolvedMembers()),
+			Scoped:    true,
+			Following: ms.Following, Notes: ms.Notes, Inbox: ms.Inbox,
+		})
+		return
+	}
+
 	relays, productive, dead, events := s.eng.Profiler().Totals()
 
 	var negCap, negChk int
@@ -213,10 +241,6 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 
 	kinds, stored := s.kindCounts()
 
-	owner := ""
-	if pk, ok := s.conf().OwnerPubkey(); ok {
-		owner = pk.Hex()
-	}
 	writeJSON(w, statsResponse{
 		Name: s.conf().RelayInfo.Name, Owner: owner, ServiceURL: s.conf().ServiceURL,
 		Onion: s.onionAddr(), Tor: s.conf().Tor.Enabled, Members: len(s.conf().ResolvedMembers()),

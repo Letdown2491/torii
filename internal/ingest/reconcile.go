@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"iter"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,26 @@ import (
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/nip77"
 )
+
+// negRecheck is how long a relay stays on the "doesn't speak NIP-77" skip list
+// before we probe it again (in case it upgraded). Long enough that a full day of
+// 3-hourly reconciles doesn't re-spam a relay that will just reject us.
+const negRecheck = 24 * time.Hour
+
+// IsNegNotice reports whether a relay NOTICE is just the expected complaint about
+// torii's negentropy probe. Those are handled (we fall back to REQ backfill) and
+// only clutter the log; genuine notices still surface. Exported so the log filter
+// in main can drop them — nip77 opens its own connection and logs incapable-relay
+// notices through the std logger, bypassing the pool's notice handler.
+func IsNegNotice(notice string) bool {
+	s := strings.ToLower(notice)
+	return strings.Contains(s, "neg-open") ||
+		strings.Contains(s, "neg-close") ||
+		strings.Contains(s, "neg-msg") ||
+		strings.Contains(s, "negentropy") ||
+		strings.Contains(s, "unknown envelope") ||
+		strings.Contains(s, "unknown message type")
+}
 
 // storeQuerier adapts our eventstore to nostr.Querier (no limit arg) so
 // negentropy can read which event ids we already hold for a filter.
@@ -54,9 +75,15 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 	src := storeQuerier{e.store}
 
 	var wg sync.WaitGroup
-	var gained, capable atomic.Int64
+	var gained, capable, skipped atomic.Int64
 	sem := make(chan struct{}, 6)
 	for relayURL, batch := range routing {
+		// Don't re-probe relays we recently learned can't do NIP-77 — they'd just
+		// reject us again. REQ backfill already keeps them covered.
+		if e.prof.NegSkip(relayURL, negRecheck) {
+			skipped.Add(1)
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(url string, authors []nostr.PubKey) {
@@ -77,6 +104,6 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 		}(relayURL, batch)
 	}
 	wg.Wait()
-	e.log.Printf("ingest: negentropy reconcile done — %d/%d relays NIP-77 capable, +%d events gap-filled",
-		capable.Load(), len(routing), gained.Load())
+	e.log.Printf("ingest: negentropy reconcile done — %d/%d relays NIP-77 capable, %d skipped (known incapable), +%d events gap-filled",
+		capable.Load(), len(routing)-int(skipped.Load()), skipped.Load(), gained.Load())
 }

@@ -65,6 +65,27 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	}
 }
 
+// MemberStats is a member's personal, isolation-scoped view for the dashboard:
+// only their own numbers, never the trusted group's aggregate.
+type MemberStats struct {
+	Following int   `json:"following"` // accounts they follow
+	Notes     int64 `json:"notes"`     // their own stored events
+	Inbox     int64 `json:"inbox"`     // events that tag them
+}
+
+// MemberStats computes the scoped counts a non-owner member is allowed to see.
+func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
+	e.followMu.RLock()
+	following := len(e.follows[member])
+	e.followMu.RUnlock()
+	if following > 0 {
+		following-- // the set includes the member themselves
+	}
+	notes, _ := e.store.CountEvents(nostr.Filter{Authors: []nostr.PubKey{member}})
+	inbox, _ := e.store.CountEvents(nostr.Filter{Tags: nostr.TagMap{"p": []string{member.Hex()}}})
+	return MemberStats{Following: following, Notes: int64(notes), Inbox: int64(inbox)}
+}
+
 // entitled reports whether member `who` may see event `evt`: their own post, a
 // post by an account they follow, or an event that tags them (their inbox).
 func (e *Engine) entitled(who nostr.PubKey, evt *nostr.Event) bool {
