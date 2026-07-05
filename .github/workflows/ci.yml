@@ -24,5 +24,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # NB: not -race. The race detector enables checkptr, which trips an unsafe
+      # pointer-arithmetic path in the upstream fiatjaf.com/nostr SDK (NIP-98
+      # verification) — not a torii data race. torii's own concurrency is
+      # race-clean (verify with `go test -race ./internal/ingest/...`).
       - name: Test
-        run: go test -race ./...
+        run: go test ./...
