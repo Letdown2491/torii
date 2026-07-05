@@ -9,6 +9,8 @@ import (
 	"fiatjaf.com/nostr/nip10"
 	"fiatjaf.com/nostr/nip27"
 	"fiatjaf.com/nostr/sdk"
+
+	"torii/internal/config"
 )
 
 // Reference resolution ("feed hydration") makes a torii-only feed self-contained.
@@ -36,14 +38,9 @@ const (
 // pathological list can't fan out without limit.
 const maxListRefs = 500
 
-// bookmarkKinds are the member lists whose referenced events torii actively
-// fetches so a client pointed only at torii can render them: pinned notes
-// (10001), bookmarks (10003), and categorized bookmark sets (30003). Retention
-// protects a broader set (any NIP-51 list, see retention.listKinds): torii keeps
-// a listed event if it's already present, but only hydrates these three.
-var bookmarkKinds = []nostr.Kind{10001, 10003, 30003}
-
-func isBookmarkKind(k nostr.Kind) bool { return slices.Contains(bookmarkKinds, k) }
+// isContentList reports whether a kind is one of the member lists torii hydrates
+// (fetches referenced items for) and retention protects: see config.ContentListKinds.
+func isContentList(k nostr.Kind) bool { return slices.Contains(config.ContentListKinds, k) }
 
 func (e *Engine) startResolver(ctx context.Context) {
 	e.resolveMu.Lock()
@@ -88,11 +85,11 @@ func (e *Engine) resolveWorker(ctx context.Context) {
 func (e *Engine) resolveRefs(ctx context.Context, evt nostr.Event) {
 	ptrs := referencePointers(evt)
 	refLimit := maxResolveRefs
-	if isBookmarkKind(evt.Kind) {
+	if isContentList(evt.Kind) {
 		refLimit = maxListRefs // bookmark/pin lists are meant to be deep
 	}
 	if len(ptrs) > refLimit {
-		if isBookmarkKind(evt.Kind) {
+		if isContentList(evt.Kind) {
 			e.log.Printf("resolve: list %s references %d items, hydrating the first %d",
 				evt.ID.Hex()[:8], len(ptrs), refLimit)
 		}
@@ -181,7 +178,7 @@ func referencePointers(evt nostr.Event) []nostr.Pointer {
 	addTagRefs("q", evPtr)
 	// Bookmark/pin lists point at their contents by e (events) and a (addressable
 	// coordinates); hydrate both so a torii-only client can render the list.
-	if isBookmarkKind(evt.Kind) {
+	if isContentList(evt.Kind) {
 		addTagRefs("e", evPtr)
 		addTagRefs("a", enPtr)
 	}
@@ -193,7 +190,7 @@ func referencePointers(evt nostr.Event) []nostr.Pointer {
 // after an import lands (those lists reference events by id that torii never
 // ingested); live list publishes are hydrated via OnMemberPublish.
 func (e *Engine) hydrateMemberLists(member nostr.PubKey) {
-	for evt := range e.store.QueryEvents(nostr.Filter{Authors: []nostr.PubKey{member}, Kinds: bookmarkKinds}, 128) {
+	for evt := range e.store.QueryEvents(nostr.Filter{Authors: []nostr.PubKey{member}, Kinds: config.ContentListKinds}, 128) {
 		e.enqueueRefs(evt)
 	}
 }

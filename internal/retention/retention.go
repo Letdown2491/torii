@@ -11,6 +11,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 
+	"torii/internal/config"
 	storepkg "torii/internal/store"
 )
 
@@ -118,17 +119,6 @@ func (g *GC) Once(ctx context.Context) {
 	g.enforceGlobalCap(ctx, now, exempt)
 }
 
-// listKinds are the member lists/sets whose e-referenced notes are kept as long
-// as they're listed: pins (10001), bookmarks (10003), and the note-collecting
-// sets (30001 legacy lists, 30003 bookmark sets, 30004 curation sets, 30005 video
-// curation sets). Broader than ingest's hydration (which only *fetches* items for
-// pins/bookmarks/bookmark-sets), narrower than "every NIP-51 kind": mute lists
-// (10000) are excluded on purpose (their e-refs are threads the member wants
-// hidden, not kept), and list kinds that carry no note e-refs (relay/interest/
-// emoji/follow lists) are omitted as they'd never contribute an id. Addressable
-// (a-tag) targets are replaceable and never age-pruned, so only e refs matter.
-var listKinds = []nostr.Kind{10001, 10003, 30001, 30003, 30004, 30005}
-
 // listScanCap bounds how many member list events referencedIDs scans per pass.
 // Generous (a member has at most a handful of lists plus per-category sets); a
 // warning fires if it's ever hit so protection can't silently go incomplete.
@@ -148,7 +138,7 @@ func (g *GC) referencedIDs(members map[nostr.PubKey]bool) map[nostr.ID]bool {
 	}
 	ids := make(map[nostr.ID]bool)
 	scanned := 0
-	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: listKinds}, listScanCap) {
+	for evt := range g.store.QueryEvents(nostr.Filter{Authors: authors, Kinds: config.ContentListKinds}, listScanCap) {
 		scanned++
 		for t := range evt.Tags.FindAll("e") {
 			if len(t) >= 2 {

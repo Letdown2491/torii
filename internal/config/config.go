@@ -164,6 +164,15 @@ var DefaultIngestKinds = []int{
 	30402, // classifieds
 }
 
+// ContentListKinds are the NIP-51 lists/sets that collect content a member curates
+// and wants to keep: pins (10001), bookmarks (10003), and the note-collecting sets
+// (30001 legacy lists, 30003 bookmark sets, 30004 curation sets, 30005 video
+// curation sets). torii both hydrates the items these reference (so a torii-only
+// client can render them) and exempts those items from retention pruning. Mute
+// lists (10000) are deliberately excluded (their refs are content to hide, not
+// keep), as are lists that carry no note references (relay/interest/emoji/follow).
+var ContentListKinds = []nostr.Kind{10001, 10003, 30001, 30003, 30004, 30005}
+
 // Default returns a Config with sane defaults for a private, single-box relay.
 func Default() *Config {
 	return &Config{
