@@ -111,7 +111,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	wotOnly := q.Get("all") != "1"   // inbox WoT filter on by default; all=1 shows everything
+	wotOnly := q.Get("all") != "1"       // inbox WoT filter on by default; all=1 shows everything
 	hiddenOnly := q.Get("hidden") == "1" // review mode: only the WoT-filtered items
 	items, next := s.eng.EventPage(pk, q.Get("view"), before, limit, wotOnly, hiddenOnly)
 	writeJSON(w, map[string]any{"items": items, "nextBefore": next})
@@ -144,7 +144,10 @@ func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid mode", http.StatusBadRequest)
 			return
 		}
-		s.eng.SetTrust(pk, target, body.Mode)
+		if !s.eng.SetTrust(pk, target, body.Mode) {
+			http.Error(w, "trust list is full (max 5000)", http.StatusConflict)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

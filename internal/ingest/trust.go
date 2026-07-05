@@ -49,9 +49,10 @@ func (e *Engine) TrustOverrides(member nostr.PubKey) (allow, block []string) {
 
 // SetTrust sets the override for target on member's list: mode "allow", "block",
 // or "clear". Copy-on-write so a query holding a trustFor snapshot is unaffected.
-func (e *Engine) SetTrust(member, target nostr.PubKey, mode string) {
+// Returns false (leaving the lists unchanged) when a full list can't take the new
+// entry, so the caller can report it instead of silently dropping.
+func (e *Engine) SetTrust(member, target nostr.PubKey, mode string) bool {
 	e.trustMu.Lock()
-	defer e.trustMu.Unlock()
 	if e.trust == nil {
 		e.trust = map[string]*trustSet{}
 	}
@@ -65,20 +66,36 @@ func (e *Engine) SetTrust(member, target nostr.PubKey, mode string) {
 			next.block[pk] = struct{}{}
 		}
 	}
-	delete(next.allow, target)
-	delete(next.block, target)
+	ok := true
 	switch mode {
 	case "allow":
-		if len(next.allow) < maxTrustPerMember {
+		if _, has := next.allow[target]; !has && len(next.allow) >= maxTrustPerMember {
+			ok = false
+		} else {
+			delete(next.block, target)
 			next.allow[target] = struct{}{}
 		}
 	case "block":
-		if len(next.block) < maxTrustPerMember {
+		if _, has := next.block[target]; !has && len(next.block) >= maxTrustPerMember {
+			ok = false
+		} else {
+			delete(next.allow, target)
 			next.block[target] = struct{}{}
 		}
+	case "clear":
+		delete(next.allow, target)
+		delete(next.block, target)
+	default:
+		ok = false
 	}
-	e.trust[member.Hex()] = next
-	e.saveTrustLocked()
+	if ok {
+		e.trust[member.Hex()] = next
+	}
+	e.trustMu.Unlock()
+	if ok {
+		e.saveTrust()
+	}
+	return ok
 }
 
 // trustFor snapshots a member's overrides for a query (nil if none). Safe to hold
@@ -91,27 +108,15 @@ func (e *Engine) trustFor(member nostr.PubKey) *trustSet {
 
 // inboxHidden decides whether an inbox event from author is hidden from member,
 // combining the manual overrides with the web-of-trust filter. The caller applies
-// this only when wot_inbox is on and the event is an inbox kind. Block wins, then
-// allow, then a direct follow, then WoT membership (fail-open if not loaded).
+// this only when wot_inbox is on and the event is an inbox kind. Precedence: block
+// wins, otherwise it's exactly wotFiltered (allow, then follow, then WoT).
 func inboxHidden(member, author nostr.PubKey, fs map[nostr.PubKey]struct{}, wf sdk.WotXorFilter, ts *trustSet) bool {
-	if author == member {
-		return false
-	}
 	if ts != nil {
 		if _, ok := ts.block[author]; ok {
 			return true
 		}
-		if _, ok := ts.allow[author]; ok {
-			return false
-		}
 	}
-	if _, follow := fs[author]; follow {
-		return false
-	}
-	if wf.Items == 0 {
-		return false
-	}
-	return !wf.Contains(author)
+	return wotFiltered(member, author, fs, wf, ts)
 }
 
 // wotFiltered reports whether an inbox event is hidden by the WoT graph AND the
@@ -150,6 +155,9 @@ func loadTrust(path string) map[string]*trustSet {
 		return out
 	}
 	for mh, tj := range raw {
+		if _, err := nostr.PubKeyFromHex(mh); err != nil {
+			continue // skip a garbage / hand-edited member key
+		}
 		ts := &trustSet{allow: map[nostr.PubKey]struct{}{}, block: map[nostr.PubKey]struct{}{}}
 		for _, h := range tj.Allow {
 			if pk, err := nostr.PubKeyFromHex(h); err == nil {
@@ -166,8 +174,11 @@ func loadTrust(path string) map[string]*trustSet {
 	return out
 }
 
-// saveTrustLocked marshals and writes the overrides. Caller holds trustMu.
-func (e *Engine) saveTrustLocked() {
+// saveTrust snapshots the overrides under a read lock, then marshals and writes
+// outside it (matching savePrivRefs/saveDismissed) so file I/O doesn't hold the
+// lock the query hot path reads under.
+func (e *Engine) saveTrust() {
+	e.trustMu.RLock()
 	raw := make(map[string]trustJSON, len(e.trust))
 	for mh, ts := range e.trust {
 		var tj trustJSON
@@ -179,6 +190,7 @@ func (e *Engine) saveTrustLocked() {
 		}
 		raw[mh] = tj
 	}
+	e.trustMu.RUnlock()
 	if b, err := json.Marshal(raw); err == nil {
 		writeFileAtomic(e.trustPath, b)
 	}
