@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -230,8 +229,6 @@ func (e *Engine) flushProtComments() {
 
 func loadProtComments(path string) map[string]map[string]bool {
 	m := map[string]map[string]bool{}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &m)
-	}
+	loadJSONFile(path, &m)
 	return m
 }

@@ -1,9 +1,12 @@
 package ingest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"log"
 	"os"
+	"path/filepath"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -75,10 +78,23 @@ func (e *Engine) dismissedBy(memberHex, id string) bool {
 
 func loadDismissed(path string) map[string]map[string]bool {
 	m := map[string]map[string]bool{}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &m)
-	}
+	loadJSONFile(path, &m)
 	return m
+}
+
+// loadJSONFile reads a JSON state file into dst. A missing file is normal (empty
+// state). A present-but-corrupt file is logged loudly rather than silently reset:
+// for the protection sets (private-list refs, kept comments) a silent reset can let
+// the next GC prune something that should have been kept, so the operator needs a
+// signal. The corrupt file is left in place (a later save overwrites it).
+func loadJSONFile(path string, dst any) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if err := json.Unmarshal(b, dst); err != nil {
+		log.Printf("state: %s is corrupt and is being ignored (%v); it will be overwritten on the next save", path, err)
+	}
 }
 
 func (e *Engine) saveDismissed() {
@@ -92,12 +108,30 @@ func (e *Engine) saveDismissed() {
 
 // writeFileAtomic writes b to path via a temp file + rename (best-effort). No-op
 // on an empty path. Callers marshal under their own locking, then hand off here.
+// writeFileAtomic writes b to path via a UNIQUE temp file + rename, so two
+// concurrent writers (different members saving state at once) can't interleave into
+// a shared ".tmp" and corrupt it. Failures are logged, not swallowed: a read-only
+// or full data dir would otherwise silently stop persisting dashboard state.
 func writeFileAtomic(path string, b []byte) {
 	if path == "" {
 		return
 	}
-	tmp := path + ".tmp"
-	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, path)
+	dir, base := filepath.Split(path)
+	f, err := os.CreateTemp(dir, base+".*.tmp")
+	if err != nil {
+		log.Printf("state: cannot write %s: %v", path, err)
+		return
+	}
+	tmp := f.Name()
+	_, werr := f.Write(b)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		log.Printf("state: cannot write %s: %v", path, cmp.Or(werr, cerr))
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("state: cannot persist %s: %v", path, err)
 	}
 }

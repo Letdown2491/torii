@@ -210,6 +210,13 @@ func Default() *Config {
 
 // Load reads and validates the TOML config at path.
 func Load(path string) (*Config, error) {
+	// A Docker bind-mount of a config file that doesn't exist yet creates an empty
+	// directory at the mount point; give that a clear message instead of a cryptic
+	// "is a directory" decode error.
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		return nil, fmt.Errorf("config path %s is a directory, not a file "+
+			"(if using Docker, create the config first: cp config.docker.toml.example config.docker.toml)", path)
+	}
 	c := Default()
 	if _, err := toml.DecodeFile(path, c); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)

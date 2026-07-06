@@ -87,15 +87,18 @@ only their own data.
 
 - **Overview**: relay identity, addresses, and at-a-glance stats (yours, or the
   relay aggregate for the owner).
-- **Inbox**: replies and mentions collected for you (searchable, paged); remove
-  items you don't want to see.
-- **Outbox**: your event archive (searchable, paged) with per-event delivery
+- **Notifications**: replies, mentions, reactions and zaps collected for you
+  (searchable, paged), filtered to your web of trust; remove items you don't want,
+  or toggle the filter to see everything.
+- **Archive**: your event archive (searchable, paged) with per-event delivery
   status. Import your history here, and delete your own events (signed NIP-09,
   propagated to your write relays).
 - **Sources** *(owner)*: the source-relay fleet, kind breakdown, and manual
   controls (backfill / reconcile / re-resolve / prune).
-- **Settings** *(owner)*: NIP-65 relay list, aggregation config, retention, Tor,
-  and network access; changes apply live (hot-reload).
+- **WoT**: your web of trust. Review the accounts being filtered from your
+  notifications, keep an allow/block list, and follow accounts your circle trusts.
+- **Settings** *(owner, in the account menu)*: NIP-65 relay list, aggregation
+  config, retention, Tor, and network access; most changes apply live (hot-reload).
 
 ## NIP compliance
 
@@ -134,7 +137,7 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 | **11** | Personal archive, member events kept indefinitely + on-demand history import · **done ✓** |
 | **12** | Delete, signed NIP-09 for your own events + local inbox remove · **done ✓** |
 | **13** | NIP-17/59 encrypted DM zone, blind transport (collect + route gift wraps), kind:10050 management, DM history import · **done ✓** |
-| 14 | *(optional)* Web-of-Trust ingestion / inbox filtering |
+| **14** | Web-of-Trust inbox filter (degree≤2), on by default, with a WoT dashboard tab (filtered-account review, allow/block, circle follow suggestions) · **done ✓** |
 |  | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
 
 ## Contributing & license

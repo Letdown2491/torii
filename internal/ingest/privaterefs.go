@@ -3,7 +3,6 @@ package ingest
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"sync"
 	"time"
 
@@ -136,9 +135,7 @@ func (e *Engine) hydrateAllPrivateRefs() {
 
 func loadPrivRefs(path string) map[string]privRefs {
 	m := map[string]privRefs{}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &m)
-	}
+	loadJSONFile(path, &m)
 	return m
 }
 

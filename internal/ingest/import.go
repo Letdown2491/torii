@@ -2,13 +2,13 @@ package ingest
 
 import (
 	"context"
-	"net"
-	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"fiatjaf.com/nostr"
+
+	"torii/internal/netx"
 )
 
 // maxImportExtraRelays caps the member-supplied relay list so an import can't be
@@ -33,19 +33,11 @@ func sanitizeImportRelays(extra []string) []string {
 	return out
 }
 
+// isLocalOrPrivateURL is the SSRF guard for outbound relay dials. It delegates to
+// netx.IsPrivateURL, which also resolves hostnames (so a name pointing into private
+// space is rejected, not just a literal private IP).
 func isLocalOrPrivateURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return true // unparseable — reject
-	}
-	host := u.Hostname()
-	if host == "" || host == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
-	}
-	return false // a hostname (e.g. relay.example.com) — allow
+	return netx.IsPrivateURL(raw)
 }
 
 // maxImportPages bounds how deep an import walks each relay — generous, since the

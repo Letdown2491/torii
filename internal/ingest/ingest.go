@@ -351,19 +351,18 @@ func (e *Engine) conf() *config.Config { return e.cfg.Load() }
 // discovery changes take effect without a restart.
 func (e *Engine) Reload(nc *config.Config) {
 	e.cfg.Store(nc)
-	if len(nc.Discovery.Relays) > 0 {
-		rs := sdk.NewRelayStream(nc.Discovery.Relays...)
-		e.sys.RelayListRelays = rs
-		e.sys.FollowListRelays = rs
-		e.sys.MetadataRelays = rs
-		e.sys.FallbackRelays = rs
-	}
+	// The sys.*Relays streams are set once in New and deliberately NOT reassigned
+	// here: the SDK reads those fields lock-free from ingestion goroutines, so
+	// swapping them live would be a data race. A change to [discovery].relays
+	// therefore takes effect on restart (the dashboard save note says as much).
 	e.TriggerResolve()
 }
 
 // Close stops the live feed, persists the reputation profile, and releases SDK resources.
 func (e *Engine) Close() {
 	e.stopStream()
+	e.flushThreadCtx()    // persist synchronously: the debounced writer's ctx-done
+	e.flushProtComments() // flush races process exit, so don't rely on it alone
 	e.rep.Save()
 	e.sys.Close()
 }

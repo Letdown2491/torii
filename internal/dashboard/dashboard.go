@@ -19,6 +19,7 @@ import (
 
 	"torii/internal/config"
 	"torii/internal/ingest"
+	"torii/internal/netx"
 	"torii/internal/retention"
 	storepkg "torii/internal/store"
 )
@@ -125,6 +126,15 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 // third-party host, defeating Tor), and the same-origin response satisfies the
 // strict img-src CSP. The fetch uses the default transport, so it's Tor-routed
 // when Tor is enabled.
+// avatarClient fetches profile pictures without following redirects (so a redirect
+// to a private address can't bypass the SSRF pre-check) and with its own timeout.
+// Transport is nil, so it uses http.DefaultTransport at request time, which torx
+// swaps for the Tor dialer when Tor is enabled: proxying stays Tor-routed.
+var avatarClient = &http.Client{
+	Timeout:       12 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	pk, ok := s.currentPubkey(r)
 	if !ok {
@@ -138,12 +148,20 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no avatar", http.StatusNotFound)
 		return
 	}
+	// SSRF guard: a member controls their own kind:0 picture URL, so refuse to let
+	// torii fetch loopback/private/link-local targets (e.g. cloud metadata). The
+	// check resolves hostnames too. Redirects are not followed (a 3xx would be
+	// rejected below as not-an-image), so a redirect can't slip past this check.
+	if netx.IsPrivateURL(picture) {
+		http.Error(w, "no avatar", http.StatusNotFound)
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, picture, nil)
 	if err != nil {
 		http.Error(w, "bad avatar url", http.StatusBadGateway)
 		return
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := avatarClient.Do(req)
 	if err != nil {
 		http.Error(w, "avatar fetch failed", http.StatusBadGateway)
 		return
@@ -408,7 +426,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	var p settingsPayload
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&p); err != nil {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -482,7 +500,7 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, map[string]string{"status": "applied", "note": "applied live · disabling Tor or changing the bind address still needs a restart"})
+	writeJSON(w, map[string]string{"status": "applied", "note": "applied live · disabling Tor, changing the bind address, or changing discovery relays still needs a restart"})
 }
 
 // onionAddr reads the Tor hidden-service hostname file, if configured.

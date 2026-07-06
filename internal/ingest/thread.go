@@ -3,7 +3,6 @@ package ingest
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -297,8 +296,6 @@ func (e *Engine) flushThreadCtx() {
 
 func loadThreadCtx(path string) map[string]map[string]bool {
 	m := map[string]map[string]bool{}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &m)
-	}
+	loadJSONFile(path, &m)
 	return m
 }

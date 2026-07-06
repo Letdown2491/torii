@@ -280,7 +280,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 			Since  int64    `json:"since"`
 			Relays []string `json:"relays"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body)
 		s.eng.StartImport(pk, body.Since, body.Relays)
 	}
 	writeJSON(w, s.eng.ImportStatus(pk))
@@ -358,7 +358,7 @@ func (s *Server) handleDismiss(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body); err != nil {
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
 	}
