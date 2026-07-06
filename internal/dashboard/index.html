@@ -156,7 +156,7 @@
   .mem .id{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
   .mem .rm{margin-left:auto;color:var(--faint);cursor:pointer;background:none;border:none;font-size:14px}
   .iav{flex:none;width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--sans);font-size:11px;font-weight:600;color:#fff;letter-spacing:.01em}
-  .mname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+  .mname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
   .srow{display:flex;align-items:center;gap:.65rem;padding:.55rem .65rem;border:1px solid var(--hair);border-radius:9px;margin-bottom:.45rem}
   .srow .sinfo{min-width:0;flex:1}
   .srow .sname{display:flex;align-items:baseline;gap:.5rem;font-size:12.5px;color:var(--ink);overflow:hidden}
@@ -164,6 +164,16 @@
   .srow .scount{flex:none;font-size:11px;color:var(--shu-ink)}
   .srow .ssample{font-size:11px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:.15rem}
   .srow .sact{flex:none;display:flex;gap:.35rem}
+  .wtabs{display:flex;gap:1.4rem;margin:1.4rem 0 .2rem;border-bottom:1px solid var(--hair)}
+  .wtab{background:none;border:none;border-bottom:2px solid transparent;padding:.5rem .1rem;margin-bottom:-1px;font-family:var(--sans);font-size:13px;color:var(--dim);cursor:pointer}
+  .wtab:hover{color:var(--ink-2)}
+  .wtab.active{color:var(--ink);border-bottom-color:var(--shu)}
+  .rbtn{display:inline-flex;align-items:center;text-decoration:none;font-family:var(--sans);font-size:11.5px;line-height:1;padding:.4rem .7rem;border-radius:7px;border:1px solid var(--line);background:var(--panel-2);color:var(--ink-2);cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+  .rbtn:hover{border-color:var(--dim);color:var(--ink)}
+  .rbtn:disabled{opacity:.5;cursor:default}
+  .rbtn.primary{border-color:rgba(108,191,147,.4);color:var(--jade)}
+  .rbtn.primary:hover{background:var(--jade-soft);border-color:var(--jade)}
+  .rbtn.danger:hover{border-color:var(--shu);color:var(--shu-ink);background:var(--shu-soft)}
   .mem .rm:hover{color:var(--shu)}
   .tgl{flex:none;width:34px;height:19px;border-radius:99px;background:var(--panel-2);border:1px solid var(--line);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
   .tgl::after{content:"";position:absolute;top:1.5px;left:1.5px;width:14px;height:14px;border-radius:99px;background:var(--dim);transition:transform .15s,background .15s}
@@ -356,20 +366,28 @@
     <div class="block">
       <h3 class="paneh">Web of trust <span class="sub">tune your notification filter</span></h3>
       <p class="cap">Notifications are filtered to your web of trust (people you follow, plus their follows). <span id="trust-status"></span> Rescue anyone the filter missed with <b>allow</b>, or silence someone with <b>block</b>. Allow and block take effect only while the web-of-trust filter is on.</p>
-      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Your circle also follows <span class="sub" style="text-transform:none;letter-spacing:0">accounts many of your follows trust, that you don't</span></h4>
-      <div id="trust-suggest"><p class="hint">loading…</p></div>
-      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Filtered accounts <span class="sub" style="text-transform:none;letter-spacing:0">busiest first</span></h4>
-      <div id="trust-senders"><p class="hint">loading…</p></div>
-      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .5rem">Always show</h4>
-      <div id="trust-allow"></div>
-      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.2rem 0 .5rem">Never show</h4>
-      <div id="trust-block"></div>
-      <div class="addbar" style="display:flex;gap:.5rem;margin-top:.8rem">
-        <input class="field" id="trust-add" placeholder="npub or hex" autocomplete="off" style="flex:1">
-        <button class="btn" id="trust-allow-btn">Allow</button>
-        <button class="btn" id="trust-block-btn">Block</button>
+      <nav class="wtabs">
+        <button class="wtab active" data-wtab="filtered">Filtered</button>
+        <button class="wtab" data-wtab="circle">Suggestions</button>
+      </nav>
+      <div class="wtabpane" id="wtab-filtered">
+        <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Filtered accounts <span class="sub" style="text-transform:none;letter-spacing:0">busiest first</span></h4>
+        <div id="trust-senders"><p class="hint">loading…</p></div>
+        <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .5rem">Always show</h4>
+        <div id="trust-allow"></div>
+        <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.2rem 0 .5rem">Never show</h4>
+        <div id="trust-block"></div>
+        <div class="addbar" style="display:flex;gap:.5rem;margin-top:.8rem">
+          <input class="field" id="trust-add" placeholder="npub or hex" autocomplete="off" style="flex:1">
+          <button class="btn" id="trust-allow-btn">Allow</button>
+          <button class="btn" id="trust-block-btn">Block</button>
+        </div>
+        <span class="evcount" id="trust-note"></span>
       </div>
-      <span class="evcount" id="trust-note"></span>
+      <div class="wtabpane" id="wtab-circle" hidden>
+        <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Your circle also follows <span class="sub" style="text-transform:none;letter-spacing:0">accounts many of your follows trust, that you don't</span></h4>
+        <div id="trust-suggest"><p class="hint">loading…</p></div>
+      </div>
     </div>
   </section>
 
@@ -703,7 +721,7 @@ async function signIn(){
     const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
     if(!r.ok){ msg.textContent=(await r.text())||'sign-in rejected'; $('signin').disabled=false; return; }
     const j=await r.json();
-    applyIdentity(j.role, j.pubkey); startDashboard(); loadProfile(); syncPrivateLists();
+    applyIdentity(j.role, j.pubkey); applyWotVisibility(j.wot); startDashboard(); loadProfile(); syncPrivateLists();
   }catch(e){ msg.textContent='Sign-in cancelled or failed.'; }
   $('signin').disabled=false;
 }
@@ -899,12 +917,14 @@ function idAv(pk,name){
   return `<span class="iav" style="background:hsl(${hue} 46% 40%)">${esc(init)}</span>`;
 }
 function idNm(pk,name){ return name&&name.trim()?esc(name):`<span style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span>`; }
+// A "view" link to the account's njump profile page, opened in a new tab.
+function viewLink(npub){ return npub?`<a class="rbtn" href="https://njump.me/${esc(npub)}" target="_blank" rel="noopener noreferrer" title="view profile on njump">view</a>`:''; }
 function senderCard(s){
   const sample=s.sample&&s.sample.trim()?s.sample:kindName(s.kind);
-  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact"><button class="idel" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="evx" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
+  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact">${viewLink(s.npub)}<button class="rbtn" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="rbtn danger" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
 }
 function trustRow(o){
-  return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span><button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
+  return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span>${viewLink(o.npub)}<button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
 }
 async function refreshTrustLists(){
   let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={}; }
@@ -919,7 +939,15 @@ async function refreshTrustLists(){
   parts.push((ov.block||[]).length+' blocked');
   $('trust-status').textContent='Web of trust: '+parts.join(' · ')+'.';
 }
-TABLOADERS.trust=async function(){ await refreshTrustLists(); loadSuggestions(); };
+let circleLoaded=false;
+function showWtab(name){
+  document.querySelectorAll('#pane-trust .wtab').forEach(t=>t.classList.toggle('active',t.dataset.wtab===name));
+  $('wtab-filtered').hidden=name!=='filtered';
+  $('wtab-circle').hidden=name!=='circle';
+  if(name==='circle'&&!circleLoaded){ circleLoaded=true; loadSuggestions(); } // lazy: the tally + name fetch only run if you look
+}
+document.querySelectorAll('#pane-trust .wtab').forEach(t=>t.onclick=()=>showWtab(t.dataset.wtab));
+TABLOADERS.trust=async function(){ circleLoaded=false; showWtab('filtered'); await refreshTrustLists(); };
 async function setTrust(pk,mode){
   $('trust-note').textContent='';
   try{ const r=await fetch('/api/trust',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pubkey:pk,mode})}); if(!r.ok){ $('trust-note').textContent=(await r.text())||'failed'; return; } }catch(e){ return; }
@@ -927,10 +955,10 @@ async function setTrust(pk,mode){
 }
 // ---- "Your circle also follows": accounts your follows trust that you don't ----
 function suggestCard(s){
-  return `<div class="srow" data-pk="${esc(s.pubkey)}">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${fmt(s.vouchers)} of your follows</span></div></div><div class="sact"><button class="idel" data-follow="${esc(s.pubkey)}" title="follow this account">Follow</button><button class="evx" data-sug="${esc(s.pubkey)}" title="block from your inbox">block</button></div></div>`;
+  return `<div class="srow" data-pk="${esc(s.pubkey)}">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${fmt(s.vouchers)} of your follows</span></div></div><div class="sact">${viewLink(s.npub)}<button class="rbtn primary" data-follow="${esc(s.pubkey)}" title="follow this account">Follow</button><button class="rbtn danger" data-sug="${esc(s.pubkey)}" title="block from your inbox">block</button></div></div>`;
 }
 async function loadSuggestions(){
-  let list; try{ list=await (await fetch('/api/wot/suggest')).json(); }catch(e){ list=[]; }
+  let list; try{ list=await (await fetch('/api/wot/suggest')).json(); }catch(e){ $('trust-suggest').innerHTML='<p class="hint">Could not load suggestions. Try again in a moment.</p>'; return; }
   $('trust-suggest').innerHTML=(list&&list.length)?list.map(suggestCard).join(''):'<p class="hint">No suggestions yet. They build as your follows resolve.</p>';
 }
 // Keyless follow: append the account to your kind:3, sign with your NIP-07 signer,

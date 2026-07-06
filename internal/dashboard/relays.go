@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 
 	"torii/internal/config"
 )
@@ -204,9 +205,11 @@ func (s *Server) handleFollows(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// namedPub is a pubkey with its resolved display name, for the WoT override lists.
+// namedPub is a pubkey with its resolved display name and npub, for the WoT
+// override lists (name to show, npub for the "view" link).
 type namedPub struct {
 	Pubkey string `json:"pubkey"`
+	Npub   string `json:"npub"`
 	Name   string `json:"name"`
 }
 
@@ -222,7 +225,7 @@ func (s *Server) withNames(hexes []string) []namedPub {
 	}
 	cards := s.eng.ProfileCards(pks)
 	for _, pk := range pks {
-		out = append(out, namedPub{Pubkey: pk.Hex(), Name: cards[pk].Name})
+		out = append(out, namedPub{Pubkey: pk.Hex(), Npub: nip19.EncodeNpub(pk), Name: cards[pk].Name})
 	}
 	return out
 }

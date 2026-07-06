@@ -288,7 +288,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.cookieSecure(),
 		Expires: time.Now().Add(sessionTTL),
 	})
-	writeJSON(w, map[string]string{"role": rl.String(), "pubkey": pk.Hex()})
+	writeJSON(w, map[string]any{
+		"role": rl.String(), "pubkey": pk.Hex(),
+		"wot": s.conf().WoTInboxEnabled(),
+	})
 }
 
 // handleLogout clears the session.

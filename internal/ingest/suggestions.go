@@ -1,10 +1,13 @@
 package ingest
 
 import (
+	"context"
 	"sort"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 )
 
 // "Your circle also follows": the useful signal in the trust neighborhood. A node
@@ -17,13 +20,14 @@ const (
 	maxSuggestScan  = 300  // follows sampled for the tally (bounds cost, like the old graph)
 	maxFollowTags   = 5000 // p-tags read per kind:3; a follow list is third-party data
 	minSuggestVouch = 2    // an account needs this many vouching follows to suggest
-	maxSuggestKeep  = 60   // cache at most this many; the UI shows the top ~40
+	maxSuggestKeep  = 40   // cache/resolve at most this many; matches what the UI shows
 )
 
 // Suggestion is one recommendation: an account followed by many of the member's
 // follows but not by the member, with the voucher count that ranks it.
 type Suggestion struct {
 	Pubkey   string `json:"pubkey"`
+	Npub     string `json:"npub"`
 	Name     string `json:"name"`
 	Vouchers int    `json:"vouchers"`
 }
@@ -147,8 +151,46 @@ func (e *Engine) scanSuggestions(member nostr.PubKey) []Suggestion {
 	cards := e.ProfileCards(pks)
 	for i := range out {
 		if pk, err := nostr.PubKeyFromHex(out[i].Pubkey); err == nil {
+			out[i].Npub = nip19.EncodeNpub(pk)
 			out[i].Name = cards[pk].Name
 		}
 	}
+	e.resolveNames(out) // fetch kind:0 for the ones the store didn't have
 	return out
+}
+
+// resolveNames fills empty display names by fetching kind:0 over the network,
+// bounded by concurrency and its own deadline. Suggested accounts are degree-2, so
+// torii often hasn't ingested their profile; a name makes the list legible.
+// FetchProfileMetadata persists what it finds, so later loads are store-only. Its
+// context is detached from the request on purpose: a client disconnect must not
+// abort in-flight fetches (they still populate the cache) nor let the SDK negative-
+// cache a blank profile globally. Each goroutine writes a distinct slice index.
+func (e *Engine) resolveNames(out []Suggestion) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 12)
+	for i := range out {
+		if out[i].Name != "" {
+			continue
+		}
+		pk, err := nostr.PubKeyFromHex(out[i].Pubkey)
+		if err != nil {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, pk nostr.PubKey) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pm := e.sys.FetchProfileMetadata(ctx, pk)
+			if pm.Name != "" {
+				out[i].Name = pm.Name
+			} else {
+				out[i].Name = pm.DisplayName
+			}
+		}(i, pk)
+	}
+	wg.Wait()
 }
