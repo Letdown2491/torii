@@ -72,6 +72,17 @@ func main() {
 			"dashboard session cookies won't be Secure and NIP-98 login binding may not match. "+
 			"Set service_url to your public wss:// URL.", cfg.ServiceURL)
 	}
+	// The AUTH-lockout guard: NIP-42 requires the client-signed relay URL to match
+	// what the relay computes for itself. Behind a TLS proxy that doesn't forward
+	// X-Forwarded-Host/Proto, torii derives ws://internal-host and rejects every
+	// client's AUTH tag, so with AuthRequired the whole relay is unreachable and
+	// silent. Warn on any non-loopback bind that hasn't set service_url.
+	if cfg.ServiceURL == "" && isNonLoopbackBind(cfg.ListenAddr) {
+		log.Printf("WARNING: listen_addr=%q is not loopback and service_url is unset. If torii is "+
+			"behind a TLS-terminating proxy, clients sign NIP-42 AUTH for wss://<public-host> while "+
+			"torii computes a different URL, so every AUTH is rejected and the relay is unreachable. "+
+			"Set service_url to your public wss:// URL.", cfg.ListenAddr)
+	}
 
 	// Quiet the SDK's per-event info spam unless asked for it.
 	if !*verbose {
@@ -163,6 +174,32 @@ func main() {
 			})
 		}
 	}
+
+	// The stored (REQ) path is scoped above, but live events reach clients through a
+	// separate broadcast path. Without this hook khatru pushes every ingested event
+	// to any subscription whose filter matches, ignoring entitlement, which would
+	// leak one member's feed/inbox (and DM gift-wrap metadata) to another on a live
+	// subscription. Gate the live path with the same per-member rules as ScopeRead.
+	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, evt nostr.Event) (prevent bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				logRecover("PreventBroadcast", r)
+				prevent = true // on any panic, fail closed (don't deliver)
+			}
+		}()
+		// A live listener can only exist for an authenticated member (readGate
+		// rejects an unauthed/non-member REQ before a subscription is registered),
+		// so gating on "has an authed key" is sufficient; CanServe scopes the rest.
+		n := len(ws.AuthedPublicKeys)
+		if n == 0 {
+			return true // unauthenticated connection: deliver nothing
+		}
+		return !eng.CanServe(ws.AuthedPublicKeys[n-1], &evt)
+	}
+	// NIP-40 expiration is already wired by UseEventstore (relay.go), which starts
+	// khatru's expiration manager and advertises NIP-40. torii's contribution is the
+	// serve-time expired() filter in ScopeRead/CanServe, so an expired event is never
+	// served even in the window before the manager deletes it from the store.
 
 	// Route-only for other people's mail: a member sending a NIP-17 DM publishes a
 	// gift wrap addressed to the recipient (a non-member). torii forwards it (via
@@ -400,6 +437,23 @@ func (c *connLogger) log(ip string) {
 
 // logRecover reports a contained panic from one of torii's khatru hooks.
 func logRecover(hook string, r any) { log.Printf("panic in %s (recovered): %v", hook, r) }
+
+// isNonLoopbackBind reports whether a listen address is bound to something other
+// than loopback (all-interfaces, a LAN/Tailscale IP, or a non-localhost host),
+// i.e. a bind where a missing service_url could break NIP-42 AUTH behind a proxy.
+func isNonLoopbackBind(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return true // all interfaces
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsLoopback()
+	}
+	return host != "localhost" // a hostname other than localhost
+}
 
 // recoverSeq wraps event-query construction AND iteration so a panic in either is
 // logged and ends the sequence, instead of propagating up khatru's per-message

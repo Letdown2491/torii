@@ -6,7 +6,14 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip40"
 )
+
+// expired reports whether an event has a NIP-40 expiration tag that is in the past.
+func expired(evt *nostr.Event) bool {
+	exp := nip40.GetExpiration(evt.Tags)
+	return exp != -1 && exp < nostr.Now()
+}
 
 // Per-member read isolation. torii aggregates every member's feed and inbox into
 // one shared store, but each member is an isolated tenant: they may read only the
@@ -25,6 +32,32 @@ import (
 // starve a legitimate page (we drop non-entitled events, then cap at the caller's
 // limit). Bounded so a huge requested limit can't blow up the query.
 const scopeOverfetch = 4
+
+// CanServe reports whether member `who` may receive evt on a LIVE subscription. It
+// applies the same isolation + web-of-trust rules ScopeRead applies to stored
+// reads, so the broadcast (live) path and the REQ (stored) path return the same
+// scoped view. Backs the relay's PreventBroadcast hook: without it, khatru would
+// push every ingested event to any matching subscription, leaking one member's
+// feed/inbox (and DM gift-wrap metadata) to another.
+func (e *Engine) CanServe(who nostr.PubKey, evt *nostr.Event) bool {
+	if expired(evt) {
+		return false // NIP-40: never broadcast an expired event
+	}
+	e.followMu.RLock()
+	fs := e.follows[who]
+	e.followMu.RUnlock()
+	if !entitled(fs, who, evt) {
+		// Not entitled: readable only as backfilled thread context, which (like
+		// ScopeRead) is exempt from the WoT filter.
+		tc := e.threadSet(who.Hex())
+		return tc != nil && tc[evt.ID.Hex()]
+	}
+	if e.conf().WoTInboxEnabled() && isInboxKind(evt.Kind) &&
+		inboxHidden(who, evt.PubKey, fs, e.wotFor(who), e.trustFor(who)) {
+		return false // entitled inbox item, but outside the member's web of trust
+	}
+	return true
+}
 
 // ScopeRead wraps a store query with per-member read isolation for member `who`.
 // By-id queries pass through untouched: the caller already holds the id and the
@@ -71,6 +104,9 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	return func(yield func(nostr.Event) bool) {
 		n := 0
 		for evt := range query(ctx, q) {
+			if expired(&evt) {
+				continue // NIP-40: never serve an event past its expiration
+			}
 			// Thread context: replies torii backfilled for a conversation this member
 			// is in are readable even though the member neither authored nor follows
 			// their author and wasn't p-tagged. Checked only for events that fail

@@ -100,6 +100,31 @@ only their own data.
 - **Settings** *(owner, in the account menu)*: NIP-65 relay list, aggregation
   config, retention, Tor, and network access; most changes apply live (hot-reload).
 
+## Using torii with a client
+
+torii is not a general public relay, and it behaves differently from one on
+purpose. Point a normal nostr client at it, but know what to expect:
+
+- **Use it as your primary (ideally only) relay.** torii serves a curated mirror
+  of your world: your own events, your follows' events, and your inbox. Added as
+  one relay among many, its scoped results merge confusingly with other relays'
+  full results. It never lists itself in your NIP-65, so it stays your private
+  back-end.
+- **Your client must speak NIP-42.** All reads require auth; a client that can't
+  authenticate sees an empty relay (Damus, Amethyst, Primal, nostrudel, Coracle
+  all handle it automatically).
+- **A "global" / "explore" feed will be empty**, and a stranger's profile you
+  don't follow won't resolve. That's the design: torii mirrors your follow graph
+  and inbox, not the whole network. Fetching a specific note or profile by id
+  still works.
+- **Notifications are filtered to your web of trust** (people you follow plus
+  their follows). A mention from a brand-new account outside that graph is held
+  back; review and rescue it from the WoT tab in the dashboard. Toggle the filter
+  off in Settings if you'd rather see everything.
+- **Engagement (reactions, zaps) reflects your circle.** torii aggregates your
+  follows' reactions and zaps, so like/zap counts show your network's engagement,
+  not the whole network's.
+
 ## NIP compliance
 
 torii is a *relay*, so it speaks the relay wire protocol strictly and stores

@@ -108,7 +108,7 @@ type RetentionTier struct {
 // in each tier, shared by Default() below and the dashboard's settings form so
 // the two can't silently diverge.
 var (
-	TierNotes = []int{1, 6, 16, 1111}                   // notes, reposts, comments
+	TierNotes = []int{1, 6, 16, 1111, 7, 9735}          // notes, reposts, comments, reactions, zaps
 	TierMedia = []int{20, 21, 22, 34235, 34236}         // pictures, videos
 	TierLong  = []int{9802, 1337, 30023, 30818, 30402}  // highlights, code, articles, wiki, classifieds
 )
@@ -159,6 +159,7 @@ var DefaultIngestKinds = []int{
 	1,                    // short text notes
 	6, 16,                // reposts / generic reposts
 	1111,                 // comments
+	7, 9735,              // reactions, zaps (so engagement counts on follows' notes aren't zero)
 	20,                   // pictures
 	21, 22, 34235, 34236, // videos (incl. addressable)
 	9802,  // highlights
