@@ -499,7 +499,9 @@
         <p class="cap">Most apply live; interval changes (refresh / reconcile) apply on restart. Leave a field blank to reset it to the default.</p>
         <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
-        <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
+        <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
+        <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_thread" role="switch" tabindex="0" aria-checked="false" title="backfill the full reply subtree of conversations you're in, so a torii-only client renders whole threads"></span> thread completion</div>
+        <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_comments" role="switch" tabindex="0" aria-checked="false" title="backfill and keep comments on your own articles and other addressable content"></span> comment backfill</div>
         <div class="row2">
           <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval, restart to apply"></div>
           <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
@@ -783,6 +785,8 @@ TABLOADERS.aggregator=async function(){
   $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',!!a.negentropySync);
   $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',!!a.avoidDeadRelays);
   $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
+  $('adv_thread').classList.toggle('on',a.threadCompletion);$('adv_thread').setAttribute('aria-checked',!!a.threadCompletion);
+  $('adv_comments').classList.toggle('on',a.commentBackfill);$('adv_comments').setAttribute('aria-checked',!!a.commentBackfill);
   $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
   $('savenote2').textContent='';
@@ -797,6 +801,8 @@ function syncKeepForever(){
 $('adv_neg').onclick=()=>flip($('adv_neg'));
 $('adv_dead').onclick=()=>flip($('adv_dead'));
 $('adv_wot').onclick=()=>flip($('adv_wot'));
+$('adv_thread').onclick=()=>flip($('adv_thread'));
+$('adv_comments').onclick=()=>flip($('adv_comments'));
 
 // ---- relays tab (NIP-65 editor) ----
 function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox: torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox: people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
@@ -1096,7 +1102,8 @@ async function saveSettings(){
       refreshMinutes:+$('adv_refresh').value,initialLookbackHours:+$('adv_lookback').value,
       backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
       reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
-      negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on')
+      negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on'),
+      threadCompletion:$('adv_thread').classList.contains('on'),commentBackfill:$('adv_comments').classList.contains('on')
     }
   };
   const notes=[$('savenote'),$('savenote2'),$('retnote')];

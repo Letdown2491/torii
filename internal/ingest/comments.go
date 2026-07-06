@@ -58,6 +58,9 @@ func (e *Engine) startCommentSweeper(ctx context.Context) {
 }
 
 func (e *Engine) sweepComments(ctx context.Context) {
+	if !e.conf().CommentBackfillEnabled() {
+		return
+	}
 	for _, m := range memberPubkeys(e.conf()) {
 		if ctx.Err() != nil {
 			return

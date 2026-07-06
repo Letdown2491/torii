@@ -356,6 +356,8 @@ type settingsPayload struct {
 		NegentropySync       bool `json:"negentropySync"`
 		AvoidDeadRelays      bool `json:"avoidDeadRelays"`
 		WoTInbox             bool `json:"wotInbox"`
+		ThreadCompletion     bool `json:"threadCompletion"`
+		CommentBackfill      bool `json:"commentBackfill"`
 	} `json:"advanced"`
 	WoTSize int `json:"wotSize"` // read-only: accounts in the viewer's web of trust
 }
@@ -396,6 +398,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.Advanced.NegentropySync = ing.NegentropySync
 	p.Advanced.AvoidDeadRelays = ing.AvoidDeadRelays
 	p.Advanced.WoTInbox = s.conf().WoTInboxEnabled()
+	p.Advanced.ThreadCompletion = s.conf().ThreadCompletionEnabled()
+	p.Advanced.CommentBackfill = s.conf().CommentBackfillEnabled()
 	if pk, ok := s.currentPubkey(r); ok {
 		p.WoTSize = s.eng.WoTSize(pk) // 0 until the trust graph loads
 	}
@@ -463,6 +467,8 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	nc.Ingest.NegentropySync = p.Advanced.NegentropySync
 	nc.Ingest.AvoidDeadRelays = p.Advanced.AvoidDeadRelays
 	nc.Ingest.WoTInbox = &p.Advanced.WoTInbox
+	nc.Ingest.ThreadCompletion = &p.Advanced.ThreadCompletion
+	nc.Ingest.CommentBackfill = &p.Advanced.CommentBackfill
 
 	if err := config.Save(&nc, s.configPath); err != nil {
 		http.Error(w, "could not write config: "+err.Error(), http.StatusInternalServerError)

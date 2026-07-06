@@ -114,6 +114,15 @@ max_authors_per_req = 50
 # toggle, and it's toggleable live in Settings > Advanced. On by default; set false
 # to disable.
 # wot_inbox = false
+# Backfill the full reply subtree of conversations you're in (notes you wrote or
+# were tagged in), so a torii-only client renders whole threads, not just the
+# parent+root. On by default; toggleable live in Settings > Advanced.
+# thread_completion = false
+# Backfill and keep comments on your own addressable content (articles, wiki, ...).
+# Article comments are coordinate-anchored and age faster than the article, so
+# without this old articles lose their comment history. On by default; toggleable in
+# Settings > Advanced (re-enabling takes effect on the next sweep, up to 6h later).
+# comment_backfill = false
 
 [dashboard]
 # The operational dashboard is served at http://<listen_addr>/ in a browser

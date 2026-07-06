@@ -52,6 +52,9 @@ type threadJob struct {
 // allowed, so an attacker can't aim the backfill at an unrelated thread or inject
 // unfetched ids into the member's readable set. Deduped per member+root/session.
 func (e *Engine) enqueueThread(member nostr.PubKey, evt nostr.Event, trustRoot bool) {
+	if !e.conf().ThreadCompletionEnabled() {
+		return
+	}
 	if evt.Kind != 1 && evt.Kind != 1111 {
 		return
 	}
@@ -82,6 +85,9 @@ func (e *Engine) enqueueThread(member nostr.PubKey, evt nostr.Event, trustRoot b
 // relay never leaks one member's conversation to another. members is prebuilt by
 // the caller so this stays cheap on the hot inbox path.
 func (e *Engine) enqueueThreadFrom(evt nostr.Event, members map[nostr.PubKey]bool) {
+	if !e.conf().ThreadCompletionEnabled() {
+		return
+	}
 	if evt.Kind != 1 && evt.Kind != 1111 {
 		return
 	}

@@ -147,6 +147,8 @@ type Ingest struct {
 	MaxAuthorsPerReq     int   `toml:"max_authors_per_req"`    // split big per-relay author batches so queries aren't capped-thin
 	AvoidDeadRelays      bool  `toml:"avoid_dead_relays"`      // stop routing to relays that have proven to deliver ~nothing
 	WoTInbox             *bool `toml:"wot_inbox"`              // filter the inbox to your web of trust (degree<=2); nil = on (default), false = off
+	ThreadCompletion     *bool `toml:"thread_completion"`      // backfill full reply subtrees for conversations you're in; nil = on
+	CommentBackfill      *bool `toml:"comment_backfill"`       // backfill and keep comments on your own articles; nil = on
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
@@ -411,6 +413,17 @@ func (c *Config) MapSize() int64 { return int64(c.MapSizeGB) << 30 }
 // on: an unset wot_inbox (nil) enables it; set wot_inbox = false to turn it off.
 func (c *Config) WoTInboxEnabled() bool {
 	return c.Ingest.WoTInbox == nil || *c.Ingest.WoTInbox
+}
+
+// ThreadCompletionEnabled reports whether reply-subtree backfill is on (default on).
+func (c *Config) ThreadCompletionEnabled() bool {
+	return c.Ingest.ThreadCompletion == nil || *c.Ingest.ThreadCompletion
+}
+
+// CommentBackfillEnabled reports whether comment backfill on your own addressable
+// content is on (default on).
+func (c *Config) CommentBackfillEnabled() bool {
+	return c.Ingest.CommentBackfill == nil || *c.Ingest.CommentBackfill
 }
 
 // TrustedProxyPrefixes returns the parsed reverse-proxy prefixes whose
