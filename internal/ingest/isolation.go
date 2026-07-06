@@ -64,14 +64,26 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	applyWoT := e.conf().WoTInboxEnabled()
 	wf := e.wotFor(who)
 	ts := e.trustFor(who)
+	// Snapshot the member's thread-context set once, like fs, so the loop needs no
+	// per-event lock. nil (the common case: no backfilled threads) costs nothing.
+	tc := e.threadSet(who.Hex())
 
 	return func(yield func(nostr.Event) bool) {
 		n := 0
 		for evt := range query(ctx, q) {
+			// Thread context: replies torii backfilled for a conversation this member
+			// is in are readable even though the member neither authored nor follows
+			// their author and wasn't p-tagged. Checked only for events that fail
+			// entitlement, and it bypasses the WoT filter too (you asked for this
+			// thread, so its replies are not spam to hide).
+			byThread := false
 			if !entitled(fs, who, &evt) {
-				continue
+				if tc == nil || !tc[evt.ID.Hex()] {
+					continue
+				}
+				byThread = true
 			}
-			if applyWoT && isInboxKind(evt.Kind) && inboxHidden(who, evt.PubKey, fs, wf, ts) {
+			if !byThread && applyWoT && isInboxKind(evt.Kind) && inboxHidden(who, evt.PubKey, fs, wf, ts) {
 				continue // inbox item from outside the member's web of trust
 			}
 			if !yield(evt) {

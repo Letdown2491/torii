@@ -34,6 +34,7 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 	if len(routing) == 0 {
 		return
 	}
+	memberSet := memberSetOf(e.conf()) // prebuilt for cheap thread-trigger routing per event
 
 	for relayURL, mems := range routing {
 		filter := nostr.Filter{
@@ -46,9 +47,11 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 				nostr.SubscriptionOptions{Label: "torii-inbox"})
 			for ev := range events {
 				// Store + broadcast (a new mention should appear live), then
-				// hydrate what the mention references so threads render.
+				// hydrate what the mention references so threads render, and
+				// backfill the rest of the conversation it belongs to.
 				_ = e.sys.Publisher.Publish(ctx, ev.Event)
 				e.enqueueRefs(ev.Event)
+				e.enqueueThreadFrom(ev.Event, memberSet)
 			}
 		}(relayURL, filter)
 	}

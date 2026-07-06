@@ -98,6 +98,12 @@ type Engine struct {
 	privMu   sync.RWMutex
 	priv     map[string]privRefs // memberHex -> ids/coords decrypted from their private lists
 	privPath string
+
+	threadMu    sync.RWMutex
+	threadCtx   map[string]map[string]bool // memberHex -> event ids readable as this member's thread context
+	threadDirty bool                       // threadCtx changed since the last flush (debounced save)
+	threadPath  string
+	threadQ     chan threadJob // conversations a member is in, queued for full-subtree backfill
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
@@ -116,6 +122,9 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	e.priv = loadPrivRefs(e.privPath)
 	e.trustPath = filepath.Join(dataDir, "trustoverrides.json")
 	e.trust = loadTrust(e.trustPath)
+	e.threadPath = filepath.Join(dataDir, "threads.json")
+	e.threadCtx = loadThreadCtx(e.threadPath)
+	e.threadQ = make(chan threadJob, threadQueue)
 	// Init here (not in startResolver) so the dashboard's /api/privatelists path,
 	// which can arrive before Run starts the resolver, never writes a nil map.
 	e.resolveSeen = make(map[string]struct{})
@@ -149,7 +158,8 @@ func (e *Engine) Run(ctx context.Context) {
 	e.runCtx = ctx
 	e.mu.Unlock()
 
-	e.startResolver(ctx) // background hydration of referenced (parent/quoted/reposted) events
+	e.startResolver(ctx)      // background hydration of referenced (parent/quoted/reposted) events
+	e.startThreadFetcher(ctx) // background backfill of reply subtrees for conversations a member is in
 
 	// Back-fill bookmark/pin list references for lists already in the store, after
 	// a short warm-up so relay connections (and any Tor circuit) are up first.
@@ -521,6 +531,7 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 	since := nostr.Timestamp(time.Now().
 		Add(-time.Duration(e.conf().Ingest.InitialLookbackHours) * time.Hour).Unix())
 	kinds := e.conf().IngestKinds()
+	members := memberSetOf(e.conf()) // to spot a member's own posts for thread backfill
 
 	// Start a new profiler generation so the fleet reflects this routing, not
 	// relays left over from previous (possibly different) resolutions.
@@ -552,6 +563,12 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 					// Hydrate the events this one references (parents, quotes, reposts)
 					// so a torii-only client can render threads and quote previews.
 					e.enqueueRefs(ev.Event)
+					// A member's own reply/note means a conversation they're in;
+					// backfill its full subtree (member-p-tagged events are caught
+					// on the inbox path instead).
+					if members[ev.Event.PubKey] {
+						e.enqueueThread(ev.Event.PubKey, ev.Event, true)
+					}
 				}
 			}(relayURL, filter)
 		}
