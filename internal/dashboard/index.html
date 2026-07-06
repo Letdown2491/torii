@@ -186,6 +186,9 @@
   .kk .kt.on{color:var(--ink);border-color:var(--shu);background:var(--shu-soft)}
   .row2{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
   .lab{font-size:10.5px;color:var(--dim);margin-bottom:.25rem;display:block}
+  .kf{display:inline-flex;align-items:center;gap:.35rem;font-size:10.5px;color:var(--dim);margin-top:.35rem;cursor:pointer}
+  .kf input{accent-color:var(--shu);cursor:pointer}
+  .field:disabled{opacity:.45;cursor:not-allowed}
   .toggle-line{display:flex;align-items:center;gap:.6rem;font-size:12px;color:var(--ink-2)}
   .netmodes{display:flex;flex-direction:column;gap:.4rem}
   .netmode{display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:.15rem .55rem;padding:.45rem .6rem;border:1px solid var(--hair);border-radius:8px;cursor:pointer;font-size:12px}
@@ -418,6 +421,7 @@
     <nav class="settabs" id="settabs">
       <button class="settab active" data-tab="relays">Relays</button>
       <button class="settab" data-tab="aggregator">Aggregator</button>
+      <button class="settab" data-tab="retention">Retention</button>
       <button class="settab" data-tab="network">Network</button>
       <button class="settab" data-tab="advanced">Advanced</button>
     </nav>
@@ -443,14 +447,6 @@
           <div class="addrow"><input class="field" id="addnpub" placeholder="npub1… or hex"><button class="btn" id="addbtn">Add</button></div>
         </div>
         <div class="sect"><div class="st">ingest kinds <span class="hint">what to aggregate</span></div><div class="kk" id="kindtoggles"></div></div>
-        <div class="sect"><div class="st">retention <span class="hint">days by tier · global cap</span></div>
-          <div class="row2">
-            <div><span class="lab">notes / reposts / comments (days)</span><input class="field" id="r_notes" title="days to keep notes, reposts, and comments before pruning"></div>
-            <div><span class="lab">media (days)</span><input class="field" id="r_media" title="days to keep pictures and videos"></div>
-            <div><span class="lab">long-form (days)</span><input class="field" id="r_long" title="days to keep highlights, articles, wiki, code, classifieds"></div>
-            <div><span class="lab">global cap (GB)</span><input class="field" id="r_gb" title="best-effort disk high-water cap; your own events are never pruned"></div>
-          </div>
-        </div>
         <div class="sect"><div class="st">tor</div>
           <div class="toggle-line" style="margin-bottom:.6rem"><span class="tgl" id="tor_en" role="switch" tabindex="0" aria-checked="false" title="route outbound relay connections through Tor"></span> route outbound over Tor</div>
           <input class="field" id="tor_socks" aria-label="Tor SOCKS5 proxy address" placeholder="127.0.0.1:9050" title="SOCKS5 proxy address for outbound Tor routing">
@@ -459,6 +455,25 @@
           <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
         </div>
         <div class="panefoot"><span class="savenote" id="savenote"></span><button class="btn p" id="save">Save &amp; apply</button></div>
+      </section>
+      <section class="setpane" data-pane="retention" hidden>
+        <h3 class="paneh">Retention <span class="sub">how long torii keeps things</span></h3>
+        <p class="cap">Your own events are never pruned. Everything else ages out on the windows below (replaceable and addressable kinds are one-per-coordinate and always kept; events on your lists and comments on your own articles are also kept). Tick <b>keep forever</b> to pin a whole tier. Windows and the cap apply live; the GC interval applies on restart.</p>
+        <div class="sect"><div class="st">windows <span class="hint">days before pruning</span></div>
+          <div class="row2">
+            <div><span class="lab">notes / reposts / comments (days)</span><input class="field" type="number" min="1" id="r_notes" title="days to keep notes, reposts, and comments before pruning"><label class="kf"><input type="checkbox" id="r_notes_f"> keep forever</label></div>
+            <div><span class="lab">media (days)</span><input class="field" type="number" min="1" id="r_media" title="days to keep pictures and videos"><label class="kf"><input type="checkbox" id="r_media_f"> keep forever</label></div>
+            <div><span class="lab">long-form (days)</span><input class="field" type="number" min="1" id="r_long" title="days to keep highlights, articles, wiki, code, classifieds"><label class="kf"><input type="checkbox" id="r_long_f"> keep forever</label></div>
+            <div><span class="lab">other kinds (days)</span><input class="field" type="number" min="1" id="r_default" title="window for regular kinds not in a tier above"></div>
+          </div>
+        </div>
+        <div class="sect"><div class="st">limits</div>
+          <div class="row2">
+            <div><span class="lab">global cap (GB)</span><input class="field" type="number" min="0" id="r_gb" title="best-effort disk high-water cap; your own events are never pruned"></div>
+            <div><span class="lab">GC interval (min)</span><input class="field" type="number" min="1" id="r_gc" title="how often the prune job runs; restart to apply"></div>
+          </div>
+        </div>
+        <div class="panefoot"><span class="savenote" id="retnote"></span><button class="btn p" id="retsave">Save &amp; apply</button></div>
       </section>
       <section class="setpane" data-pane="network" hidden>
         <h3 class="paneh">Network &amp; access</h3>
@@ -480,8 +495,8 @@
         </div>
       </section>
       <section class="setpane" data-pane="advanced" hidden>
-        <h3 class="paneh">Advanced <span class="sub">ingestion &amp; retention tuning</span></h3>
-        <p class="cap">Most apply live; interval changes (refresh / reconcile / GC) apply on restart. Leave a field blank to reset it to the default.</p>
+        <h3 class="paneh">Advanced <span class="sub">ingestion tuning</span></h3>
+        <p class="cap">Most apply live; interval changes (refresh / reconcile) apply on restart. Leave a field blank to reset it to the default.</p>
         <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
         <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
@@ -492,8 +507,6 @@
           <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
           <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval, restart to apply"></div>
           <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
-          <div><span class="lab">default retention (days)</span><input class="field" id="adv_default" title="window for regular kinds not in a tier"></div>
-          <div><span class="lab">GC interval (min)</span><input class="field" id="adv_gc" title="prune job interval, restart to apply"></div>
         </div>
         <div class="panefoot"><span class="savenote" id="savenote2"></span><button class="btn p" id="advsave">Save &amp; apply</button></div>
       </section>
@@ -758,20 +771,29 @@ TABLOADERS.aggregator=async function(){
   $('members').innerHTML=(c.members||[]).map(memRow).join('');
   const on=new Set(c.kinds||[]);const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i);
   $('kindtoggles').innerHTML=all.map(k=>`<span class="kt${on.has(k)?' on':''}" data-k="${k}" role="checkbox" tabindex="0" aria-checked="${on.has(k)?'true':'false'}" title="kind ${k}">${KNAME[k]||('kind '+k)}</span>`).join('');
-  $('r_notes').value=c.retention.notes;$('r_media').value=c.retention.media;$('r_long').value=c.retention.longform;$('r_gb').value=c.retention.globalGB;
+  const rt=c.retention||{};
+  $('r_notes').value=rt.notes;$('r_media').value=rt.media;$('r_long').value=rt.longform;$('r_default').value=rt.defaultDays;$('r_gb').value=rt.globalGB;$('r_gc').value=rt.gcMinutes;
+  $('r_notes_f').checked=!!rt.notesForever;$('r_media_f').checked=!!rt.mediaForever;$('r_long_f').checked=!!rt.longForever;
+  syncKeepForever();
   $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_en').setAttribute('aria-checked',!!c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
   $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
   const a=c.advanced||{};
   $('adv_refresh').value=a.refreshMinutes;$('adv_lookback').value=a.initialLookbackHours;$('adv_pagesize').value=a.backfillPageSize;$('adv_maxpages').value=a.backfillMaxPages;
-  $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;$('adv_default').value=a.defaultDays;$('adv_gc').value=a.gcIntervalMinutes;
+  $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;
   $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',!!a.negentropySync);
   $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',!!a.avoidDeadRelays);
   $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
   $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
   $('savenote2').textContent='';
+  $('retnote').textContent='';
 };
-TABLOADERS.advanced=TABLOADERS.aggregator; // same /api/config fetch populates the advanced fields
+TABLOADERS.advanced=TABLOADERS.aggregator;  // same /api/config fetch populates the advanced fields
+TABLOADERS.retention=TABLOADERS.aggregator; // and the retention fields
+// A "keep forever" tick makes its day window moot, so grey it out.
+function syncKeepForever(){
+  [['r_notes','r_notes_f'],['r_media','r_media_f'],['r_long','r_long_f']].forEach(([inp,chk])=>{ $(inp).disabled=$(chk).checked; });
+}
 $('adv_neg').onclick=()=>flip($('adv_neg'));
 $('adv_dead').onclick=()=>flip($('adv_dead'));
 $('adv_wot').onclick=()=>flip($('adv_wot'));
@@ -1067,18 +1089,17 @@ async function saveSettings(){
   const body={
     members:[...document.querySelectorAll('#members .mem')].map(el=>({pubkey:el.dataset.pk,ingest:el.querySelector('.tgl').classList.contains('on')})),
     kinds:[...document.querySelectorAll('#kindtoggles .kt.on')].map(el=>+el.dataset.k),
-    retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,globalGB:+$('r_gb').value},
+    retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,defaultDays:+$('r_default').value,gcMinutes:+$('r_gc').value,globalGB:+$('r_gb').value,notesForever:$('r_notes_f').checked,mediaForever:$('r_media_f').checked,longForever:$('r_long_f').checked},
     tor:{enabled:$('tor_en').classList.contains('on'),socks5:$('tor_socks').value.trim()},
     discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean),
     advanced:{
       refreshMinutes:+$('adv_refresh').value,initialLookbackHours:+$('adv_lookback').value,
       backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
       reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
-      defaultDays:+$('adv_default').value,gcIntervalMinutes:+$('adv_gc').value,
       negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on')
     }
   };
-  const notes=[$('savenote'),$('savenote2')];
+  const notes=[$('savenote'),$('savenote2'),$('retnote')];
   const say=(txt,ok)=>notes.forEach(n=>{ if(n){ n.textContent=txt; n.style.color=ok?'var(--jade)':'var(--shu-ink)'; } });
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json(); say(r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status)), r.ok);
@@ -1087,6 +1108,8 @@ async function saveSettings(){
 }
 $('save').onclick=saveSettings;
 $('advsave').onclick=saveSettings;
+$('retsave').onclick=saveSettings;
+['r_notes_f','r_media_f','r_long_f'].forEach(id=>$(id).addEventListener('change',syncKeepForever));
 </script>
 </body>
 </html>

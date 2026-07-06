@@ -61,6 +61,11 @@ gc_interval_minutes = 60
 # shrinking the file. Set 0 to disable.
 global_max_gb = 10
 
+# Regular kinds to never age-prune (pin permanently), regardless of their tier.
+# Empty by default. The dashboard's Retention tab sets this per tier via the
+# "keep forever" checkboxes. e.g. keep_forever = [30023, 30818] pins articles + wiki.
+keep_forever = []
+
 # Default tiers (override by redefining these). Addressable kinds listed here are
 # informational, they're never age-pruned regardless.
 [[retention.tiers]]

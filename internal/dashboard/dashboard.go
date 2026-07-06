@@ -330,10 +330,15 @@ type settingsPayload struct {
 	Members   []settingsMember `json:"members"`
 	Kinds     []int            `json:"kinds"`
 	Retention struct {
-		Notes    int `json:"notes"`
-		Media    int `json:"media"`
-		LongForm int `json:"longform"`
-		GlobalGB int `json:"globalGB"`
+		Notes        int  `json:"notes"`
+		Media        int  `json:"media"`
+		LongForm     int  `json:"longform"`
+		Default      int  `json:"defaultDays"`
+		GCMinutes    int  `json:"gcMinutes"`
+		GlobalGB     int  `json:"globalGB"`
+		NotesForever bool `json:"notesForever"`
+		MediaForever bool `json:"mediaForever"`
+		LongForever  bool `json:"longForever"`
 	} `json:"retention"`
 	Tor struct {
 		Enabled bool   `json:"enabled"`
@@ -348,8 +353,6 @@ type settingsPayload struct {
 		BackfillMaxPages     int  `json:"backfillMaxPages"`
 		ReconcileHours       int  `json:"reconcileHours"`
 		MaxAuthorsPerReq     int  `json:"maxAuthorsPerReq"`
-		DefaultDays          int  `json:"defaultDays"`
-		GCIntervalMinutes    int  `json:"gcIntervalMinutes"`
 		NegentropySync       bool `json:"negentropySync"`
 		AvoidDeadRelays      bool `json:"avoidDeadRelays"`
 		WoTInbox             bool `json:"wotInbox"`
@@ -374,10 +377,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.Retention.Notes = tierDays(s.conf().Retention.Tiers, config.TierNotes[0], s.conf().Retention.DefaultDays)
 	p.Retention.Media = tierDays(s.conf().Retention.Tiers, config.TierMedia[0], s.conf().Retention.DefaultDays)
 	p.Retention.LongForm = tierDays(s.conf().Retention.Tiers, config.TierLong[0], s.conf().Retention.DefaultDays)
+	p.Retention.Default = s.conf().Retention.DefaultDays
+	p.Retention.GCMinutes = s.conf().Retention.GCIntervalMinutes
 	p.Retention.GlobalGB = s.conf().Retention.GlobalMaxGB
+	kf := kindSet(s.conf().Retention.KeepForever)
+	p.Retention.NotesForever = allIn(config.TierNotes, kf)
+	p.Retention.MediaForever = allIn(config.TierMedia, kf)
+	p.Retention.LongForever = allIn(config.TierLong, kf)
 	p.Tor.Enabled = s.conf().Tor.Enabled
 	p.Tor.Socks5 = s.conf().Tor.Socks5
-	ing, ret := s.conf().Ingest, s.conf().Retention
+	ing := s.conf().Ingest
 	p.Advanced.RefreshMinutes = ing.RefreshMinutes
 	p.Advanced.InitialLookbackHours = ing.InitialLookbackHours
 	p.Advanced.BackfillPageSize = ing.BackfillPageSize
@@ -387,8 +396,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	p.Advanced.NegentropySync = ing.NegentropySync
 	p.Advanced.AvoidDeadRelays = ing.AvoidDeadRelays
 	p.Advanced.WoTInbox = s.conf().WoTInboxEnabled()
-	p.Advanced.DefaultDays = ret.DefaultDays
-	p.Advanced.GCIntervalMinutes = ret.GCIntervalMinutes
 	if pk, ok := s.currentPubkey(r); ok {
 		p.WoTSize = s.eng.WoTSize(pk) // 0 until the trust graph loads
 	}
@@ -426,6 +433,19 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		{Days: p.Retention.LongForm, Kinds: config.TierLong},
 	}
 	nc.Retention.GlobalMaxGB = p.Retention.GlobalGB
+	nc.Retention.DefaultDays = p.Retention.Default
+	nc.Retention.GCIntervalMinutes = p.Retention.GCMinutes
+	var keep []int
+	if p.Retention.NotesForever {
+		keep = append(keep, config.TierNotes...)
+	}
+	if p.Retention.MediaForever {
+		keep = append(keep, config.TierMedia...)
+	}
+	if p.Retention.LongForever {
+		keep = append(keep, config.TierLong...)
+	}
+	nc.Retention.KeepForever = keep
 	nc.Tor.Enabled = p.Tor.Enabled
 	if p.Tor.Socks5 != "" {
 		nc.Tor.Socks5 = p.Tor.Socks5
@@ -443,8 +463,6 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 	nc.Ingest.NegentropySync = p.Advanced.NegentropySync
 	nc.Ingest.AvoidDeadRelays = p.Advanced.AvoidDeadRelays
 	nc.Ingest.WoTInbox = &p.Advanced.WoTInbox
-	nc.Retention.DefaultDays = p.Advanced.DefaultDays
-	nc.Retention.GCIntervalMinutes = p.Advanced.GCIntervalMinutes
 
 	if err := config.Save(&nc, s.configPath); err != nil {
 		http.Error(w, "could not write config: "+err.Error(), http.StatusInternalServerError)
@@ -472,6 +490,26 @@ func (s *Server) onionAddr() string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// kindSet turns a kind list into a lookup.
+func kindSet(kinds []int) map[int]bool {
+	m := make(map[int]bool, len(kinds))
+	for _, k := range kinds {
+		m[k] = true
+	}
+	return m
+}
+
+// allIn reports whether every kind in the group is in set (i.e. the whole bucket is
+// pinned to keep-forever).
+func allIn(group []int, set map[int]bool) bool {
+	for _, k := range group {
+		if !set[k] {
+			return false
+		}
+	}
+	return len(group) > 0
 }
 
 func tierDays(tiers []config.RetentionTier, kind, def int) int {

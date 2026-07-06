@@ -95,6 +95,7 @@ type Retention struct {
 	GlobalMaxGB       int             `toml:"global_max_gb"`       // 0 = no cap
 	GCIntervalMinutes int             `toml:"gc_interval_minutes"` // how often the prune job runs
 	Tiers             []RetentionTier `toml:"tiers"`
+	KeepForever       []int           `toml:"keep_forever"`        // regular kinds never age-pruned (pinned)
 }
 
 // RetentionTier assigns a retention window (in days) to a set of kinds.
@@ -329,6 +330,16 @@ func (c *Config) resolve() error {
 	if len(c.Retention.Tiers) == 0 {
 		c.Retention.Tiers = defaultRetentionTiers
 	}
+	// Sanitize each tier window: a 0/negative Days would make the prune cutoff "now"
+	// (or the future) and wipe every event of that tier's kinds. A cleared dashboard
+	// field posts 0, so this guard turns that into "use the default window" rather
+	// than data loss. Pin a kind via keep_forever to actually keep it forever.
+	for i := range c.Retention.Tiers {
+		if c.Retention.Tiers[i].Days <= 0 {
+			c.Retention.Tiers[i].Days = c.Retention.DefaultDays
+		}
+		clampMax(&c.Retention.Tiers[i].Days, 36500)
+	}
 	for _, raw := range c.TrustedProxies {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -409,18 +420,22 @@ func (c *Config) TrustedProxyPrefixes() []netip.Prefix { return c.trusted }
 // RetentionWindows maps each regular ingest kind to its retention window in days.
 // Replaceable/addressable kinds are omitted (never age-pruned).
 func (c *Config) RetentionWindows() map[nostr.Kind]int {
+	pinned := make(map[nostr.Kind]bool, len(c.Retention.KeepForever))
+	for _, k := range c.Retention.KeepForever {
+		pinned[nostr.Kind(k)] = true
+	}
 	m := make(map[nostr.Kind]int)
 	for _, t := range c.Retention.Tiers {
 		for _, k := range t.Kinds {
 			kk := nostr.Kind(k)
-			if kk.IsRegular() {
+			if kk.IsRegular() && !pinned[kk] {
 				m[kk] = t.Days
 			}
 		}
 	}
 	for _, k := range c.Ingest.Kinds {
 		kk := nostr.Kind(k)
-		if kk.IsRegular() {
+		if kk.IsRegular() && !pinned[kk] {
 			if _, ok := m[kk]; !ok {
 				m[kk] = c.Retention.DefaultDays
 			}
