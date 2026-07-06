@@ -104,6 +104,11 @@ type Engine struct {
 	threadDirty bool                       // threadCtx changed since the last flush (debounced save)
 	threadPath  string
 	threadQ     chan threadJob // conversations a member is in, queued for full-subtree backfill
+
+	protMu       sync.RWMutex
+	protComments map[string]map[string]bool // coordinate -> comment ids (hex) kept past age pruning; rebuilt per sweep
+	protDirty    bool
+	protPath     string
 }
 
 // New builds an ingestion engine bound to the relay's store and broadcast surface.
@@ -125,6 +130,8 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	e.threadPath = filepath.Join(dataDir, "threads.json")
 	e.threadCtx = loadThreadCtx(e.threadPath)
 	e.threadQ = make(chan threadJob, threadQueue)
+	e.protPath = filepath.Join(dataDir, "protectedcomments.json")
+	e.protComments = loadProtComments(e.protPath)
 	// Init here (not in startResolver) so the dashboard's /api/privatelists path,
 	// which can arrive before Run starts the resolver, never writes a nil map.
 	e.resolveSeen = make(map[string]struct{})
@@ -158,8 +165,9 @@ func (e *Engine) Run(ctx context.Context) {
 	e.runCtx = ctx
 	e.mu.Unlock()
 
-	e.startResolver(ctx)      // background hydration of referenced (parent/quoted/reposted) events
-	e.startThreadFetcher(ctx) // background backfill of reply subtrees for conversations a member is in
+	e.startResolver(ctx)       // background hydration of referenced (parent/quoted/reposted) events
+	e.startThreadFetcher(ctx)  // background backfill of reply subtrees for conversations a member is in
+	e.startCommentSweeper(ctx) // periodic backfill of comments on members' own addressable content
 
 	// Back-fill bookmark/pin list references for lists already in the store, after
 	// a short warm-up so relay connections (and any Tor circuit) are up first.

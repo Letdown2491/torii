@@ -73,6 +73,17 @@ func (e *Engine) ProtectedIDs() map[nostr.ID]bool {
 			}
 		}
 	}
+	// Comments backfilled onto members' own addressable content are kept as long as
+	// the content, so exempt them from the age prune too.
+	e.protMu.RLock()
+	for _, set := range e.protComments {
+		for h := range set {
+			if id, err := nostr.IDFromHex(h); err == nil {
+				out[id] = true
+			}
+		}
+	}
+	e.protMu.RUnlock()
 	return out
 }
 

@@ -34,10 +34,13 @@ const (
 	threadFlush           = 10 * time.Second // debounce interval for persisting threadCtx
 )
 
-// threadJob is a queued backfill of one conversation for one member.
+// threadJob is a queued backfill of one conversation for one member. Either root
+// (an event-anchored NIP-10 thread) or coord (an addressable coordinate whose
+// NIP-22 comments we want, e.g. an article's comment tree) is set, not both.
 type threadJob struct {
 	member    nostr.PubKey
 	root      nostr.ID
+	coord     string   // addressable coordinate (kind:pubkey:d) for comment backfill
 	ancestors []string // root + parent ids to also make readable (they may be from strangers)
 }
 
@@ -128,9 +131,11 @@ func (e *Engine) startThreadFetcher(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				e.flushThreadCtx() // persist whatever the last interval accrued
+				e.flushProtComments()
 				return
 			case <-t.C:
 				e.flushThreadCtx()
+				e.flushProtComments()
 			}
 		}
 	}()
@@ -144,6 +149,10 @@ func (e *Engine) fetchThread(ctx context.Context, job threadJob) {
 	defer cancel()
 	relays := e.threadRelays(fctx, job.member)
 	if len(relays) == 0 {
+		return
+	}
+	if job.coord != "" {
+		e.fetchCoordComments(fctx, job, relays)
 		return
 	}
 
