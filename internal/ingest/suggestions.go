@@ -179,6 +179,7 @@ func (e *Engine) resolveNames(out []Suggestion) {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(i int, pk nostr.PubKey) {
+			defer e.recovered("resolveName")
 			defer wg.Done()
 			defer func() { <-sem }()
 			pm := e.sys.FetchProfileMetadata(ctx, pk)

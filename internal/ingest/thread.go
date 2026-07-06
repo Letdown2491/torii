@@ -122,7 +122,7 @@ func (e *Engine) startThreadFetcher(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case job := <-e.threadQ:
-					e.fetchThread(ctx, job)
+					e.safeCall("fetchThread", func() { e.fetchThread(ctx, job) })
 				}
 			}
 		}()

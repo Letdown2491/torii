@@ -66,6 +66,7 @@ func (t countingTarget) Publish(_ context.Context, evt nostr.Event) error {
 // table, pulling only the events we're missing. Relays that don't speak NIP-77
 // error cleanly and are recorded as unsupported (REQ backfill already covers them).
 func (e *Engine) reconcileAll(ctx context.Context) {
+	defer e.recovered("reconcileAll")
 	if !e.conf().Ingest.NegentropySync {
 		return
 	}
@@ -93,6 +94,7 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(url string, authors []nostr.PubKey) {
+			defer e.recovered("reconcile")
 			defer wg.Done()
 			defer func() { <-sem }()
 

@@ -52,9 +52,12 @@ func (e *Engine) startDMInbox(ctx context.Context) {
 			events, _ := e.sys.Pool.SubscribeManyNotifyEOSE(ctx, []string{url}, f,
 				nostr.SubscriptionOptions{Label: "torii-dm-inbox"})
 			for ev := range events {
-				// Store + broadcast the opaque wrap; no reference hydration (torii
-				// can't read it, and it references nothing resolvable).
-				_ = e.sys.Publisher.Publish(ctx, ev.Event)
+				ev := ev
+				e.safeCall("dm-event", func() {
+					// Store + broadcast the opaque wrap; no reference hydration (torii
+					// can't read it, and it references nothing resolvable).
+					_ = e.sys.Publisher.Publish(ctx, ev.Event)
+				})
 			}
 		}(relayURL, filter)
 	}
@@ -146,6 +149,7 @@ func (e *Engine) dmAllow(who nostr.PubKey, id string) bool {
 // recipient-metadata trail (recipient DM relays correlate to recipients), which
 // would break the blind/private DM posture.
 func (e *Engine) blastDM(who nostr.PubKey, evt nostr.Event) {
+	defer e.recovered("blastDM")
 	if !e.dmAllow(who, evt.ID.Hex()) {
 		return // replay or over the per-member rate limit
 	}

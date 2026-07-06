@@ -52,12 +52,12 @@ const importTimeout = 30 * time.Minute
 type ImportProgress struct {
 	Running   bool   `json:"running"`
 	Finished  bool   `json:"finished"`
-	Pulled    int64  `json:"pulled"`            // events stored so far
-	Relays    int    `json:"relays"`            // relays being swept
-	Done      int    `json:"done"`              // relays finished
-	Percent   int    `json:"percent"`           // 0-100 of the time window; -1 when since=0 (indeterminate)
-	Oldest    int64  `json:"oldest"`            // oldest created_at reached (unix), 0 if none
-	Since     int64  `json:"since"`             // requested lower bound (0 = everything)
+	Pulled    int64  `json:"pulled"`  // events stored so far
+	Relays    int    `json:"relays"`  // relays being swept
+	Done      int    `json:"done"`    // relays finished
+	Percent   int    `json:"percent"` // 0-100 of the time window; -1 when since=0 (indeterminate)
+	Oldest    int64  `json:"oldest"`  // oldest created_at reached (unix), 0 if none
+	Since     int64  `json:"since"`   // requested lower bound (0 = everything)
 	StartedAt int64  `json:"startedAt"`
 	Error     string `json:"error,omitempty"`
 }
@@ -151,6 +151,7 @@ func (e *Engine) ImportStatus(member nostr.PubKey) ImportProgress {
 }
 
 func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *importJob) {
+	defer e.recovered("runImport")
 	defer j.running.Store(false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), importTimeout)
@@ -199,6 +200,7 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(idx int, tg importTarget) {
+			defer e.recovered("importTarget")
 			defer wg.Done()
 			defer func() { <-sem }()
 			e.backfillPages(ctx, tg.url, tg.filter, from, horizon, maxImportPages, false, &j.pulled,

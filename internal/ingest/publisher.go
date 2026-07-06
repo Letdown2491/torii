@@ -2,12 +2,27 @@ package ingest
 
 import (
 	"context"
+	"log"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/khatru"
+)
+
+const (
+	// maxFutureSkew rejects an ingested event dated more than this far ahead of now:
+	// a far-future created_at would pin the event to the top of every feed forever
+	// and never age-prune (the retention cutoff is always in the past).
+	maxFutureSkew = 15 * time.Minute
+	// maxIngestContentBytes / maxIngestTags bound a single ingested event so a source
+	// relay can't bloat the store or pass a giant payload through to the member's
+	// client. Generous: long-form articles fit well under the content cap.
+	maxIngestContentBytes = 512 << 10
+	maxIngestTags         = 65536
 )
 
 // publisher is the sink for every ingested event. It persists with the correct
@@ -22,6 +37,9 @@ type publisher struct {
 	store    eventstore.Store
 	relay    *khatru.Relay
 	onStored func(nostr.Event)
+
+	errMu      sync.Mutex
+	lastErrLog time.Time // rate-limits the store-write-failed log
 }
 
 // Publish is the live path: store, then broadcast new events to clients.
@@ -117,6 +135,9 @@ func parseCoordinate(s string) (nostr.Kind, nostr.PubKey, string, bool) {
 
 // save persists evt and reports whether it was a new addition to the store.
 func (p *publisher) save(evt nostr.Event) (bool, error) {
+	if !ingestAcceptable(evt) {
+		return false, nil // pathological event from a source relay; drop it silently
+	}
 	if evt.Kind == 5 {
 		// NIP-09: an ingested deletion must actually remove the deleted event
 		// locally, or a backfilled note the author deleted elsewhere resurrects.
@@ -131,11 +152,45 @@ func (p *publisher) save(evt nostr.Event) (bool, error) {
 		if err == eventstore.ErrDupEvent {
 			return false, nil
 		}
+		if err != nil {
+			p.logStoreErr(err)
+		}
 		return err == nil, err
 	default: // replaceable + addressable
 		if _, err := p.store.ReplaceEvent(evt); err != nil {
+			p.logStoreErr(err)
 			return false, err
 		}
 		return true, nil
+	}
+}
+
+// ingestAcceptable rejects pathological events pulled from source relays: a
+// far-future timestamp (immortal, feed-pinning) or an oversized / tag-bombed event.
+// Ingested events bypass khatru's write policies, so this is the only guard on that
+// path. Client writes go through khatru (with its own limits), not here.
+func ingestAcceptable(evt nostr.Event) bool {
+	if int64(evt.CreatedAt) > time.Now().Add(maxFutureSkew).Unix() {
+		return false
+	}
+	if len(evt.Tags) > maxIngestTags || len(evt.Content) > maxIngestContentBytes {
+		return false
+	}
+	return true
+}
+
+// logStoreErr reports a store write failure (disk full, MDB_MAP_FULL, ...) at most
+// once per interval, so a wedged store is visible to the operator instead of the
+// relay silently dropping every event while looking healthy.
+func (p *publisher) logStoreErr(err error) {
+	now := time.Now()
+	p.errMu.Lock()
+	quiet := now.Sub(p.lastErrLog) < 30*time.Second
+	if !quiet {
+		p.lastErrLog = now
+	}
+	p.errMu.Unlock()
+	if !quiet {
+		log.Printf("store: WRITE FAILED, events are being dropped (disk full or map full? raise map_size_gb / free disk): %v", err)
 	}
 }

@@ -46,12 +46,15 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 			events, _ := e.sys.Pool.SubscribeManyNotifyEOSE(ctx, []string{url}, f,
 				nostr.SubscriptionOptions{Label: "torii-inbox"})
 			for ev := range events {
-				// Store + broadcast (a new mention should appear live), then
-				// hydrate what the mention references so threads render, and
-				// backfill the rest of the conversation it belongs to.
-				_ = e.sys.Publisher.Publish(ctx, ev.Event)
-				e.enqueueRefs(ev.Event)
-				e.enqueueThreadFrom(ev.Event, memberSet)
+				ev := ev
+				e.safeCall("inbox-event", func() {
+					// Store + broadcast (a new mention should appear live), then
+					// hydrate what the mention references so threads render, and
+					// backfill the rest of the conversation it belongs to.
+					_ = e.sys.Publisher.Publish(ctx, ev.Event)
+					e.enqueueRefs(ev.Event)
+					e.enqueueThreadFrom(ev.Event, memberSet)
+				})
 			}
 		}(relayURL, filter)
 	}
@@ -67,6 +70,7 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 // the feed backfill: store-only (these aren't live, so don't broadcast as new)
 // and paged with an Until cursor. Runs once per resolve, off the initial pass.
 func (e *Engine) inboxBackfill(ctx context.Context, routing map[string][]nostr.PubKey, from nostr.Timestamp) {
+	defer e.recovered("inboxBackfill")
 	var wg sync.WaitGroup
 	var total atomic.Uint64
 	sem := make(chan struct{}, 8) // cap concurrently-backfilling relays
@@ -83,6 +87,7 @@ func (e *Engine) inboxBackfill(ctx context.Context, routing map[string][]nostr.P
 			wg.Add(1)
 			sem <- struct{}{}
 			go func(url string, hexes []string, kinds []nostr.Kind, h nostr.Timestamp) {
+				defer e.recovered("inboxBackfillPage")
 				defer wg.Done()
 				defer func() { <-sem }()
 				e.backfillPages(ctx, url,

@@ -19,7 +19,12 @@ import (
 // propagate to the network. Events torii *ingests* never pass through here
 // (that path writes to the store directly, bypassing khatru's OnEventSaved).
 
-const blastHistory = 50 // recent blasts kept for the dashboard
+const (
+	blastHistory        = 50 // recent blasts kept for the dashboard
+	blastRateWindow     = 60 // seconds
+	blastRateMax        = 60 // events a member may fan out to relays per window
+	maxConcurrentBlasts = 16 // concurrent outbox blast goroutines
+)
 
 // BlastRecord is one outbox publish, surfaced on the dashboard's Outbox tab.
 type BlastRecord struct {
@@ -44,7 +49,35 @@ func (e *Engine) Blast(evt nostr.Event) {
 	if !e.blastable(evt) {
 		return
 	}
+	if !e.blastAllow(evt.PubKey) {
+		e.log.Printf("outbox: rate-limited blasts for %s (over %d/%ds)", evt.PubKey.Hex()[:8], blastRateMax, blastRateWindow)
+		return
+	}
 	go e.blast(evt)
+}
+
+// blastAllow is a per-member rate limit on outbox fan-out, so a looping or
+// compromised client can't spawn unbounded blast goroutines + relay dials.
+func (e *Engine) blastAllow(who nostr.PubKey) bool {
+	now := time.Now().Unix()
+	e.blastMu.Lock()
+	defer e.blastMu.Unlock()
+	if e.blastRate == nil {
+		e.blastRate = map[string][]int64{}
+	}
+	mh, cut := who.Hex(), now-blastRateWindow
+	kept := e.blastRate[mh][:0]
+	for _, t := range e.blastRate[mh] {
+		if t >= cut {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= blastRateMax {
+		e.blastRate[mh] = kept
+		return false
+	}
+	e.blastRate[mh] = append(kept, now)
+	return true
 }
 
 // blastable reports whether an event should be fanned out: it must be authored
@@ -79,6 +112,9 @@ func notifyKind(k nostr.Kind) bool {
 }
 
 func (e *Engine) blast(evt nostr.Event) {
+	defer e.recovered("blast")
+	e.blastSem <- struct{}{} // bound concurrent fan-out (rate limit above bounds the spawn rate)
+	defer func() { <-e.blastSem }()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 

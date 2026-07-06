@@ -126,7 +126,7 @@ func (e *Engine) resolveWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case evt := <-e.resolveQ:
-			e.resolveRefs(ctx, evt)
+			e.safeCall("resolveRefs", func() { e.resolveRefs(ctx, evt) })
 		}
 	}
 }

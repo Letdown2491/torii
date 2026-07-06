@@ -68,6 +68,8 @@ type Engine struct {
 	blastMu   sync.Mutex
 	blasts    map[string][]BlastRecord // memberHex -> recent outbox blasts (per-member ring)
 	blastPath string                   // where the blast rings are persisted across restarts
+	blastRate map[string][]int64       // memberHex -> recent blast times (per-member rate limit)
+	blastSem  chan struct{}            // caps concurrent outbox blast goroutines
 
 	importMu sync.Mutex
 	imports  map[nostr.PubKey]*importJob // in-flight/last history import per member
@@ -136,6 +138,7 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	// which can arrive before Run starts the resolver, never writes a nil map.
 	e.resolveSeen = make(map[string]struct{})
 	e.hydrateSem = make(chan struct{}, 8)
+	e.blastSem = make(chan struct{}, maxConcurrentBlasts)
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence
@@ -347,6 +350,32 @@ func (e *Engine) AuthorCount() int {
 // conf returns the current config snapshot.
 func (e *Engine) conf() *config.Config { return e.cfg.Load() }
 
+const (
+	maxConcurrentDials = 24               // live subscriptions connecting at once (bounds the resolve dial burst)
+	dialGateHold       = 10 * time.Second // release a dial slot after this even without an EOSE
+)
+
+// safeCall runs fn with panic recovery, logging any panic. Ingestion goroutines
+// parse events (tags, pointers) from arbitrary source relays, so a crafted event
+// that panics an SDK parser would otherwise crash the whole relay. The client-
+// facing khatru hooks are already recover-wrapped; this extends that to ingestion.
+func (e *Engine) safeCall(name string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.log.Printf("recovered panic in %s: %v", name, r)
+		}
+	}()
+	fn()
+}
+
+// recovered is deferred at the top of a background function so a panic in it (or a
+// callee) is logged and swallowed instead of crashing the process.
+func (e *Engine) recovered(name string) {
+	if r := recover(); r != nil {
+		e.log.Printf("recovered panic in %s: %v", name, r)
+	}
+}
+
 // Reload swaps in a new config and re-resolves the graph so member/kind/
 // discovery changes take effect without a restart.
 func (e *Engine) Reload(nc *config.Config) {
@@ -369,6 +398,7 @@ func (e *Engine) Close() {
 
 // refresh re-resolves the author set and restarts the live feed if it changed.
 func (e *Engine) refresh(ctx context.Context) {
+	defer e.recovered("refresh")
 	authors := e.resolveAuthors(ctx)
 	if len(authors) == 0 {
 		e.log.Printf("ingest: no authors resolved yet (follow lists not found)")
@@ -396,6 +426,7 @@ func (e *Engine) RelayCount() int {
 // warmup re-resolves early while routing still looks thin, so the full relay set
 // converges within a few minutes on a cold or Tor-flaky start.
 func (e *Engine) warmup(ctx context.Context) {
+	defer e.recovered("warmup")
 	for i := 0; i < 5; i++ {
 		select {
 		case <-time.After(2 * time.Minute):
@@ -456,6 +487,7 @@ func (e *Engine) fallbackRelays() []string {
 // fan out to each follow's real write relays instead of the fallback — this is
 // what makes outbox routing actually converge, especially over Tor.
 func (e *Engine) prefetchRelayLists(ctx context.Context, authors []nostr.PubKey) {
+	defer e.recovered("prefetchRelayLists")
 	disc := e.fallbackRelays()
 	if len(disc) == 0 || len(authors) == 0 {
 		return
@@ -547,12 +579,27 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 	// One subscription per relay per author-chunk. Batching authors avoids a REQ
 	// storm, but too many authors in one query gets capped-thin by the relay's
 	// per-response limit — so split large batches into chunks.
+	//
+	// dialGate bounds how many subscriptions connect at once: on a large follow
+	// graph the routing can hold hundreds of distinct relays, and opening them all
+	// simultaneously on every resolve is a connection storm (and, over Tor, a burst
+	// of circuit builds). Each goroutine holds a slot only until its first EOSE (or
+	// a timeout, so a dead relay can't pin one), then all events stream freely.
+	dialGate := make(chan struct{}, maxConcurrentDials)
 	maxAuthors := e.conf().Ingest.MaxAuthorsPerReq
 	for relayURL, batch := range routing {
 		e.prof.OnSubscribe(relayURL, len(batch))
 		for _, chunk := range chunkAuthors(batch, maxAuthors) {
 			filter := nostr.Filter{Authors: chunk, Kinds: kinds, Since: since}
 			go func(url string, f nostr.Filter) {
+				dialGate <- struct{}{}
+				var released atomic.Bool
+				release := func() {
+					if released.CompareAndSwap(false, true) {
+						<-dialGate
+					}
+				}
+				defer release() // if the stream ends before EOSE
 				start := time.Now()
 				events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(streamCtx, []string{url}, f,
 					nostr.SubscriptionOptions{Label: "torii-ingest"})
@@ -560,22 +607,27 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 					select {
 					case <-eosed:
 						e.prof.OnEOSE(url, time.Since(start))
+					case <-time.After(dialGateHold):
 					case <-streamCtx.Done():
 					}
+					release()
 				}()
 				for ev := range events {
-					// Persistence, dedup, and broadcast all happen in the publisher.
-					_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
-					e.prof.OnEvent(url)
-					// Hydrate the events this one references (parents, quotes, reposts)
-					// so a torii-only client can render threads and quote previews.
-					e.enqueueRefs(ev.Event)
-					// A member's own reply/note means a conversation they're in;
-					// backfill its full subtree (member-p-tagged events are caught
-					// on the inbox path instead).
-					if members[ev.Event.PubKey] {
-						e.enqueueThread(ev.Event.PubKey, ev.Event, true)
-					}
+					ev := ev
+					e.safeCall("ingest-event", func() {
+						// Persistence, dedup, and broadcast all happen in the publisher.
+						_ = e.sys.Publisher.Publish(streamCtx, ev.Event)
+						e.prof.OnEvent(url)
+						// Hydrate the events this one references (parents, quotes, reposts)
+						// so a torii-only client can render threads and quote previews.
+						e.enqueueRefs(ev.Event)
+						// A member's own reply/note means a conversation they're in;
+						// backfill its full subtree (member-p-tagged events are caught
+						// on the inbox path instead).
+						if members[ev.Event.PubKey] {
+							e.enqueueThread(ev.Event.PubKey, ev.Event, true)
+						}
+					})
 				}
 			}(relayURL, filter)
 		}
@@ -603,6 +655,7 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 // horizon, reusing the relay-grouped routing table (one batched REQ per page per
 // relay). Events are stored but not broadcast.
 func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey, from nostr.Timestamp) {
+	defer e.recovered("backfill")
 	var wg sync.WaitGroup
 	var total atomic.Uint64
 	maxAuthors := e.conf().Ingest.MaxAuthorsPerReq
@@ -622,6 +675,7 @@ func (e *Engine) backfill(ctx context.Context, routing map[string][]nostr.PubKey
 				wg.Add(1)
 				sem <- struct{}{}
 				go func(url string, authors []nostr.PubKey, kinds []nostr.Kind, h nostr.Timestamp) {
+					defer e.recovered("backfillPage")
 					defer wg.Done()
 					defer func() { <-sem }()
 					e.backfillPages(ctx, url,
@@ -722,6 +776,7 @@ func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[s
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(a nostr.PubKey) {
+			defer e.recovered("buildRouting")
 			defer wg.Done()
 			defer func() { <-sem }()
 			// Fetch a few of the author's write relays, then keep up to 2 that

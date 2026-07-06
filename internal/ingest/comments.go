@@ -42,7 +42,7 @@ func (e *Engine) startCommentSweeper(ctx context.Context) {
 			return
 		case <-time.After(commentSweepDelay):
 		}
-		e.sweepComments(ctx)
+		e.safeCall("sweepComments", func() { e.sweepComments(ctx) })
 		t := time.NewTicker(commentSweepInterval)
 		defer t.Stop()
 		for {
@@ -50,7 +50,7 @@ func (e *Engine) startCommentSweeper(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				e.sweepComments(ctx)
+				e.safeCall("sweepComments", func() { e.sweepComments(ctx) })
 			}
 		}
 	}()

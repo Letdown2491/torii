@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -49,7 +50,7 @@ type Config struct {
 	members  []ResolvedMember // resolved from Members during Load
 	owner    nostr.PubKey     // resolved relay owner (dashboard.owner, else first member)
 	hasOwner bool
-	trusted  []netip.Prefix   // parsed TrustedProxies
+	trusted  []netip.Prefix // parsed TrustedProxies
 }
 
 // Dashboard configures the built-in operational dashboard. Access is gated by
@@ -95,7 +96,7 @@ type Retention struct {
 	GlobalMaxGB       int             `toml:"global_max_gb"`       // 0 = no cap
 	GCIntervalMinutes int             `toml:"gc_interval_minutes"` // how often the prune job runs
 	Tiers             []RetentionTier `toml:"tiers"`
-	KeepForever       []int           `toml:"keep_forever"`        // regular kinds never age-pruned (pinned)
+	KeepForever       []int           `toml:"keep_forever"` // regular kinds never age-pruned (pinned)
 }
 
 // RetentionTier assigns a retention window (in days) to a set of kinds.
@@ -108,9 +109,9 @@ type RetentionTier struct {
 // in each tier, shared by Default() below and the dashboard's settings form so
 // the two can't silently diverge.
 var (
-	TierNotes = []int{1, 6, 16, 1111, 7, 9735}          // notes, reposts, comments, reactions, zaps
-	TierMedia = []int{20, 21, 22, 34235, 34236}         // pictures, videos
-	TierLong  = []int{9802, 1337, 30023, 30818, 30402}  // highlights, code, articles, wiki, classifieds
+	TierNotes = []int{1, 6, 16, 1111, 7, 9735}         // notes, reposts, comments, reactions, zaps
+	TierMedia = []int{20, 21, 22, 34235, 34236}        // pictures, videos
+	TierLong  = []int{9802, 1337, 30023, 30818, 30402} // highlights, code, articles, wiki, classifieds
 )
 
 // defaultRetentionTiers: high-volume 30d, media 90d, long-form/regular 365d.
@@ -152,14 +153,14 @@ type Ingest struct {
 }
 
 // DefaultIngestKinds is the "content feed" set: infrastructure kinds
-// (profiles, follow lists, relay lists) plus browsable content. Reactions and
-// zaps are intentionally excluded by default; add them to [ingest].kinds to opt in.
+// (profiles, follow lists, relay lists) plus browsable content, including
+// reactions and zaps so engagement counts on follows' notes aren't zero.
 var DefaultIngestKinds = []int{
 	0, 3, 10002, // infra: profiles, follow lists, relay lists
-	1,                    // short text notes
-	6, 16,                // reposts / generic reposts
-	1111,                 // comments
-	7, 9735,              // reactions, zaps (so engagement counts on follows' notes aren't zero)
+	1,     // short text notes
+	6, 16, // reposts / generic reposts
+	1111,    // comments
+	7, 9735, // reactions, zaps (so engagement counts on follows' notes aren't zero)
 	20,                   // pictures
 	21, 22, 34235, 34236, // videos (incl. addressable)
 	9802,  // highlights
@@ -287,6 +288,14 @@ func (c *Config) resolve() error {
 	}
 	if c.MapSizeGB <= 0 {
 		c.MapSizeGB = 10
+	}
+	// The LMDB map must sit comfortably above the retention high-water cap, or the
+	// store hits MDB_MAP_FULL (a hard wall) before the retention backstop gets a
+	// chance to prune, and ingestion silently stops. Give it 50% headroom.
+	if want := c.Retention.GlobalMaxGB + c.Retention.GlobalMaxGB/2; c.Retention.GlobalMaxGB > 0 && c.MapSizeGB < want {
+		log.Printf("config: raising map_size_gb from %d to %d for headroom above global_max_gb=%d "+
+			"(the LMDB map must exceed the retention cap or writes hit MDB_MAP_FULL)", c.MapSizeGB, want, c.Retention.GlobalMaxGB)
+		c.MapSizeGB = want
 	}
 	if len(c.Ingest.Kinds) == 0 {
 		c.Ingest.Kinds = append([]int(nil), DefaultIngestKinds...)

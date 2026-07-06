@@ -101,6 +101,7 @@ func pointersFromTags(tags []nostr.Tag) []nostr.Pointer {
 // out. Best-effort back-fill of missing items (resolvePointer checks the store
 // first and dedups).
 func (e *Engine) hydratePointers(ptrs []nostr.Pointer) {
+	defer e.recovered("hydratePointers")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -111,6 +112,7 @@ func (e *Engine) hydratePointers(ptrs []nostr.Pointer) {
 		wg.Add(1)
 		e.hydrateSem <- struct{}{}
 		go func(p nostr.Pointer) {
+			defer e.recovered("hydratePointer")
 			defer wg.Done()
 			defer func() { <-e.hydrateSem }()
 			e.resolvePointer(ctx, p)

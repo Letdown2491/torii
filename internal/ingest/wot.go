@@ -21,6 +21,7 @@ import (
 // request; the SDK caches follow lists (~daily) and coalesces concurrent loads. A
 // no-op when wot_inbox is off, and guarded against overlapping runs.
 func (e *Engine) resolveWoT(ctx context.Context) {
+	defer e.recovered("resolveWoT")
 	if !e.conf().WoTInboxEnabled() {
 		return
 	}
