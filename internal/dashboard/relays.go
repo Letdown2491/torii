@@ -160,6 +160,55 @@ func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleExport streams the caller's events as newline-delimited JSON (JSONL) for
+// download. Self-scoped: scope=own (default, your authored events) or full (your
+// whole entitled view); dms=1 includes your kind:1059 gift wraps.
+func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	q := r.URL.Query()
+	full := q.Get("scope") == "full"
+	dms := q.Get("dms") == "1"
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Content-Disposition", `attachment; filename="torii-export.jsonl"`)
+	enc := json.NewEncoder(w)
+	for ev := range s.eng.ExportEvents(r.Context(), pk, full, dms) {
+		if enc.Encode(ev) != nil {
+			return // client disconnected
+		}
+	}
+}
+
+// handleFileImport loads an uploaded JSONL of signed events into the store,
+// verifying each. The file is the raw request body. Self-scoped by session;
+// entitlement governs who can later read the imported events.
+func (s *Server) handleFileImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !s.eng.BeginFileImport(pk) {
+		http.Error(w, "an import is already running", http.StatusConflict)
+		return
+	}
+	defer s.eng.EndFileImport(pk)
+	// Bound a slow-dribbled upload: without a read deadline the body read could pin
+	// a goroutine indefinitely (the relay sets no server ReadTimeout, for websockets).
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetReadDeadline(time.Now().Add(3 * time.Minute))
+	}
+	imported, duplicate, invalid := s.eng.ImportEventsJSONL(io.LimitReader(r.Body, 100<<20))
+	writeJSON(w, map[string]int{"imported": imported, "duplicate": duplicate, "invalid": invalid})
+}
+
 // handleSuggest returns the caller's "your circle also follows" list: accounts
 // many of their follows follow that they don't, ranked by voucher count.
 // Self-scoped and store-only.

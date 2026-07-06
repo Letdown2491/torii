@@ -186,6 +186,9 @@
   .kk .kt.on{color:var(--ink);border-color:var(--shu);background:var(--shu-soft)}
   .row2{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}
   .lab{font-size:10.5px;color:var(--dim);margin-bottom:.25rem;display:block}
+  .radios{display:flex;flex-direction:column;gap:.5rem}
+  .radio{display:flex;align-items:center;gap:.45rem;font-size:12.5px;color:var(--ink-2);cursor:pointer}
+  .radio input{accent-color:var(--shu);cursor:pointer}
   .kf{display:inline-flex;align-items:center;gap:.35rem;font-size:10.5px;color:var(--dim);margin-top:.35rem;cursor:pointer}
   .kf input{accent-color:var(--shu);cursor:pointer}
   .field:disabled{opacity:.45;cursor:not-allowed}
@@ -294,6 +297,7 @@
       <div class="idmenu" id="idmenu" hidden>
         <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span></div>
         <button class="idopt" id="opt_settings" hidden>Settings</button>
+        <button class="idopt" id="opt_data">Import / Export</button>
         <button class="idopt" id="opt_logout">Log out</button>
       </div>
     </div>
@@ -514,6 +518,44 @@
       </section>
     </div>
   </div>
+  </section>
+
+  <section class="toppane" id="pane-data" hidden>
+    <div class="block">
+      <h3 class="paneh">Import / Export <span class="sub">your data, portable</span></h3>
+      <p class="cap">torii holds your data, and you can take it with you. Export downloads your events as JSONL (one signed event per line, the format strfry and most nostr tooling read). Import loads a JSONL back, from a backup or another tool.</p>
+
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Export</h4>
+      <div class="sect">
+        <div class="radios">
+          <label class="radio"><input type="radio" name="expscope" value="own" checked> My events <span class="hint">what you authored</span></label>
+          <label class="radio"><input type="radio" name="expscope" value="full"> Full view <span class="hint">everything you can see, including follows (large)</span></label>
+        </div>
+        <label class="kf" style="margin:.6rem 0"><input type="checkbox" id="exp_dms"> include encrypted DMs <span class="hint" style="margin-left:.2rem">kind:1059, opaque, decryptable only by your key</span></label>
+        <div><button class="btn p" id="exp_btn">Download .jsonl</button></div>
+      </div>
+
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from a file</h4>
+      <div class="sect">
+        <p class="cap" style="margin-top:0">Load a JSONL of signed events. Each is verified (id + signature); invalid or duplicate events are skipped. Up to 100k events per file.</p>
+        <div class="addbar" style="display:flex;gap:.5rem;align-items:center">
+          <input type="file" id="imp_file" accept=".jsonl,.json,.ndjson,application/x-ndjson,application/json" class="field" style="flex:1">
+          <button class="btn" id="imp_btn">Import file</button>
+        </div>
+        <span class="evcount" id="imp_note"></span>
+      </div>
+
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from your relays</h4>
+      <div class="sect">
+        <p class="cap" style="margin-top:0">Pull your own past events and encrypted DMs from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Also available on the Archive tab. Leave the date blank to reach as far back as the relays hold.</p>
+        <div class="importrow">
+          <label class="implab">since <input type="date" class="field" id="d-import-since"></label>
+          <input class="field" id="d-import-relays" placeholder="extra relays, optional, comma or space separated">
+          <button class="btn p" id="d-import-btn">Start import</button>
+        </div>
+        <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
+      </div>
+    </div>
   </section>
 
   <footer>
@@ -744,7 +786,25 @@ async function signOut(){ try{ await fetch('/api/logout',{method:'POST'}); }catc
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
 $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
+$('opt_data').onclick=()=>{ toggleMenu(false); showTop('data'); };
 $('opt_logout').onclick=signOut;
+// ---- import / export ----
+$('exp_btn').onclick=()=>{
+  const scope=document.querySelector('input[name=expscope]:checked').value;
+  window.location='/api/export?scope='+scope+'&dms='+($('exp_dms').checked?'1':'0');
+};
+$('imp_btn').onclick=async function(){
+  const f=$('imp_file').files[0];
+  if(!f){ $('imp_note').textContent='choose a file first'; return; }
+  this.disabled=true; $('imp_note').textContent='importing…';
+  try{
+    const r=await fetch('/api/import/file',{method:'POST',body:f});
+    const j=await r.json();
+    if(r.ok){ $('imp_note').textContent='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped'; evFetch('outbox',false); }
+    else $('imp_note').textContent='import failed';
+  }catch(e){ $('imp_note').textContent='import failed'; }
+  this.disabled=false;
+};
 $('signin').onclick=signIn;
 $('signout').onclick=signOut;
 boot();
@@ -1034,17 +1094,16 @@ async function pollImport(){
     IMP.hideT=setTimeout(()=>{ IMP.active=false; document.querySelectorAll('.impstrip').forEach(s=>s.hidden=true); },8000);
   }
 }
-(function(){
-  const btn=$('import-btn');
-  if(btn) btn.onclick=async function(){
-    const d=$('import-since').value;
-    const since=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
-    const relays=($('import-relays').value||'').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);
-    IMP.active=true; btn.disabled=true;
-    try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
-    btn.disabled=false; pollImport();
-  };
-})();
+async function startRelayImport(sinceId,relaysId,btn){
+  const d=$(sinceId).value;
+  const since=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
+  const relays=($(relaysId).value||'').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);
+  IMP.active=true; btn.disabled=true;
+  try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
+  btn.disabled=false; pollImport();
+}
+{ const b=$('import-btn'); if(b) b.onclick=()=>startRelayImport('import-since','import-relays',b); }
+{ const b=$('d-import-btn'); if(b) b.onclick=()=>startRelayImport('d-import-since','d-import-relays',b); }
 ['inbox','outbox'].forEach(v=>{
   const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more'),list=$(v+'-list');
   let qt;
