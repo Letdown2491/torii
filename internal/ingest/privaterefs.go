@@ -102,7 +102,7 @@ func pointersFromTags(tags []nostr.Tag) []nostr.Pointer {
 // first and dedups).
 func (e *Engine) hydratePointers(ptrs []nostr.Pointer) {
 	defer e.recovered("hydratePointers")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(e.bgCtx, 30*time.Minute)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, ptr := range ptrs {

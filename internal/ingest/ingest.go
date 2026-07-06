@@ -38,6 +38,12 @@ type Engine struct {
 	genCancel context.CancelFunc
 	runCtx    context.Context
 
+	// bgCtx scopes fire-and-forget jobs (outbox blasts, imports, hydration) that
+	// don't belong to a stream generation, so Close can cancel them on shutdown
+	// before the store closes (rather than letting them write into a closing DB).
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+
 	// streamMu serializes startStream so concurrent resolves can't interleave and
 	// leak a subscription generation (stop→build→store must be atomic). resolveGate
 	// coalesces bursts of TriggerResolve into at most one trailing re-run.
@@ -117,6 +123,9 @@ type Engine struct {
 func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDir string, logger *log.Logger) *Engine {
 	sys := sdk.NewSystem()
 	sys.Store = store // FetchFeedPage/loaders query the local store first
+	// Remember relays that refuse to connect and back off from re-dialing them every
+	// resolve, so a dead relay in a follow's list doesn't get hammered forever.
+	sys.Pool.StartPenaltyBox()
 
 	e := &Engine{sys: sys, relay: relay, log: logger, store: store,
 		prof: profile.New(), series: make([]int, 30),
@@ -139,6 +148,7 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	e.resolveSeen = make(map[string]struct{})
 	e.hydrateSem = make(chan struct{}, 8)
 	e.blastSem = make(chan struct{}, maxConcurrentBlasts)
+	e.bgCtx, e.bgCancel = context.WithCancel(context.Background())
 	e.cfg.Store(cfg)
 
 	// Every ingested event flows through this sink: replace-aware persistence
@@ -353,6 +363,11 @@ func (e *Engine) conf() *config.Config { return e.cfg.Load() }
 const (
 	maxConcurrentDials = 24               // live subscriptions connecting at once (bounds the resolve dial burst)
 	dialGateHold       = 10 * time.Second // release a dial slot after this even without an EOSE
+	// maxFollowsPerMember caps how many follows a single member's kind:3 contributes
+	// to the ingestion union and their read-scope set. Very generous (real follow
+	// lists sit well under it); the cap only fires on a corrupt or adversarial
+	// multi-hundred-thousand-entry list that would otherwise blow up the union.
+	maxFollowsPerMember = 100_000
 )
 
 // safeCall runs fn with panic recovery, logging any panic. Ingestion goroutines
@@ -389,6 +404,9 @@ func (e *Engine) Reload(nc *config.Config) {
 
 // Close stops the live feed, persists the reputation profile, and releases SDK resources.
 func (e *Engine) Close() {
+	if e.bgCancel != nil {
+		e.bgCancel() // stop blasts/imports/hydration before the store closes
+	}
 	e.stopStream()
 	e.flushThreadCtx()    // persist synchronously: the debounced writer's ctx-done
 	e.flushProtComments() // flush races process exit, so don't rely on it alone
@@ -520,7 +538,13 @@ func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
 	for _, member := range memberPubkeys(e.conf()) {
 		fs := map[nostr.PubKey]struct{}{member: {}} // a member always sees their own posts
 		fl := e.sys.FetchFollowList(ctx, member)
-		for _, item := range fl.Items {
+		items := fl.Items
+		if len(items) > maxFollowsPerMember {
+			e.log.Printf("ingest: member %s follows %d accounts; aggregating the first %d",
+				member.Hex()[:8], len(items), maxFollowsPerMember)
+			items = items[:maxFollowsPerMember]
+		}
+		for _, item := range items {
 			fs[item.Pubkey] = struct{}{}
 			if ingesting[member] {
 				union[item.Pubkey] = struct{}{}

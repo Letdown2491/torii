@@ -124,14 +124,21 @@ func writeFileAtomic(path string, b []byte) {
 	}
 	tmp := f.Name()
 	_, werr := f.Write(b)
+	serr := f.Sync() // flush to disk before the rename, so a crash can't leave a torn/zero-length file
 	cerr := f.Close()
-	if werr != nil || cerr != nil {
+	if werr != nil || serr != nil || cerr != nil {
 		_ = os.Remove(tmp)
-		log.Printf("state: cannot write %s: %v", path, cmp.Or(werr, cerr))
+		log.Printf("state: cannot write %s: %v", path, cmp.Or(werr, serr, cerr))
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		log.Printf("state: cannot persist %s: %v", path, err)
+		return
+	}
+	// fsync the directory so the rename itself is durable across a power loss.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 }

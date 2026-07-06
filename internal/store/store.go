@@ -198,6 +198,19 @@ func maybeCompactDir(dir string, mapSize int64, minFreeRatio float64) (before, a
 		return before, before, false, nil
 	}
 
+	// Free-space guard: compaction writes a full second copy of the live data
+	// (~used bytes) before swapping, so a nearly-full disk would fail the copy
+	// partway and, worse, could wedge the whole system. Require the compacted
+	// footprint plus a 20% margin to be available; skip (not an error) otherwise
+	// so the next pass retries once space frees up. If statfs itself fails we
+	// proceed rather than block compaction forever on an unreadable mount.
+	if avail, err := availableBytes(dir); err == nil {
+		need := used + used/5
+		if avail < need {
+			return before, before, false, nil
+		}
+	}
+
 	tmp := dir + ".compact"
 	old := dir + ".old"
 	_ = os.RemoveAll(tmp)
@@ -313,6 +326,16 @@ func recoverSwap(dir string) {
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// availableBytes returns the free space (bytes available to an unprivileged
+// process) on the filesystem holding dir, via statfs.
+func availableBytes(dir string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
 
 func fileBytes(dir string) int64 {
 	fi, err := os.Stat(filepath.Join(dir, "data.mdb"))

@@ -154,7 +154,7 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 	defer e.recovered("runImport")
 	defer j.running.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), importTimeout)
+	ctx, cancel := context.WithTimeout(e.bgCtx, importTimeout)
 	defer cancel()
 
 	// Build the target list. Two kinds of pull, each a (relay, filter) pair:

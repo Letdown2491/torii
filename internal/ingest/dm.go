@@ -153,7 +153,7 @@ func (e *Engine) blastDM(who nostr.PubKey, evt nostr.Event) {
 	if !e.dmAllow(who, evt.ID.Hex()) {
 		return // replay or over the per-member rate limit
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(e.bgCtx, 45*time.Second)
 	defer cancel()
 
 	relays := e.dmBlastTargets(ctx, evt)

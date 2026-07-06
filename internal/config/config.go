@@ -297,6 +297,7 @@ func (c *Config) resolve() error {
 			"(the LMDB map must exceed the retention cap or writes hit MDB_MAP_FULL)", c.MapSizeGB, want, c.Retention.GlobalMaxGB)
 		c.MapSizeGB = want
 	}
+	clampMax(&c.MapSizeGB, 1_000_000) // sanity backstop against int64 overflow in MapSize()
 	if len(c.Ingest.Kinds) == 0 {
 		c.Ingest.Kinds = append([]int(nil), DefaultIngestKinds...)
 	}

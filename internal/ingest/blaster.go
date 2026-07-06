@@ -115,7 +115,7 @@ func (e *Engine) blast(evt nostr.Event) {
 	defer e.recovered("blast")
 	e.blastSem <- struct{}{} // bound concurrent fan-out (rate limit above bounds the spawn rate)
 	defer func() { <-e.blastSem }()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(e.bgCtx, 60*time.Second)
 	defer cancel()
 
 	relays := e.blastTargets(ctx, evt)
@@ -127,7 +127,7 @@ func (e *Engine) blast(evt nostr.Event) {
 
 	ok, failed := e.publishAll(ctx, relays, evt)
 	if len(failed) > 0 { // one retry pass for the flaky ones
-		rctx, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		rctx, rcancel := context.WithTimeout(e.bgCtx, 30*time.Second)
 		ok2, failed2 := e.publishAll(rctx, failed, evt)
 		rcancel()
 		ok, failed = append(ok, ok2...), failed2

@@ -236,7 +236,14 @@ func (g *GC) enforceGlobalCap(ctx context.Context, now time.Time, exempt map[nos
 	// floor=0: the emergency cutoff is deeper than the per-kind ones, so scan full.
 	// refIDs is honored here too: a member listed an event on purpose, so even disk
 	// pressure won't prune it (they can shorten windows or curate their lists).
-	cutoff := nostr.Timestamp(now.AddDate(0, 0, -maxDays/2).Unix())
+	// Half the largest window, but at least 1 day: if every window were 1 day,
+	// maxDays/2 would be 0 and the cutoff would collapse to "now", deleting all
+	// non-exempt events instead of the intended half-window.
+	half := maxDays / 2
+	if half < 1 {
+		half = 1
+	}
+	cutoff := nostr.Timestamp(now.AddDate(0, 0, -half).Unix())
 	pruned := 0
 	for kind := range windows {
 		pruned += g.pruneOlderThan(ctx, kind, cutoff, 0, exempt, refIDs)
