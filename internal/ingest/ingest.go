@@ -87,6 +87,9 @@ type Engine struct {
 	filteredMu    sync.Mutex
 	filteredCache map[nostr.PubKey]filteredEntry // short-TTL cache for the WoT filtered-sender scan
 
+	suggestMu    sync.Mutex
+	suggestCache map[nostr.PubKey]suggestEntry // short-TTL cache for the "circle also follows" tally
+
 	resolveMu   sync.Mutex
 	resolveQ    chan nostr.Event    // referenced events to hydrate (parents, quotes, reposts)
 	resolveSeen map[string]struct{} // ids already resolved this session

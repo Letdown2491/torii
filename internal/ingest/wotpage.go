@@ -67,8 +67,8 @@ type filteredEntry struct {
 }
 
 // filteredTTL caches the (bounded but still full-inbox) filtered-sender scan so a
-// burst of trust toggles, and the tab's back-to-back /api/trust + /api/wot/graph
-// loads, don't each re-scan the store.
+// burst of trust toggles, each of which re-fetches /api/trust, doesn't re-scan the
+// store every time.
 const filteredTTL = 20 * time.Second
 
 // FilteredSenders returns the accounts whose notifications the member's web-of-trust

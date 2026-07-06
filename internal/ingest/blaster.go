@@ -346,6 +346,21 @@ func (e *Engine) PublishRelayList(ctx context.Context, evt nostr.Event) (ok, fai
 	return e.announceReplaceable(ctx, evt, write)
 }
 
+// PublishFollows stores and publishes a member's signed kind:3 follow list to
+// their own write relays, then re-resolves so a newly followed account starts
+// feeding ingestion. torii never signs it; the dashboard's NIP-07 flow does. This
+// backs the "follow" action on WoT suggestions.
+func (e *Engine) PublishFollows(ctx context.Context, evt nostr.Event) (ok, failed []string) {
+	_, _ = e.store.ReplaceEvent(evt)
+	set := urlSet{skipHost: e.selfHost()}
+	set.add(e.writeRelays(ctx, evt.PubKey)...)
+	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	ok, failed = e.publishAll(pctx, set.out, evt)
+	e.TriggerResolve()
+	return ok, failed
+}
+
 // PublishDMRelayList publishes a member's signed kind:10050 to their write relays
 // (a kind:10050 carries no relays of its own to publish to).
 func (e *Engine) PublishDMRelayList(ctx context.Context, evt nostr.Event) (ok, failed []string) {

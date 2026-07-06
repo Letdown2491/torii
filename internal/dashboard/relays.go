@@ -160,16 +160,48 @@ func (s *Server) handleTrust(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleWotGraph returns the caller's bounded web-of-trust constellation for the
-// WoT tab: nodes (you, your follows, notable degree-2 bridges, filtered senders)
-// and the follow edges between them. Self-scoped and store-only.
-func (s *Server) handleWotGraph(w http.ResponseWriter, r *http.Request) {
+// handleSuggest returns the caller's "your circle also follows" list: accounts
+// many of their follows follow that they don't, ranked by voucher count.
+// Self-scoped and store-only.
+func (s *Server) handleSuggest(w http.ResponseWriter, r *http.Request) {
 	pk, ok := s.currentPubkey(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	writeJSON(w, s.eng.WoTGraph(pk))
+	writeJSON(w, s.eng.CircleSuggestions(pk, 40))
+}
+
+// handleFollows gets (GET) or updates (POST a signed kind:3) the caller's own
+// follow list, backing the "follow" action on WoT suggestions. GET returns the
+// current list's tags + content for the client to append to; POST publishes a
+// NIP-07-signed kind:3 to the caller's write relays. Self-scoped; torii never signs.
+func (s *Server) handleFollows(w http.ResponseWriter, r *http.Request) {
+	pk, ok := s.currentPubkey(r)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodPost {
+		evt, ok := readSignedEvent(w, r, pk, 3)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+		defer cancel()
+		okRelays, failed := s.eng.PublishFollows(ctx, evt)
+		writeJSON(w, map[string]any{"published": len(okRelays), "failed": len(failed)})
+		return
+	}
+	out := map[string]any{"tags": nostr.Tags{}, "content": ""}
+	for evt := range s.store.QueryEvents(nostr.Filter{
+		Authors: []nostr.PubKey{pk}, Kinds: []nostr.Kind{3}, Limit: 1,
+	}, 1) {
+		out["tags"] = evt.Tags
+		out["content"] = evt.Content
+		break
+	}
+	writeJSON(w, out)
 }
 
 // namedPub is a pubkey with its resolved display name, for the WoT override lists.
@@ -282,7 +314,12 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 // writes the error response and returns ok=false. Centralizing the verify keeps
 // the next signed-event handler from forgetting CheckID/VerifySignature.
 func readSignedEvent(w http.ResponseWriter, r *http.Request, pk nostr.PubKey, kind nostr.Kind) (nostr.Event, bool) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	// 64 KiB suits relay lists and deletions; a kind:3 follow list needs more.
+	max := int64(64 << 10)
+	if kind == 3 {
+		max = 1 << 20 // a follow list of thousands of p-tags
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, max))
 	if err != nil {
 		http.Error(w, "read error", http.StatusBadRequest)
 		return nostr.Event{}, false

@@ -164,17 +164,6 @@
   .srow .scount{flex:none;font-size:11px;color:var(--shu-ink)}
   .srow .ssample{font-size:11px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:.15rem}
   .srow .sact{flex:none;display:flex;gap:.35rem}
-  .wotg{position:relative;border:1px solid var(--hair);border-radius:10px;background:var(--panel);overflow:hidden}
-  .wotg canvas{display:block;width:100%;height:440px;touch-action:none;cursor:grab}
-  .wotg canvas:active{cursor:grabbing}
-  .wotlegend{position:absolute;top:.6rem;left:.75rem;display:flex;gap:.9rem;font-size:10.5px;color:var(--dim);pointer-events:none}
-  .wotlegend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:.32rem;vertical-align:middle}
-  .wotlegend .d-you{background:var(--jade)}.wotlegend .d-1{background:var(--ink-2)}.wotlegend .d-2{background:var(--dim)}.wotlegend .d-f{background:var(--shu)}
-  .wotnote{position:absolute;bottom:.5rem;left:.75rem;margin:0;font-size:10.5px;color:var(--faint);pointer-events:none}
-  .wotpop{position:absolute;z-index:6;background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:.55rem .6rem;box-shadow:0 10px 26px rgba(0,0,0,.34);min-width:150px;max-width:220px;font-size:12px}
-  .wotpop .wpn{color:var(--ink);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .wotpop .wpm{color:var(--dim);font-size:10.5px;margin:.15rem 0 .5rem}
-  .wotpop .wpa{display:flex;gap:.35rem}
   .mem .rm:hover{color:var(--shu)}
   .tgl{flex:none;width:34px;height:19px;border-radius:99px;background:var(--panel-2);border:1px solid var(--line);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
   .tgl::after{content:"";position:absolute;top:1.5px;left:1.5px;width:14px;height:14px;border-radius:99px;background:var(--dim);transition:transform .15s,background .15s}
@@ -367,13 +356,8 @@
     <div class="block">
       <h3 class="paneh">Web of trust <span class="sub">tune your notification filter</span></h3>
       <p class="cap">Notifications are filtered to your web of trust (people you follow, plus their follows). <span id="trust-status"></span> Rescue anyone the filter missed with <b>allow</b>, or silence someone with <b>block</b>. Allow and block take effect only while the web-of-trust filter is on.</p>
-      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Trust map <span class="sub" style="text-transform:none;letter-spacing:0">who follows whom around you · drag to pan, scroll to zoom, click a node to act</span></h4>
-      <div class="wotg" id="wotg">
-        <canvas id="wotcv"></canvas>
-        <div class="wotlegend"><span><i class="d-you"></i>you</span><span><i class="d-1"></i>follows</span><span><i class="d-2"></i>degree 2</span><span><i class="d-f"></i>filtered</span></div>
-        <p class="hint wotnote" id="wotg-note"></p>
-        <div class="wotpop" id="wotpop" hidden></div>
-      </div>
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Your circle also follows <span class="sub" style="text-transform:none;letter-spacing:0">accounts many of your follows trust, that you don't</span></h4>
+      <div id="trust-suggest"><p class="hint">loading…</p></div>
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Filtered accounts <span class="sub" style="text-transform:none;letter-spacing:0">busiest first</span></h4>
       <div id="trust-senders"><p class="hint">loading…</p></div>
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .5rem">Always show</h4>
@@ -549,7 +533,7 @@ function showTop(name){
   if(name==='settings') showTab('relays');
   if(name==='inbox') loadInbox();
   if(name==='outbox') loadOutbox();
-  if(name==='trust') TABLOADERS.trust(); else wgStop();
+  if(name==='trust') TABLOADERS.trust();
 }
 document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
 $('emptycta').onclick=()=>showTop('settings');
@@ -935,166 +919,37 @@ async function refreshTrustLists(){
   parts.push((ov.block||[]).length+' blocked');
   $('trust-status').textContent='Web of trust: '+parts.join(' · ')+'.';
 }
-TABLOADERS.trust=async function(){ await refreshTrustLists(); loadWotGraph(); };
+TABLOADERS.trust=async function(){ await refreshTrustLists(); loadSuggestions(); };
 async function setTrust(pk,mode){
   $('trust-note').textContent='';
   try{ const r=await fetch('/api/trust',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pubkey:pk,mode})}); if(!r.ok){ $('trust-note').textContent=(await r.text())||'failed'; return; } }catch(e){ return; }
   refreshTrustLists();
-  wgApplyTrust(pk,mode); // recolor the node in place instead of re-settling the graph
 }
-
-// ---- WoT constellation: a force-directed canvas map of the trust neighborhood ----
-const WG={nodes:[],edges:[],adj:[],dpr:1,w:0,h:0,cam:{x:0,y:0,z:1},hover:-1,sel:-1,raf:0,alpha:0,fitted:false,userMoved:false};
-function wgColor(n){
-  if(n.deg===0) return '#6cbf93';                 // you
-  if(n.filtered>0||n.deg===-1) return '#e0533b';  // filtered / outside trust
-  if(n.deg===1) return '#c4baad';                 // your follows
-  return '#8b8175';                               // degree 2
+// ---- "Your circle also follows": accounts your follows trust that you don't ----
+function suggestCard(s){
+  return `<div class="srow" data-pk="${esc(s.pubkey)}">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${fmt(s.vouchers)} of your follows</span></div></div><div class="sact"><button class="idel" data-follow="${esc(s.pubkey)}" title="follow this account">Follow</button><button class="evx" data-sug="${esc(s.pubkey)}" title="block from your inbox">block</button></div></div>`;
 }
-function wgRadius(n){ return n.deg===0?9:3.2+Math.min(7,Math.sqrt(n.vouchers||0)*1.6); }
-function wgReduced(){ return window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches; }
-function wgResize(){
-  const cv=$('wotcv'); if(!cv) return;
-  WG.dpr=Math.min(window.devicePixelRatio||1,2);
-  WG.w=cv.clientWidth; WG.h=cv.clientHeight;
-  cv.width=Math.round(WG.w*WG.dpr); cv.height=Math.round(WG.h*WG.dpr);
+async function loadSuggestions(){
+  let list; try{ list=await (await fetch('/api/wot/suggest')).json(); }catch(e){ list=[]; }
+  $('trust-suggest').innerHTML=(list&&list.length)?list.map(suggestCard).join(''):'<p class="hint">No suggestions yet. They build as your follows resolve.</p>';
 }
-function wgScreen(n){ return {x:WG.w/2+WG.cam.x+n.x*WG.cam.z, y:WG.h/2+WG.cam.y+n.y*WG.cam.z}; }
-function wgWorld(sx,sy){ return {x:(sx-WG.w/2-WG.cam.x)/WG.cam.z, y:(sy-WG.h/2-WG.cam.y)/WG.cam.z}; }
-function wgFit(){
-  let a=1e9,b=1e9,c=-1e9,d=-1e9;
-  for(const n of WG.nodes){ const r=wgRadius(n); a=Math.min(a,n.x-r);b=Math.min(b,n.y-r);c=Math.max(c,n.x+r);d=Math.max(d,n.y+r); }
-  if(!isFinite(a)) return;
-  const bw=Math.max(1,c-a),bh=Math.max(1,d-b),pad=44;
-  WG.cam.z=Math.min((WG.w-pad)/bw,(WG.h-pad)/bh,2.2);
-  WG.cam.x=-((a+c)/2)*WG.cam.z; WG.cam.y=-((b+d)/2)*WG.cam.z;
+// Keyless follow: append the account to your kind:3, sign with your NIP-07 signer,
+// and let torii publish it to your write relays. torii never holds your key.
+async function followAccount(pk,btn){
+  if(!window.nostr||!window.nostr.signEvent){ $('trust-note').textContent='a NIP-07 signer is needed to follow'; return; }
+  btn.disabled=true;
+  let cur; try{ cur=await (await fetch('/api/follows')).json(); }catch(e){ cur={tags:[],content:''}; }
+  const tags=Array.isArray(cur.tags)?cur.tags.slice():[];
+  if(!tags.some(t=>t[0]==='p'&&t[1]===pk)) tags.push(['p',pk]);
+  const ev={kind:3,created_at:Math.floor(Date.now()/1000),tags,content:cur.content||'',pubkey:myPub};
+  let signed; try{ signed=await window.nostr.signEvent(ev); }catch(e){ btn.disabled=false; return; }
+  try{ const r=await fetch('/api/follows',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ $('trust-note').textContent='follow failed'; btn.disabled=false; return; } }catch(e){ btn.disabled=false; return; }
+  const row=btn.closest('.srow'); if(row) row.remove();
 }
-function wgTick(){
-  const N=WG.nodes;
-  for(let i=0;i<N.length;i++){ const na=N[i];
-    for(let j=i+1;j<N.length;j++){ const nb=N[j];
-      let dx=na.x-nb.x,dy=na.y-nb.y,d2=dx*dx+dy*dy;
-      if(d2<0.01){ dx=(i%7)-3; dy=(j%7)-3; d2=dx*dx+dy*dy+0.01; }
-      const d=Math.sqrt(d2),rep=2400/d2,fx=dx/d*rep,fy=dy/d*rep;
-      na.vx+=fx;na.vy+=fy;nb.vx-=fx;nb.vy-=fy;
-    }
-  }
-  for(const e of WG.edges){ const a=N[e.from],b=N[e.to];
-    let dx=b.x-a.x,dy=b.y-a.y; const d=Math.sqrt(dx*dx+dy*dy)||1,f=(d-72)*0.02,fx=dx/d*f,fy=dy/d*f;
-    a.vx+=fx;a.vy+=fy;b.vx-=fx;b.vy-=fy;
-  }
-  for(const n of N){
-    if(n.deg===0){ n.x=0;n.y=0;n.vx=0;n.vy=0; continue; }
-    n.vx+=-n.x*0.0022; n.vy+=-n.y*0.0022;
-    n.vx*=0.85; n.vy*=0.85;
-    n.x+=n.vx*WG.alpha; n.y+=n.vy*WG.alpha;
-  }
-}
-function wgDraw(){
-  const cv=$('wotcv'); if(!cv) return; const ctx=cv.getContext('2d');
-  ctx.setTransform(WG.dpr,0,0,WG.dpr,0,0);
-  ctx.clearRect(0,0,WG.w,WG.h);
-  const hov=WG.hover>=0?WG.hover:WG.sel;
-  ctx.save(); ctx.translate(WG.w/2+WG.cam.x,WG.h/2+WG.cam.y); ctx.scale(WG.cam.z,WG.cam.z);
-  ctx.lineWidth=1/WG.cam.z;
-  for(const e of WG.edges){ const a=WG.nodes[e.from],b=WG.nodes[e.to];
-    const lit=hov>=0&&(e.from===hov||e.to===hov);
-    ctx.strokeStyle=lit?'rgba(224,83,59,.55)':'rgba(236,229,219,.05)';
-    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
-  }
-  for(const n of WG.nodes){
-    const r=wgRadius(n), dim=hov>=0&&n.i!==hov&&!WG.adj[hov].has(n.i);
-    ctx.globalAlpha=dim?0.25:1;
-    ctx.beginPath(); ctx.arc(n.x,n.y,r,0,6.2832); ctx.fillStyle=wgColor(n); ctx.fill();
-    if(n.trust==='block'||n.trust==='allow'){ ctx.lineWidth=2/WG.cam.z; ctx.strokeStyle=n.trust==='allow'?'#6cbf93':'#e0533b'; ctx.stroke(); }
-    ctx.globalAlpha=1;
-  }
-  ctx.restore();
-  if(hov>=0){ const n=WG.nodes[hov],p=wgScreen(n); const label=(n.name&&n.name.trim())||trustShort(n.pubkey);
-    ctx.font='11px system-ui,sans-serif'; const tw=ctx.measureText(label).width;
-    ctx.fillStyle='rgba(20,18,16,.9)'; ctx.fillRect(p.x+8,p.y-9,tw+10,18);
-    ctx.fillStyle='#ece5db'; ctx.textBaseline='middle'; ctx.fillText(label,p.x+13,p.y);
-  }
-}
-function wgStop(){ if(WG.raf){ cancelAnimationFrame(WG.raf); WG.raf=0; } }
-function wgAnimate(){
-  wgTick();
-  if(!WG.userMoved) wgFit();
-  wgDraw();
-  WG.alpha*=0.985;
-  if(WG.alpha>0.03){ WG.raf=requestAnimationFrame(wgAnimate); } else { WG.raf=0; WG.fitted=true; }
-}
-async function loadWotGraph(){
-  const cv=$('wotcv'); if(!cv) return;
-  let g; try{ g=await (await fetch('/api/wot/graph')).json(); }catch(e){ return; }
-  wgStop();
-  WG.nodes=(g.nodes||[]).map((n,i)=>({...n,i,x:Math.cos(i*2.4)*(40+i%180),y:Math.sin(i*2.4)*(40+i%180),vx:0,vy:0}));
-  WG.edges=g.edges||[];
-  WG.adj=WG.nodes.map(()=>new Set());
-  for(const e of WG.edges){ if(WG.adj[e.from]&&WG.adj[e.to]){ WG.adj[e.from].add(e.to); WG.adj[e.to].add(e.from); } }
-  WG.hover=-1; WG.sel=-1; WG.userMoved=false; WG.fitted=false; wgHidePop();
-  $('wotg-note').textContent=WG.nodes.length?(fmt(WG.nodes.length)+' accounts'+(g.omitted?' · '+fmt(g.omitted)+' more not shown':'')):'No trust map yet. It fills in as your follows resolve.';
-  wgResize();
-  if(WG.nodes.length<2){ WG.alpha=0; wgFit(); wgDraw(); return; }
-  if(wgReduced()){ WG.alpha=1; for(let t=0;t<320;t++){ wgTick(); WG.alpha*=0.985; } wgFit(); wgDraw(); WG.fitted=true; return; }
-  WG.alpha=1; WG.raf=requestAnimationFrame(wgAnimate);
-}
-function wgHitTest(sx,sy){
-  const wp=wgWorld(sx,sy); let best=-1,bd=1e9;
-  for(const n of WG.nodes){ const dx=n.x-wp.x,dy=n.y-wp.y,d=Math.sqrt(dx*dx+dy*dy),r=wgRadius(n)+4/WG.cam.z;
-    if(d<r&&d<bd){ bd=d; best=n.i; } }
-  return best;
-}
-function wgHidePop(){ const p=$('wotpop'); if(p) p.hidden=true; WG.sel=-1; }
-function wgShowPop(i){
-  const n=WG.nodes[i],pop=$('wotpop'); if(!pop) return;
-  WG.sel=i;
-  const name=(n.name&&n.name.trim())||trustShort(n.pubkey);
-  const meta=[]; if(n.deg===0)meta.push('you'); else if(n.deg===1)meta.push('you follow'); else if(n.deg===2)meta.push('degree 2'); else meta.push('outside trust');
-  if(n.vouchers)meta.push(fmt(n.vouchers)+' vouch'); if(n.filtered)meta.push(fmt(n.filtered)+' filtered'); if(n.trust)meta.push(n.trust==='allow'?'always shown':'blocked');
-  let acts='';
-  if(n.deg!==0){
-    acts=n.trust?`<button class="btn" data-wg="clear">clear</button>`
-      :`<button class="idel" data-wg="allow">allow</button><button class="evx" data-wg="block">block</button>`;
-  }
-  pop.innerHTML=`<div class="wpn">${esc(name)}</div><div class="wpm">${esc(meta.join(' · '))}</div>${acts?`<div class="wpa">${acts}</div>`:''}`;
-  pop.dataset.pk=n.pubkey;
-  const p=wgScreen(n); const px=Math.max(6,Math.min(WG.w-206,p.x+12)), py=Math.max(6,Math.min(WG.h-90,p.y+10));
-  pop.style.left=px+'px'; pop.style.top=py+'px'; pop.hidden=false;
-}
-function wgApplyTrust(pk,mode){
-  for(const n of WG.nodes){ if(n.pubkey===pk){ n.trust=(mode==='clear')?'':mode; } }
-  wgHidePop(); wgDraw();
-}
-(function wgWire(){
-  const cv=$('wotcv'); if(!cv) return;
-  let panning=false,px=0,py=0,downX=0,downY=0,moved=false;
-  cv.addEventListener('pointerdown',e=>{
-    cv.setPointerCapture(e.pointerId); downX=e.offsetX; downY=e.offsetY; moved=false;
-    const hit=wgHitTest(e.offsetX,e.offsetY);
-    if(hit<0){ panning=true; px=e.offsetX; py=e.offsetY; wgHidePop(); }
-  });
-  cv.addEventListener('pointermove',e=>{
-    if(panning){ WG.cam.x+=e.offsetX-px; WG.cam.y+=e.offsetY-py; px=e.offsetX; py=e.offsetY; WG.userMoved=true; if(!WG.raf) wgDraw(); return; }
-    if(Math.abs(e.offsetX-downX)+Math.abs(e.offsetY-downY)>3) moved=true;
-    const h=wgHitTest(e.offsetX,e.offsetY);
-    cv.style.cursor=h>=0?'pointer':'grab';
-    if(h!==WG.hover){ WG.hover=h; if(!WG.raf) wgDraw(); }
-  });
-  const end=e=>{
-    if(panning){ panning=false; return; }
-    if(!moved){ const hit=wgHitTest(e.offsetX,e.offsetY); if(hit>=0&&WG.nodes[hit].deg!==0) wgShowPop(hit); else wgHidePop(); }
-  };
-  cv.addEventListener('pointerup',end);
-  cv.addEventListener('wheel',e=>{
-    e.preventDefault(); const f=e.deltaY<0?1.12:0.89, wp=wgWorld(e.offsetX,e.offsetY);
-    WG.cam.z=Math.max(0.2,Math.min(6,WG.cam.z*f));
-    WG.cam.x=e.offsetX-WG.w/2-wp.x*WG.cam.z; WG.cam.y=e.offsetY-WG.h/2-wp.y*WG.cam.z;
-    WG.userMoved=true; if(!WG.raf) wgDraw();
-  },{passive:false});
-  $('wotpop').addEventListener('click',e=>{ const b=e.target.closest('[data-wg]'); if(!b) return; const pk=$('wotpop').dataset.pk; if(pk) setTrust(pk,b.dataset.wg); });
-})();
-window.addEventListener('resize',()=>{ if($('wotcv')&&WG.nodes.length){ wgResize(); if(!WG.userMoved) wgFit(); wgDraw(); } });
+$('trust-suggest').onclick=(e)=>{
+  const f=e.target.closest('[data-follow]'); if(f){ followAccount(f.dataset.follow,f); return; }
+  const b=e.target.closest('[data-sug]'); if(b){ setTrust(b.dataset.sug,'block'); const row=b.closest('.srow'); if(row) row.remove(); }
+};
 $('pane-trust').onclick=(e)=>{ const b=e.target.closest('[data-trust]'); if(b) setTrust(b.dataset.pk,b.dataset.trust); };
 $('trust-allow-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'allow'); $('trust-add').value=''; } };
 $('trust-block-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'block'); $('trust-add').value=''; } };
