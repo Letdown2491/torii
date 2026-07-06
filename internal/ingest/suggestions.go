@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"fiatjaf.com/nostr/nip19"
 )
 
 // "Your circle also follows": the useful signal in the trust neighborhood. A node
@@ -27,7 +26,6 @@ const (
 // follows but not by the member, with the voucher count that ranks it.
 type Suggestion struct {
 	Pubkey   string `json:"pubkey"`
-	Npub     string `json:"npub"`
 	Name     string `json:"name"`
 	Vouchers int    `json:"vouchers"`
 }
@@ -151,7 +149,6 @@ func (e *Engine) scanSuggestions(member nostr.PubKey) []Suggestion {
 	cards := e.ProfileCards(pks)
 	for i := range out {
 		if pk, err := nostr.PubKeyFromHex(out[i].Pubkey); err == nil {
-			out[i].Npub = nip19.EncodeNpub(pk)
 			out[i].Name = cards[pk].Name
 		}
 	}

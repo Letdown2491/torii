@@ -917,14 +917,12 @@ function idAv(pk,name){
   return `<span class="iav" style="background:hsl(${hue} 46% 40%)">${esc(init)}</span>`;
 }
 function idNm(pk,name){ return name&&name.trim()?esc(name):`<span style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span>`; }
-// A "view" link to the account's njump profile page, opened in a new tab.
-function viewLink(npub){ return npub?`<a class="rbtn" href="https://njump.me/${esc(npub)}" target="_blank" rel="noopener noreferrer" title="view profile on njump">view</a>`:''; }
 function senderCard(s){
   const sample=s.sample&&s.sample.trim()?s.sample:kindName(s.kind);
-  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact">${viewLink(s.npub)}<button class="rbtn" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="rbtn danger" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
+  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact"><button class="rbtn" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="rbtn danger" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
 }
 function trustRow(o){
-  return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span>${viewLink(o.npub)}<button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
+  return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span><button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
 }
 async function refreshTrustLists(){
   let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={}; }
@@ -955,7 +953,7 @@ async function setTrust(pk,mode){
 }
 // ---- "Your circle also follows": accounts your follows trust that you don't ----
 function suggestCard(s){
-  return `<div class="srow" data-pk="${esc(s.pubkey)}">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${fmt(s.vouchers)} of your follows</span></div></div><div class="sact">${viewLink(s.npub)}<button class="rbtn primary" data-follow="${esc(s.pubkey)}" title="follow this account">Follow</button><button class="rbtn danger" data-sug="${esc(s.pubkey)}" title="block from your inbox">block</button></div></div>`;
+  return `<div class="srow" data-pk="${esc(s.pubkey)}">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${fmt(s.vouchers)} of your follows</span></div></div><div class="sact"><button class="rbtn primary" data-follow="${esc(s.pubkey)}" title="follow this account">Follow</button><button class="rbtn danger" data-sug="${esc(s.pubkey)}" title="block from your inbox">block</button></div></div>`;
 }
 async function loadSuggestions(){
   let list; try{ list=await (await fetch('/api/wot/suggest')).json(); }catch(e){ $('trust-suggest').innerHTML='<p class="hint">Could not load suggestions. Try again in a moment.</p>'; return; }

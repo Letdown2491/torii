@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"fiatjaf.com/nostr/nip19"
 	"fiatjaf.com/nostr/sdk"
 )
 
@@ -55,7 +54,6 @@ func (e *Engine) ProfileCards(pks []nostr.PubKey) map[nostr.PubKey]ProfileCard {
 // per-sender triage (allow/block a whole account) instead of one item at a time.
 type SenderCount struct {
 	Pubkey string `json:"pubkey"`
-	Npub   string `json:"npub"`
 	Name   string `json:"name"`
 	Count  int    `json:"count"`
 	Last   int64  `json:"last"`
@@ -152,7 +150,7 @@ func (e *Engine) scanFilteredSenders(member nostr.PubKey) []SenderCount {
 	out := make([]SenderCount, 0, len(byAuthor))
 	for pk, a := range byAuthor {
 		out = append(out, SenderCount{
-			Pubkey: pk.Hex(), Npub: nip19.EncodeNpub(pk), Name: names[pk].Name, Count: a.count,
+			Pubkey: pk.Hex(), Name: names[pk].Name, Count: a.count,
 			Last: a.last, Kind: a.kind, Sample: a.sample,
 		})
 	}
