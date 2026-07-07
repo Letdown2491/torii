@@ -23,7 +23,7 @@ var inboxKinds = []nostr.Kind{1, 1111, 6, 16, 7, 9735}
 // torn down together. When doBackfill is set (initial resolve, not a refresh) it
 // also walks history behind the live window so the inbox is a member's *whole*
 // inbox, not just "since torii started".
-func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfill bool) {
+func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfill bool, dialGate chan struct{}) {
 	members := memberPubkeys(e.conf())
 	if len(members) == 0 {
 		return
@@ -34,6 +34,9 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 	if len(routing) == 0 {
 		return
 	}
+	for url := range routing {
+		e.keep(url) // these back live inbox subscriptions; prunePool must not close them
+	}
 	memberSet := memberSetOf(e.conf()) // prebuilt for cheap thread-trigger routing per event
 
 	for relayURL, mems := range routing {
@@ -43,8 +46,11 @@ func (e *Engine) startInbox(ctx context.Context, since nostr.Timestamp, doBackfi
 			Since: since,
 		}
 		go func(url string, f nostr.Filter) {
-			events, _ := e.sys.Pool.SubscribeManyNotifyEOSE(ctx, []string{url}, f,
+			release := e.acquireDial(dialGate)
+			defer release()
+			events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(ctx, []string{url}, f,
 				nostr.SubscriptionOptions{Label: "torii-inbox"})
+			e.armDialRelease(ctx, url, eosed, time.Time{}, release)
 			for ev := range events {
 				ev := ev
 				e.safeCall("inbox-event", func() {

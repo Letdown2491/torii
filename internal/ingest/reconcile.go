@@ -43,8 +43,16 @@ func IsNegNotice(notice string) bool {
 // negentropy can read which event ids we already hold for a filter.
 type storeQuerier struct{ store eventstore.Store }
 
+// negLocalCap bounds how many local ids negentropy enumerates per filter. A
+// single-query-plan filter (a thin one-author, one-kind batch) with an unbounded
+// limit makes the LMDB backend prealloc a buffer of ~limit*2 events up front, so a
+// 1_000_000 limit was ~368 MB per thin batch (×6 concurrent). This cap is far above
+// any single author's event count within a retention window; overrunning it only
+// costs a re-fetch of the excess, never correctness.
+const negLocalCap = 100_000
+
 func (q storeQuerier) QueryEvents(f nostr.Filter) iter.Seq[nostr.Event] {
-	return q.store.QueryEvents(f, 1_000_000)
+	return q.store.QueryEvents(f, negLocalCap)
 }
 
 // countingTarget stores events pulled by a reconcile (no broadcast — these are

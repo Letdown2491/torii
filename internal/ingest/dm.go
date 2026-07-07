@@ -34,7 +34,7 @@ const dmLookback = 72 * time.Hour
 // wraps addressed to them, pulling their (opaque) DMs into the local store. The
 // private-mirror of the DM outbox: torii harvests from the member's own DM relays,
 // so it never has to appear in anyone's public kind:10050.
-func (e *Engine) startDMInbox(ctx context.Context) {
+func (e *Engine) startDMInbox(ctx context.Context, dialGate chan struct{}) {
 	members := memberPubkeys(e.conf())
 	if len(members) == 0 {
 		return
@@ -44,13 +44,19 @@ func (e *Engine) startDMInbox(ctx context.Context) {
 	if len(routing) == 0 {
 		return
 	}
+	for url := range routing {
+		e.keep(url) // these back live DM subscriptions; prunePool must not close them
+	}
 
 	since := nostr.Timestamp(time.Now().Add(-dmLookback).Unix())
 	for relayURL, mems := range routing {
 		filter := nostr.Filter{Tags: nostr.TagMap{"p": pubkeyHexes(mems)}, Kinds: dmKinds, Since: since}
 		go func(url string, f nostr.Filter) {
-			events, _ := e.sys.Pool.SubscribeManyNotifyEOSE(ctx, []string{url}, f,
+			release := e.acquireDial(dialGate)
+			defer release()
+			events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(ctx, []string{url}, f,
 				nostr.SubscriptionOptions{Label: "torii-dm-inbox"})
+			e.armDialRelease(ctx, url, eosed, time.Time{}, release)
 			for ev := range events {
 				ev := ev
 				e.safeCall("dm-event", func() {

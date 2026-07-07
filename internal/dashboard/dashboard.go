@@ -293,11 +293,12 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 }
 
 // kindCounts returns per-kind event counts (and their total), memoized for a
-// short TTL. Each CountEvents walks that kind's whole index, so recomputing on
-// every 5s poll would scan ~the entire store; the dashboard doesn't need
-// per-poll precision.
+// TTL. Each CountEvents walks that kind's whole index (O(store) index steps), so
+// recomputing often would scan ~the entire store every time; a total-event-count
+// readout doesn't need per-poll precision, so the TTL is generous to keep the walk
+// off the hot path as the store grows into the millions.
 func (s *Server) kindCounts() ([]kindCount, int64) {
-	const ttl = 30 * time.Second
+	const ttl = 2 * time.Minute
 	s.kindsMu.Lock()
 	defer s.kindsMu.Unlock()
 	if s.kindsCache != nil && time.Since(s.kindsCachedAt) < ttl {

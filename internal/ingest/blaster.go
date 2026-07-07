@@ -28,12 +28,12 @@ const (
 
 // BlastRecord is one outbox publish, surfaced on the dashboard's Outbox tab.
 type BlastRecord struct {
-	ID     string `json:"id"`     // event id (hex)
-	Kind   int    `json:"kind"`   // event kind
-	Pubkey string `json:"pubkey"` // author (hex)
-	At     int64  `json:"at"`     // unix seconds
-	OK     int    `json:"ok"`     // relays that accepted
-	Failed int    `json:"failed"` // relays that rejected/errored
+	ID     string       `json:"id"`     // event id (hex)
+	Kind   int          `json:"kind"`   // event kind
+	Pubkey string       `json:"pubkey"` // author (hex)
+	At     int64        `json:"at"`     // unix seconds
+	OK     int          `json:"ok"`     // relays that accepted
+	Failed int          `json:"failed"` // relays that rejected/errored
 	Relays []BlastRelay `json:"relays"`
 }
 
@@ -98,6 +98,7 @@ func (e *Engine) blastable(evt nostr.Event) bool {
 }
 
 const maxBlastRecipients = 8 // cap tagged inboxes notified per event, to bound fan-out
+const maxWriteRelays = 10    // cap an author's own outbox targets, so a bloated kind:10002 can't amplify every post
 
 // notifyKind reports whether an event's p-tags mean "notify this person" — i.e.
 // it should also reach each tagged user's inbox (read) relays, per the outbox
@@ -252,7 +253,10 @@ func (e *Engine) writeRelays(ctx context.Context, pk nostr.PubKey) []string {
 		_, write = nip65.ParseRelayList(evt)
 	}
 	if len(write) == 0 {
-		write = e.sys.FetchOutboxRelays(ctx, pk, 10)
+		return e.sys.FetchOutboxRelays(ctx, pk, maxWriteRelays) // fallback is already capped
+	}
+	if len(write) > maxWriteRelays {
+		write = write[:maxWriteRelays] // a crafted kind:10002 listing 200 relays would fan every post out 200-wide
 	}
 	return write
 }
@@ -313,20 +317,25 @@ func (e *Engine) recordBlast(evt nostr.Event, ok, failed []string) {
 		ring = ring[len(ring)-blastHistory:]
 	}
 	e.blasts[key] = ring
-	snapshot := snapshotBlasts(e.blasts)
+	e.blastDirty = true // debounced writer persists it; a burst of posts is one rewrite, not one fsync-pair each
 	e.blastMu.Unlock()
-	e.saveBlasts(snapshot) // persist so the Outbox tab survives a restart
 }
 
-// snapshotBlasts deep-copies the per-member rings for a lock-free save.
-func snapshotBlasts(m map[string][]BlastRecord) map[string][]BlastRecord {
-	out := make(map[string][]BlastRecord, len(m))
-	for k, v := range m {
-		cp := make([]BlastRecord, len(v))
-		copy(cp, v)
-		out[k] = cp
+// flushBlasts persists the per-member blast rings if they changed since the last
+// flush. Called on the debounced-writer ticker (and at shutdown), mirroring
+// flushThreadCtx, so steady posting doesn't marshal+fsync the whole map per blast.
+func (e *Engine) flushBlasts() {
+	e.blastMu.Lock()
+	if !e.blastDirty {
+		e.blastMu.Unlock()
+		return
 	}
-	return out
+	e.blastDirty = false
+	b, err := json.Marshal(e.blasts)
+	e.blastMu.Unlock()
+	if err == nil {
+		writeFileAtomic(e.blastPath, b)
+	}
 }
 
 // loadBlasts reads the persisted per-member blast rings (missing/corrupt = empty).
@@ -341,14 +350,6 @@ func loadBlasts(path string) map[string][]BlastRecord {
 		}
 	}
 	return m
-}
-
-// saveBlasts writes the per-member blast rings atomically (best-effort). m is a
-// snapshot taken under blastMu by the caller.
-func (e *Engine) saveBlasts(m map[string][]BlastRecord) {
-	if b, err := json.Marshal(m); err == nil {
-		writeFileAtomic(e.blastPath, b)
-	}
 }
 
 // relayListIndexers are well-known relays that index kind:10002 relay lists;

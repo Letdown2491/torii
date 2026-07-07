@@ -36,9 +36,10 @@ func OpenLMDB(dir string, mapSize int64) (*lmdb.LMDBBackend, error) {
 // replaceable-event rewrites accumulates dead pages that inflate the file well
 // past the live data. Compaction rewrites the file without those pages.
 const (
-	compactFloorBytes = 256 << 20      // don't bother below this file size
-	compactFreeRatio  = 0.5            // compact once >=50% of allocated pages are dead
+	compactFloorBytes = 256 << 20        // don't bother below this file size
+	compactFreeRatio  = 0.5              // compact once >=50% of allocated pages are dead
 	compactLockWait   = 60 * time.Second // how long to poll for a quiet moment before deferring
+	compactPauseWarn  = 3 * time.Second  // log the store pause loudly once the copy blocks access this long
 )
 
 // Handle is a swappable wrapper around the LMDB event store. It implements
@@ -128,10 +129,16 @@ func (h *Handle) CountEvents(f nostr.Filter) (uint32, error) {
 }
 
 // MaybeCompact compacts the store in place if it has accumulated enough dead
-// pages, swapping in a defragmented file without a restart. Safe on a live
-// relay: it briefly blocks all store access (a second or two) only when it
-// actually compacts; below the size floor it returns immediately without
-// pausing anything. Returns whether it compacted and the before/after sizes.
+// pages, swapping in a defragmented file without a restart. Compaction copies the
+// whole live data set (mdb_env_copy2 with MDB_CP_COMPACT) while the exclusive lock
+// is held, so ALL store access — client REQs, dashboard reads, ingestion writes —
+// pauses for the copy's duration: sub-second near the size floor, but seconds to
+// tens of seconds on a multi-GB live set. The pause can't be avoided with this
+// backend (its env is unexported, so we can't copy-compact the live env under a
+// read lock), so instead it is bounded and made observable: only when actually
+// bloated (>=50% dead pages past the floor), only in a quiet moment (tryLockUntil
+// never parks readers behind the writer), with the pause logged. Returns whether
+// it compacted and the before/after sizes.
 func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after int64) {
 	if fileBytes(h.dir) < compactFloorBytes {
 		return false, 0, 0
@@ -149,7 +156,9 @@ func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after
 	defer h.mu.Unlock()
 
 	h.b.Close() // release the env so the file can be inspected and swapped
+	start := time.Now()
 	before, after, ok, err := maybeCompactDir(h.dir, h.mapSize, compactFreeRatio)
+	pause := time.Since(start)
 
 	b, oerr := OpenLMDB(h.dir, h.mapSize)
 	if oerr != nil {
@@ -163,8 +172,12 @@ func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after
 		return false, 0, 0
 	}
 	if ok {
-		logger.Printf("store: compacted %s -> %s (reclaimed %s)",
-			humanMB(before), humanMB(after), humanMB(before-after))
+		msg := "store: compacted %s -> %s (reclaimed %s); store paused %s during the copy"
+		if pause > compactPauseWarn {
+			msg = "store: WARNING compacted %s -> %s (reclaimed %s); store was PAUSED %s during the copy " +
+				"(all reads and writes blocked) — a large live set makes this unavoidable with LMDB compaction"
+		}
+		logger.Printf(msg, humanMB(before), humanMB(after), humanMB(before-after), pause.Round(time.Millisecond))
 	}
 	return ok, before, after
 }

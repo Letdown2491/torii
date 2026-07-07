@@ -38,6 +38,16 @@ type Engine struct {
 	genCancel context.CancelFunc
 	runCtx    context.Context
 
+	// keepRelays is the set of relay URLs that back live subscriptions (feed +
+	// inbox + DM), rebuilt each resolve. prunePool closes pool connections outside
+	// it so the pool doesn't grow monotonically toward every relay ever contacted
+	// (blast targets, DM/import/hydrate relays) over uptime. keepCand gives a
+	// one-cycle grace so a relay used transiently just before a prune isn't closed
+	// mid-use. Both guarded by keepMu.
+	keepMu     sync.Mutex
+	keepRelays map[string]struct{}
+	keepCand   map[string]time.Time // relay URL -> when it was first seen outside the keep-set
+
 	// bgCtx scopes fire-and-forget jobs (outbox blasts, imports, hydration) that
 	// don't belong to a stream generation, so Close can cancel them on shutdown
 	// before the store closes (rather than letting them write into a closing DB).
@@ -71,11 +81,12 @@ type Engine struct {
 	seriesMu sync.Mutex
 	series   []int // per-minute stored counts (ring), for the ingestion sparkline
 
-	blastMu   sync.Mutex
-	blasts    map[string][]BlastRecord // memberHex -> recent outbox blasts (per-member ring)
-	blastPath string                   // where the blast rings are persisted across restarts
-	blastRate map[string][]int64       // memberHex -> recent blast times (per-member rate limit)
-	blastSem  chan struct{}            // caps concurrent outbox blast goroutines
+	blastMu    sync.Mutex
+	blasts     map[string][]BlastRecord // memberHex -> recent outbox blasts (per-member ring)
+	blastDirty bool                     // blasts changed since the last flush (debounced save)
+	blastPath  string                   // where the blast rings are persisted across restarts
+	blastRate  map[string][]int64       // memberHex -> recent blast times (per-member rate limit)
+	blastSem   chan struct{}            // caps concurrent outbox blast goroutines
 
 	importMu sync.Mutex
 	imports  map[nostr.PubKey]*importJob // in-flight/last history import per member
@@ -368,6 +379,14 @@ const (
 	// lists sit well under it); the cap only fires on a corrupt or adversarial
 	// multi-hundred-thousand-entry list that would otherwise blow up the union.
 	maxFollowsPerMember = 100_000
+	// backfillPageTimeout bounds one backfill page's FetchMany so a relay that
+	// withholds EOSE can't pin a backfill slot indefinitely (mirrors reconcile's
+	// per-relay deadline).
+	backfillPageTimeout = 90 * time.Second
+	// pruneGrace is how long a pool connection may sit outside the live routing set
+	// before prunePool closes it. Generous so a transient blast/import/hydration on
+	// an off-routing relay finishes first; the footprint still settles to routing.
+	pruneGrace = 30 * time.Minute
 )
 
 // safeCall runs fn with panic recovery, logging any panic. Ingestion goroutines
@@ -410,6 +429,7 @@ func (e *Engine) Close() {
 	e.stopStream()
 	e.flushThreadCtx()    // persist synchronously: the debounced writer's ctx-done
 	e.flushProtComments() // flush races process exit, so don't rely on it alone
+	e.flushBlasts()       // same: the last posts' rings must survive shutdown
 	e.rep.Save()
 	e.sys.Close()
 }
@@ -591,6 +611,14 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 	e.routing = routing
 	e.mu.Unlock()
 
+	// Start a fresh keep-set for this generation and seed it with the feed relays;
+	// startInbox/startDMInbox add theirs, then prunePool (end of setup) closes the
+	// transient connections left over from blasts/DMs/imports of prior generations.
+	e.resetKeep()
+	for url := range routing {
+		e.keep(url)
+	}
+
 	since := nostr.Timestamp(time.Now().
 		Add(-time.Duration(e.conf().Ingest.InitialLookbackHours) * time.Hour).Unix())
 	kinds := e.conf().IngestKinds()
@@ -616,26 +644,12 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 		for _, chunk := range chunkAuthors(batch, maxAuthors) {
 			filter := nostr.Filter{Authors: chunk, Kinds: kinds, Since: since}
 			go func(url string, f nostr.Filter) {
-				dialGate <- struct{}{}
-				var released atomic.Bool
-				release := func() {
-					if released.CompareAndSwap(false, true) {
-						<-dialGate
-					}
-				}
+				release := e.acquireDial(dialGate)
 				defer release() // if the stream ends before EOSE
 				start := time.Now()
 				events, eosed := e.sys.Pool.SubscribeManyNotifyEOSE(streamCtx, []string{url}, f,
 					nostr.SubscriptionOptions{Label: "torii-ingest"})
-				go func() {
-					select {
-					case <-eosed:
-						e.prof.OnEOSE(url, time.Since(start))
-					case <-time.After(dialGateHold):
-					case <-streamCtx.Done():
-					}
-					release()
-				}()
+				e.armDialRelease(streamCtx, url, eosed, start, release)
 				for ev := range events {
 					ev := ev
 					e.safeCall("ingest-event", func() {
@@ -661,18 +675,23 @@ func (e *Engine) startStream(ctx context.Context, authors []nostr.PubKey, doBack
 		len(routing), len(authors))
 
 	// Mirror each member's inbox: collect events that tag them from their own
-	// read relays. torii stays invisible in everyone's public relay list.
-	e.startInbox(streamCtx, since, doBackfill)
+	// read relays. torii stays invisible in everyone's public relay list. Shares the
+	// feed's dial gate so cold-start inbox/DM connects don't storm past the cap.
+	e.startInbox(streamCtx, since, doBackfill, dialGate)
 
 	// Collect each member's NIP-17 DMs (opaque gift wraps) from their kind:10050
 	// DM relays — the blind-transport mirror of the DM outbox.
-	e.startDMInbox(streamCtx)
+	e.startDMInbox(streamCtx, dialGate)
 
 	// Fill history behind the live window in the background, store-only so old
 	// events don't spam connected clients as if they were new.
 	if doBackfill {
 		go e.backfill(streamCtx, routing, since)
 	}
+
+	// The keep-set now holds every relay backing a live subscription; close pool
+	// connections outside it so the footprint tracks routing, not uptime.
+	e.prunePool()
 }
 
 // backfill pages backward per relay from the live window down to the retention
@@ -768,7 +787,13 @@ func (e *Engine) backfillPages(ctx context.Context, url string, base nostr.Filte
 		f.Limit = e.conf().Ingest.BackfillPageSize
 		oldest := until
 		got := 0
-		for ev := range e.sys.Pool.FetchMany(ctx, []string{url}, f,
+		// Per-page deadline: FetchMany returns only on EOSE/CLOSED/ctx-cancel, so a
+		// relay that accepts the REQ and then withholds EOSE would block this page
+		// forever, pinning one of the 8 global backfill slots (8 such relays wedge
+		// ALL backfill until the next resolve). Bound each page like reconcile bounds
+		// each relay; a stall aborts this page but keeps the pages already stored.
+		pctx, pcancel := context.WithTimeout(ctx, backfillPageTimeout)
+		for ev := range e.sys.Pool.FetchMany(pctx, []string{url}, f,
 			nostr.SubscriptionOptions{Label: "torii-backfill"}) {
 			if stored, _ := e.pub.Store(ev.Event); stored {
 				total.Add(1)
@@ -781,6 +806,7 @@ func (e *Engine) backfillPages(ctx context.Context, url string, base nostr.Filte
 			}
 			got++
 		}
+		pcancel()
 		if got == 0 || oldest >= until {
 			return // relay has nothing older
 		}
@@ -842,6 +868,112 @@ func (e *Engine) stopStream() {
 		e.genCancel = nil
 	}
 	e.mu.Unlock()
+}
+
+// acquireDial takes a slot on the shared dial gate before a subscription dials,
+// returning an idempotent release. A nil gate (callers off the resolve path) is an
+// un-throttled no-op. Pair with armDialRelease so a slow relay can't pin the slot.
+func (e *Engine) acquireDial(gate chan struct{}) func() {
+	if gate == nil {
+		return func() {}
+	}
+	gate <- struct{}{}
+	var released atomic.Bool
+	return func() {
+		if released.CompareAndSwap(false, true) {
+			<-gate
+		}
+	}
+}
+
+// armDialRelease frees a dial slot on the first EOSE, a hold timeout, or ctx
+// cancel, so a dead relay releases its slot instead of pinning it. start.IsZero()
+// skips EOSE profiling (inbox/DM relays aren't part of the scored source fleet).
+func (e *Engine) armDialRelease(ctx context.Context, url string, eosed <-chan struct{}, start time.Time, release func()) {
+	go func() {
+		select {
+		case <-eosed:
+			if !start.IsZero() {
+				e.prof.OnEOSE(url, time.Since(start))
+			}
+		case <-time.After(dialGateHold):
+		case <-ctx.Done():
+		}
+		release()
+	}()
+}
+
+// resetKeep begins a fresh keep-set for a new resolve generation. Callers add the
+// relays they subscribe to via keep(), then prunePool() closes the rest.
+func (e *Engine) resetKeep() {
+	e.keepMu.Lock()
+	e.keepRelays = map[string]struct{}{}
+	e.keepMu.Unlock()
+}
+
+// keep marks relay URLs as backing a live subscription this generation, so
+// prunePool won't close them.
+func (e *Engine) keep(urls ...string) {
+	e.keepMu.Lock()
+	if e.keepRelays == nil {
+		e.keepRelays = map[string]struct{}{}
+	}
+	for _, u := range urls {
+		e.keepRelays[u] = struct{}{}
+	}
+	e.keepMu.Unlock()
+}
+
+// prunePool closes pool connections that no longer back any live subscription, so
+// the connection/goroutine footprint tracks the current routing set rather than
+// growing toward every relay ever contacted (blasts, DMs, imports, hydration all
+// open transient connections through the shared pool that stopStream never closes).
+// A relay outside the keep-set gets one grace cycle (it may have been used by a
+// blast moments ago) before it's closed; a transient connection reconnects on
+// demand via EnsureRelay the next time it's needed.
+func (e *Engine) prunePool() {
+	e.keepMu.Lock()
+	keep := e.keepRelays
+	prevCand := e.keepCand
+	e.keepMu.Unlock()
+
+	// Time-based grace, not cycle-based: a burst of resolves (a member republishing
+	// kind:3/10002/10050) fires prunePool back-to-back seconds apart, which would
+	// collapse a one-cycle grace to seconds and could close a relay mid history-
+	// import or hydration. Track when a relay was FIRST seen outside the keep-set and
+	// only close it once it has stayed out for pruneGrace, regardless of cycle count.
+	now := time.Now()
+	newCand := map[string]time.Time{}
+	closed := 0
+	e.sys.Pool.Relays.Range(func(url string, relay *nostr.Relay) bool {
+		if relay == nil { // penalty-box tombstone, not a live connection
+			return true
+		}
+		if _, ok := keep[url]; ok {
+			return true
+		}
+		firstSeen, graced := prevCand[url]
+		if !graced {
+			newCand[url] = now // first time outside keep: start the grace clock
+			return true
+		}
+		if now.Sub(firstSeen) < pruneGrace {
+			newCand[url] = firstSeen // still within grace: carry the original timestamp
+			return true
+		}
+		// Outside the keep-set past the grace window: close and drop it.
+		_ = relay.Close()
+		e.sys.Pool.Relays.Delete(url)
+		closed++
+		return true
+	})
+
+	e.keepMu.Lock()
+	e.keepCand = newCand
+	e.keepMu.Unlock()
+	if closed > 0 {
+		e.log.Printf("ingest: pruned %d idle relay connection(s) outside the live routing set", closed)
+	}
 }
 
 // chunkAuthors splits an author batch into groups of at most size, so a single

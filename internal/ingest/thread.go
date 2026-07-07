@@ -137,10 +137,12 @@ func (e *Engine) startThreadFetcher(ctx context.Context) {
 			case <-ctx.Done():
 				e.flushThreadCtx() // persist whatever the last interval accrued
 				e.flushProtComments()
+				e.flushBlasts()
 				return
 			case <-t.C:
 				e.flushThreadCtx()
 				e.flushProtComments()
+				e.flushBlasts()
 			}
 		}
 	}()

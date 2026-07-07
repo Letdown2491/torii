@@ -27,7 +27,7 @@ type relayRep struct {
 }
 
 const (
-	repAlpha    = 0.3            // EWMA weight for a new sample
+	repAlpha    = 0.3           // EWMA weight for a new sample
 	repNMin     = 5             // samples before the profile is trusted
 	repEvEmpty  = 1.0           // avg events/sample below this ≈ empty for your feed
 	repMaxRelay = 2000          // LRU-ish cap
@@ -99,7 +99,7 @@ func (r *Reputation) evict() {
 }
 
 // Save persists the profile to disk (best-effort). Marshals under the lock, then
-// writes to disk lock-free — the same discipline as saveBlasts/saveDismissed, so
+// writes to disk lock-free — the same discipline as flushBlasts/saveDismissed, so
 // a slow disk never stalls readers.
 func (r *Reputation) Save() {
 	r.mu.Lock()
