@@ -65,6 +65,11 @@ cp config.example.toml config.toml   # then edit (add your npub as a member)
 ./torii -config config.toml
 ```
 
+Then open the dashboard at `http://127.0.0.1:3334/` in a browser and sign in with
+your nostr extension (NIP-07) to configure and monitor the relay, and point your
+nostr client (e.g. Satori) at the same URL. If you leave `owner` blank, the first
+member to sign in becomes owner.
+
 Check the NIP-11 document:
 
 ```sh
@@ -139,12 +144,14 @@ everything else type-agnostically.
 - **Consume for routing/discovery (not served/advertised):** NIP-65 (relay
   lists), NIP-02 (follows), NIP-66 (relay-liveness monitors, used to *find*
   productive sources; torii never announces itself).
-- **Admin:** NIP-86 management API.
+- **Admin:** NIP-86 management API (owner-only; implemented but intentionally not
+  listed in `supported_nips`, since it's a private HTTP control plane, not a
+  relay-wire capability to announce).
 - **Store type-agnostically:** every content kind (notes, comments, articles,
   pictures, videos, highlights, wiki, calendar, code, lists, zaps, …).
 - **Deliberately not:** announcing via NIP-66; public/open writes.
 
-Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
+Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77]`.
 
 ## Build plan
 

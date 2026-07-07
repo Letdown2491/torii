@@ -8,8 +8,15 @@ listen_addr = "127.0.0.1:3334"
 # Where the LMDB event store is written.
 data_dir = "./data"
 
-# Public wss:// URL clients reach this relay at. Used to build NIP-42 auth
-# challenges. Leave empty when testing locally.
+# The exact ws:// or wss:// URL clients connect to. torii uses it to build NIP-42
+# AUTH challenges, and the URL a client SIGNS must match what torii computes, or
+# every AUTH is rejected -- and since reads are AUTH-gated, the relay then looks
+# empty even though it's running. Leave empty ONLY for a localhost or Tailscale
+# setup, where torii derives the right URL from the request. Set it when a
+# TLS-terminating proxy fronts the relay, or for a Tor hidden service (the bind is
+# non-loopback and URL derivation is fragile there):
+#   service_url = "wss://relay.yourdomain"   # behind a TLS proxy
+#   service_url = "ws://<hash>.onion"        # Tor hidden service (self-authenticating)
 service_url = ""
 
 # Reverse proxies whose X-Forwarded-For torii should trust for the real client
@@ -84,6 +91,11 @@ kinds = [9802, 1337, 30023, 30818, 30402] # highlights, code, articles, wiki, cl
 # Route outbound source-relay connections (incl. .onion) through Tor.
 enabled = false
 socks5 = "127.0.0.1:9050"
+# Path to your hidden-service hostname file. torii reads it only to DISPLAY your
+# .onion address on the dashboard; it does not create or manage the service. The
+# Docker Tor sidecar sets this for you; set it if you front torii with your own
+# Tor hidden service.
+# onion_file = "/var/lib/tor/torii/hostname"
 
 [discovery]
 # "Phone book" relays consulted only to look up each author's kind:0/3/10002
@@ -129,6 +141,11 @@ max_authors_per_req = 50
 # without this old articles lose their comment history. On by default; toggleable in
 # Settings > Advanced (re-enabling takes effect on the next sweep, up to 6h later).
 # comment_backfill = false
+# Stop routing to source relays that have proven (over many delivery samples) to
+# return almost nothing for your feed, so a dead or irrelevant relay in a follow's
+# NIP-65 list isn't re-dialed every cycle. On by default; toggleable in Settings >
+# Advanced.
+# avoid_dead_relays = false
 
 [dashboard]
 # The operational dashboard is served at http://<listen_addr>/ in a browser
