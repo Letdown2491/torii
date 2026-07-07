@@ -4,6 +4,11 @@
 FROM golang:1.26-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+# third_party/nostr is a vendored, patched copy of fiatjaf.com/nostr referenced by
+# a `replace` in go.mod, so it must be present before `go mod download` can read its
+# go.mod. Copied separately (before the full source) to keep the download layer
+# cached across source-only changes. See third_party/README.md.
+COPY third_party ./third_party
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/torii ./cmd/torii
