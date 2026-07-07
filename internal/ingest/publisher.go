@@ -10,6 +10,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
 	"fiatjaf.com/nostr/khatru"
 )
 
@@ -18,11 +19,6 @@ const (
 	// a far-future created_at would pin the event to the top of every feed forever
 	// and never age-prune (the retention cutoff is always in the past).
 	maxFutureSkew = 15 * time.Minute
-	// maxIngestContentBytes / maxIngestTags bound a single ingested event so a source
-	// relay can't bloat the store or pass a giant payload through to the member's
-	// client. Generous: long-form articles fit well under the content cap.
-	maxIngestContentBytes = 512 << 10
-	maxIngestTags         = 65536
 )
 
 // publisher is the sink for every ingested event. It persists with the correct
@@ -38,8 +34,9 @@ type publisher struct {
 	relay    *khatru.Relay
 	onStored func(nostr.Event)
 
-	errMu      sync.Mutex
-	lastErrLog time.Time // rate-limits the store-write-failed log
+	errMu       sync.Mutex
+	lastErrLog  time.Time // rate-limits the store-write-failed log
+	lastSkipLog time.Time // rate-limits the too-large-to-store log
 }
 
 // Publish is the live path: store, then broadcast new events to clients.
@@ -136,7 +133,14 @@ func parseCoordinate(s string) (nostr.Kind, nostr.PubKey, string, bool) {
 // save persists evt and reports whether it was a new addition to the store.
 func (p *publisher) save(evt nostr.Event) (bool, error) {
 	if !ingestAcceptable(evt) {
-		return false, nil // pathological event from a source relay; drop it silently
+		// Pathological event from a source relay; drop it. A far-future timestamp is
+		// dropped silently, but an event the store codec physically can't hold gets a
+		// throttled log so the operator isn't left with the (misleading) disk/map-full
+		// message it would otherwise trigger deep in the store.
+		if !storableInCodec(&evt) {
+			p.logUnstorable(&evt)
+		}
+		return false, nil
 	}
 	if evt.Kind == 5 {
 		// NIP-09: an ingested deletion must actually remove the deleted event
@@ -166,15 +170,38 @@ func (p *publisher) save(evt nostr.Event) (bool, error) {
 }
 
 // ingestAcceptable rejects pathological events pulled from source relays: a
-// far-future timestamp (immortal, feed-pinning) or an oversized / tag-bombed event.
-// Ingested events bypass khatru's write policies, so this is the only guard on that
-// path. Client writes go through khatru (with its own limits), not here.
+// far-future timestamp (immortal, feed-pinning), or one the store codec can't
+// encode. Ingested events bypass khatru's write policies, so this is the only guard
+// on that path. Client writes go through khatru, not here.
 func ingestAcceptable(evt nostr.Event) bool {
 	if int64(evt.CreatedAt) > time.Now().Add(maxFutureSkew).Unix() {
 		return false
 	}
-	if len(evt.Tags) > maxIngestTags || len(evt.Content) > maxIngestContentBytes {
+	return storableInCodec(&evt)
+}
+
+// storableInCodec reports whether the LMDB betterbinary codec can actually encode
+// evt. That codec stores content and tag-item lengths as uint16 and tag-item counts
+// as uint8, so anything past those limits fails at SaveEvent with "content is too
+// large" (or similar). We reject it at the gate so it doesn't die deep in the store
+// under the misleading disk/map-full log -- and it couldn't be stored either way.
+// Raising these caps is an on-disk-format change (backlog / upstream betterbinary).
+func storableInCodec(evt *nostr.Event) bool {
+	if len(evt.Content) > betterbinary.MaxContentSize {
 		return false
+	}
+	if len(evt.Tags) > betterbinary.MaxTagCount {
+		return false
+	}
+	for _, tag := range evt.Tags {
+		if len(tag) > betterbinary.MaxTagItemCount {
+			return false
+		}
+		for _, item := range tag {
+			if len(item) > betterbinary.MaxTagItemSize {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -191,6 +218,24 @@ func (p *publisher) logStoreErr(err error) {
 	}
 	p.errMu.Unlock()
 	if !quiet {
-		log.Printf("store: WRITE FAILED, events are being dropped (disk full or map full? raise map_size_gb / free disk): %v", err)
+		log.Printf("store: WRITE FAILED, events are being dropped: %v (disk full or map full? raise map_size_gb / free disk)", err)
+	}
+}
+
+// logUnstorable reports, at most once a minute, that an ingested event was skipped
+// because it exceeds the store codec's fixed limits (chiefly content > 65535 bytes).
+// Distinct from logStoreErr: this is a per-event format limit, not a wedged store,
+// so it must not read as "disk full / raise map_size_gb".
+func (p *publisher) logUnstorable(evt *nostr.Event) {
+	now := time.Now()
+	p.errMu.Lock()
+	quiet := now.Sub(p.lastSkipLog) < time.Minute
+	if !quiet {
+		p.lastSkipLog = now
+	}
+	p.errMu.Unlock()
+	if !quiet {
+		log.Printf("ingest: skipped an event the store codec can't hold (content %d bytes, %d tags; codec caps content at %d); larger events can't be stored in this format",
+			len(evt.Content), len(evt.Tags), betterbinary.MaxContentSize)
 	}
 }

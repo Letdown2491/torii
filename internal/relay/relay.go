@@ -3,6 +3,7 @@ package relay
 
 import (
 	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip11"
 
@@ -10,7 +11,7 @@ import (
 )
 
 // Version is reported in the NIP-11 document.
-const Version = "0.33.0"
+const Version = "0.34.0"
 
 // New constructs the relay: NIP-11 info, storage wiring, and access control.
 //
@@ -38,6 +39,10 @@ func New(cfg *config.Config, store eventstore.Store) (*khatru.Relay, *Access) {
 		AuthRequired:     true,
 		RestrictedWrites: true,
 		MaxLimit:         cfg.MaxQueryLimit,
+		// The LMDB betterbinary codec stores content length as a uint16, so an event
+		// with content past this can't be persisted; advertise it so clients don't
+		// publish something that would be rejected at the store.
+		MaxContentLength: betterbinary.MaxContentSize,
 	}
 
 	if cfg.ServiceURL != "" {

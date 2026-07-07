@@ -2,9 +2,11 @@ package ingest
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
 	"fiatjaf.com/nostr/eventstore/lmdb"
 	"fiatjaf.com/nostr/khatru"
 )
@@ -103,5 +105,46 @@ func TestRegularDedup(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected 1 stored note, got %d", count)
+	}
+}
+
+// TestStorableInCodecMatchesStore is the correctness property behind the ingest
+// content guard: an event storableInCodec accepts must actually store, and one it
+// rejects must actually fail at the store. If the guard and the codec ever disagree,
+// oversized events slip through and die deep in the store with a misleading
+// disk/map-full log (the bug this guards against).
+func TestStorableInCodecMatchesStore(t *testing.T) {
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	defer db.Close()
+
+	mk := func(n int) nostr.Event {
+		sk := nostr.Generate()
+		ev := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: strings.Repeat("x", n)}
+		if err := ev.Sign(sk); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return ev
+	}
+
+	// At the codec's content limit: the guard must accept it AND the store must store it.
+	atLimit := mk(betterbinary.MaxContentSize)
+	if !storableInCodec(&atLimit) {
+		t.Fatal("guard rejected a max-size event the codec accepts")
+	}
+	if err := db.SaveEvent(atLimit); err != nil {
+		t.Fatalf("store rejected a max-size event the guard accepted: %v", err)
+	}
+
+	// One byte over: the guard must reject it, matching the store (which errors).
+	over := mk(betterbinary.MaxContentSize + 1)
+	if storableInCodec(&over) {
+		t.Fatal("guard accepted an over-size event the codec rejects (would fail at store)")
+	}
+	if err := db.SaveEvent(over); err == nil {
+		t.Fatal("store unexpectedly accepted an over-size event")
 	}
 }
