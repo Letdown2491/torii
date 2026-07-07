@@ -5,3 +5,6 @@
 
 .env
 /config.docker.toml
+
+# soak-watch output
+soak-*.csv
