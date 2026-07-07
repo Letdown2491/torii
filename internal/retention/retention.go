@@ -255,16 +255,44 @@ func (g *GC) pruneOlderThan(ctx context.Context, kind nostr.Kind, cutoff, floor 
 			}
 			ids = append(ids, evt.ID)
 		}
-		for _, id := range ids {
-			if err := g.store.DeleteEvent(id); err == nil {
-				total++
-			}
-		}
+		total += g.deleteBatch(ids)
 		if got < batch || oldest >= until {
 			return total // exhausted the range (or can't advance past a same-timestamp page)
 		}
 		until = oldest - 1
 	}
+}
+
+// batchDeleter is the optional store capability to delete many ids in one
+// transaction (torii's LMDB Handle has it; nullstore in tests doesn't).
+type batchDeleter interface {
+	DeleteEvents(ids []nostr.ID) error
+}
+
+// deleteBatch removes ids, preferring a single batched transaction (one commit +
+// fsync for the whole page instead of one per id) and falling back to per-id
+// deletes if the store lacks the batch API or the batch aborts. Deletes are
+// idempotent (a missing id is a no-op), so the fallback can't double-count. Returns
+// how many ids were submitted for deletion (the caller passes ids straight from a
+// fresh query page, so they all exist and this equals the number removed).
+func (g *GC) deleteBatch(ids []nostr.ID) int {
+	if len(ids) == 0 {
+		return 0
+	}
+	if bd, ok := g.store.(batchDeleter); ok {
+		if err := bd.DeleteEvents(ids); err == nil {
+			return len(ids)
+		}
+		// The batch aborted (e.g. a transient store error): nothing was committed,
+		// so retry per-id below so one bad id can't strand the whole page.
+	}
+	n := 0
+	for _, id := range ids {
+		if g.store.DeleteEvent(id) == nil {
+			n++
+		}
+	}
+	return n
 }
 
 // enforceGlobalCap is a best-effort backstop. LMDB does not return freed space to

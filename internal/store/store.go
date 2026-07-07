@@ -39,7 +39,6 @@ const (
 	compactFloorBytes = 256 << 20        // don't bother below this file size
 	compactFreeRatio  = 0.5              // compact once >=50% of allocated pages are dead
 	compactLockWait   = 60 * time.Second // how long to poll for a quiet moment before deferring
-	compactPauseWarn  = 3 * time.Second  // log the store pause loudly once the copy blocks access this long
 )
 
 // Handle is a swappable wrapper around the LMDB event store. It implements
@@ -47,11 +46,21 @@ const (
 // read lock, which lets Compact swap in a freshly defragmented database file
 // without a process restart: all consumers keep querying through the Handle and
 // never observe the underlying pointer change.
+//
+// Two locks with a fixed order (writeGate before mu, never the reverse):
+//   - mu guards the backend pointer swap. Every op RLocks it; the compaction swap
+//     and Close take it exclusively.
+//   - writeGate pauses writes for a live compaction copy. Writes RLock it (shared,
+//     so they run concurrently); compaction Locks it around the copy so no write
+//     commits between the copy's snapshot and the swap (which would be lost). Reads
+//     do NOT take it, so client REQs and the dashboard keep flowing during the copy
+//     -- only ingestion pauses, and only the brief swap freezes reads.
 type Handle struct {
-	mu      sync.RWMutex
-	b       *lmdb.LMDBBackend
-	dir     string
-	mapSize int64
+	mu        sync.RWMutex
+	writeGate sync.RWMutex
+	b         *lmdb.LMDBBackend
+	dir       string
+	mapSize   int64
 }
 
 var _ eventstore.Store = (*Handle)(nil)
@@ -104,22 +113,42 @@ func (h *Handle) QueryEvents(filter nostr.Filter, maxLimit int) iter.Seq[nostr.E
 	}
 }
 
+// The write ops take writeGate.RLock (shared with each other) BEFORE mu.RLock, so a
+// live compaction that holds writeGate exclusively pauses them for its copy while
+// reads keep flowing. Lock order is always writeGate then mu.
+
 func (h *Handle) SaveEvent(e nostr.Event) error {
+	h.writeGate.RLock()
+	defer h.writeGate.RUnlock()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.b.SaveEvent(e)
 }
 
 func (h *Handle) ReplaceEvent(e nostr.Event) ([]nostr.Event, error) {
+	h.writeGate.RLock()
+	defer h.writeGate.RUnlock()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.b.ReplaceEvent(e)
 }
 
 func (h *Handle) DeleteEvent(id nostr.ID) error {
+	h.writeGate.RLock()
+	defer h.writeGate.RUnlock()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.b.DeleteEvent(id)
+}
+
+// DeleteEvents deletes many events in a single backend transaction (one commit/
+// fsync instead of one per id). Used by retention pruning, which deletes in pages.
+func (h *Handle) DeleteEvents(ids []nostr.ID) error {
+	h.writeGate.RLock()
+	defer h.writeGate.RUnlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.b.DeleteEvents(ids)
 }
 
 func (h *Handle) CountEvents(f nostr.Filter) (uint32, error) {
@@ -128,58 +157,118 @@ func (h *Handle) CountEvents(f nostr.Filter) (uint32, error) {
 	return h.b.CountEvents(f)
 }
 
-// MaybeCompact compacts the store in place if it has accumulated enough dead
-// pages, swapping in a defragmented file without a restart. Compaction copies the
-// whole live data set (mdb_env_copy2 with MDB_CP_COMPACT) while the exclusive lock
-// is held, so ALL store access — client REQs, dashboard reads, ingestion writes —
-// pauses for the copy's duration: sub-second near the size floor, but seconds to
-// tens of seconds on a multi-GB live set. The pause can't be avoided with this
-// backend (its env is unexported, so we can't copy-compact the live env under a
-// read lock), so instead it is bounded and made observable: only when actually
-// bloated (>=50% dead pages past the floor), only in a quiet moment (tryLockUntil
-// never parks readers behind the writer), with the pause logged. Returns whether
-// it compacted and the before/after sizes.
+// MaybeCompact compacts the store in place if it has accumulated enough dead pages,
+// swapping in a defragmented file without a restart. The copy (mdb_env_copy2 with
+// MDB_CP_COMPACT, the multi-GB, seconds-to-tens-of-seconds part) runs on the LIVE
+// env with only the write gate held: reads (client REQs, dashboard) keep flowing,
+// and ONLY ingestion writes pause -- they must, because a write committed between
+// the copy's snapshot and the swap wouldn't be in the compacted file and would be
+// lost. The full exclusive lock is taken only for the swap itself (close + rename +
+// reopen, sub-second), so reads freeze for that brief window, not the whole copy.
+// Only fires when actually bloated (>=50% dead pages past the size floor). Returns
+// whether it compacted and the before/after sizes.
 func (h *Handle) MaybeCompact(logger *log.Logger) (compacted bool, before, after int64) {
 	if fileBytes(h.dir) < compactFloorBytes {
 		return false, 0, 0
 	}
-	// Acquire the exclusive lock with TryLock rather than a blocking Lock: a
-	// blocking Lock would make Go's RWMutex park all *new* readers behind the
-	// pending writer, so a single long in-flight query (e.g. a full-DB negentropy
-	// reconcile) would freeze all ingestion and dashboard reads until it drained.
-	// Instead we poll for a quiet moment and, if the store stays busy, defer
-	// compaction to the next cycle — readers keep flowing the whole time.
-	if !h.tryLockUntil(compactLockWait) {
-		logger.Printf("store: compaction deferred: store busy (will retry next cycle)")
-		return false, 0, 0
-	}
-	defer h.mu.Unlock()
+	// Pause writes for the copy (reads keep flowing). Blocking Lock is fine here:
+	// only writers contend on writeGate, and we WANT to wait for in-flight writes to
+	// commit so the copy captures a settled state.
+	h.writeGate.Lock()
+	defer h.writeGate.Unlock()
 
-	h.b.Close() // release the env so the file can be inspected and swapped
-	start := time.Now()
-	before, after, ok, err := maybeCompactDir(h.dir, h.mapSize, compactFreeRatio)
-	pause := time.Since(start)
-
-	b, oerr := OpenLMDB(h.dir, h.mapSize)
-	if oerr != nil {
-		// The compacted file is intact at h.dir; a restart will reopen it.
-		logger.Fatalf("store: FATAL could not reopen store after compaction: %v", oerr)
-	}
-	h.b = b
-
+	// Enough dead space to be worth it? Read the live env's page stats (no second
+	// env open, which LMDB forbids). Writes are paused, so this is a settled view.
+	alloc, used, err := h.b.PageStats()
 	if err != nil {
 		logger.Printf("store: compaction check failed: %v", err)
 		return false, 0, 0
 	}
-	if ok {
-		msg := "store: compacted %s -> %s (reclaimed %s); store paused %s during the copy"
-		if pause > compactPauseWarn {
-			msg = "store: WARNING compacted %s -> %s (reclaimed %s); store was PAUSED %s during the copy " +
-				"(all reads and writes blocked) — a large live set makes this unavoidable with LMDB compaction"
-		}
-		logger.Printf(msg, humanMB(before), humanMB(after), humanMB(before-after), pause.Round(time.Millisecond))
+	if alloc <= 0 || float64(alloc-used)/float64(alloc) < compactFreeRatio {
+		return false, 0, 0 // below the dead-page threshold; nothing to reclaim
 	}
-	return ok, before, after
+	// Free-space guard: the compacted copy (~used bytes) coexists with the original
+	// until the swap. Require the footprint + 20% margin, else skip (not an error).
+	if avail, e := availableBytes(h.dir); e == nil && avail < used+used/5 {
+		logger.Printf("store: compaction deferred: insufficient free disk for the copy")
+		return false, 0, 0
+	}
+
+	before = fileBytes(h.dir)
+	tmp, old := h.dir+".compact", h.dir+".old"
+	_ = os.RemoveAll(tmp)
+	_ = os.RemoveAll(old)
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		logger.Printf("store: compaction check failed: %v", err)
+		return false, 0, 0
+	}
+
+	writeStart := time.Now()
+	if err := h.b.CopyCompactTo(tmp); err != nil { // long copy on the live env; reads continue
+		_ = os.RemoveAll(tmp)
+		logger.Printf("store: compaction copy failed: %v", err)
+		return false, 0, 0
+	}
+
+	// Swap: take the exclusive lock (only reads to drain now; writes already paused)
+	// for the brief close+rename+reopen. Poll rather than block so a long in-flight
+	// query doesn't park all readers behind us; defer to the next cycle if busy.
+	if !h.tryLockUntil(compactLockWait) {
+		_ = os.RemoveAll(tmp)
+		logger.Printf("store: compaction deferred: store busy for the swap (will retry next cycle)")
+		return false, 0, 0
+	}
+	swapStart := time.Now()
+	h.b.Close()
+	if err := os.Rename(h.dir, old); err != nil {
+		// The live files are intact at h.dir; reopen them and bail.
+		b, oerr := OpenLMDB(h.dir, h.mapSize)
+		if oerr != nil {
+			logger.Fatalf("store: FATAL could not reopen store after failed swap: %v", oerr)
+		}
+		h.b = b
+		h.mu.Unlock()
+		_ = os.RemoveAll(tmp)
+		logger.Printf("store: compaction swap failed: %v", err)
+		return false, 0, 0
+	}
+	if err := os.Rename(tmp, h.dir); err != nil {
+		// Couldn't move the compacted copy into place; put the original back.
+		_ = os.Rename(old, h.dir)
+		if !exists(h.dir) {
+			// Restore ALSO failed (e.g. the filesystem went read-only, failing both
+			// renames at once): the live data survives only at old/tmp. Do NOT fall
+			// through -- OpenLMDB(h.dir) would mint an empty store and the RemoveAll
+			// below would then delete the backup. Crash so both copies stay on disk
+			// for recoverSwap / manual recovery.
+			logger.Fatalf("store: FATAL compaction swap failed and restore failed; data preserved at %s and %s: %v", old, tmp, err)
+		}
+		b, oerr := OpenLMDB(h.dir, h.mapSize)
+		if oerr != nil {
+			logger.Fatalf("store: FATAL could not reopen restored store after failed swap: %v", oerr)
+		}
+		h.b = b
+		h.mu.Unlock()
+		_ = os.RemoveAll(tmp)
+		logger.Printf("store: compaction swap failed, original restored: %v", err)
+		return false, 0, 0
+	}
+	// tmp is now h.dir; reopen it and drop the backup.
+	b, oerr := OpenLMDB(h.dir, h.mapSize)
+	if oerr != nil {
+		// The compacted file is intact at h.dir; a restart reopens it.
+		logger.Fatalf("store: FATAL could not reopen store after compaction: %v", oerr)
+	}
+	h.b = b
+	h.mu.Unlock()
+	_ = os.RemoveAll(old)
+
+	readPause, writePause := time.Since(swapStart), time.Since(writeStart)
+	after = fileBytes(h.dir)
+	logger.Printf("store: compacted %s -> %s (reclaimed %s); reads paused %s (swap), writes paused %s (copy)",
+		humanMB(before), humanMB(after), humanMB(before-after),
+		readPause.Round(time.Millisecond), writePause.Round(time.Millisecond))
+	return true, before, after
 }
 
 // tryLockUntil polls for the exclusive lock without parking new readers behind a
