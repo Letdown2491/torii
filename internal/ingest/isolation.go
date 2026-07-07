@@ -284,11 +284,16 @@ func entitled(fs map[nostr.PubKey]struct{}, who nostr.PubKey, evt *nostr.Event) 
 	if !isInboxKind(evt.Kind) && !isDMKind(evt.Kind) {
 		return false
 	}
+	// Compare the p-tag hex string directly rather than decoding every tag to a
+	// PubKey: a broad inbox scan can hit events p-tagging dozens of people, and this
+	// runs per event. Real p-tags are lowercase hex (as who.Hex() produces), so a
+	// non-matching tag costs a string compare, not a Schnorr-point decode. A
+	// non-standard uppercase-hex p-tag simply won't match here; that only fails
+	// closed (a malformed mention isn't served), never a leak.
+	whoHex := who.Hex()
 	for tag := range evt.Tags.FindAll("p") {
-		if len(tag) >= 2 {
-			if pk, err := nostr.PubKeyFromHex(tag[1]); err == nil && pk == who {
-				return true
-			}
+		if len(tag) >= 2 && tag[1] == whoHex {
+			return true
 		}
 	}
 	return false

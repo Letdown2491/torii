@@ -211,3 +211,38 @@ func TestKeepsPrivateListRefs(t *testing.T) {
 		t.Errorf("unprotected old note kept; want pruned")
 	}
 }
+
+// TestCleanedFloorPersistence: a completed prune pass persists the per-kind floor,
+// a fresh GC on the same dir loads it (so a restart resumes instead of rescanning),
+// and ResetFloor clears it (so the next pass re-walks after an import).
+func TestCleanedFloorPersistence(t *testing.T) {
+	dir := t.TempDir()
+	db := &lmdb.LMDBBackend{Path: dir, MapSize: 1 << 30}
+	if err := db.Init(); err != nil {
+		t.Fatalf("lmdb init: %v", err)
+	}
+	defer db.Close()
+
+	gc := New(db, dir, map[nostr.Kind]int{1: 30}, 365, 0, nil, log.New(io.Discard, "", 0))
+	gc.Once(context.Background()) // sets cleaned[1] to the kind-1 cutoff and persists it
+	if gc.cleaned[1] == 0 {
+		t.Fatal("Once did not set the kind-1 prune floor")
+	}
+	want := gc.cleaned[1]
+
+	// A fresh GC on the same dir loads the persisted floor.
+	gc2 := New(db, dir, map[nostr.Kind]int{1: 30}, 365, 0, nil, log.New(io.Discard, "", 0))
+	if got := gc2.cleaned[1]; got != want {
+		t.Fatalf("restart loaded floor %d, want %d (should resume, not rescan from 0)", got, want)
+	}
+
+	// ResetFloor clears it, so the next pass re-walks (an import may have added old events).
+	gc2.ResetFloor()
+	if got := gc2.cleaned[1]; got != 0 {
+		t.Fatalf("ResetFloor left floor at %d, want 0", got)
+	}
+	gc3 := New(db, dir, map[nostr.Kind]int{1: 30}, 365, 0, nil, log.New(io.Discard, "", 0))
+	if got := gc3.cleaned[1]; got != 0 {
+		t.Fatalf("after ResetFloor a restart loaded floor %d, want 0 (persisted reset)", got)
+	}
+}

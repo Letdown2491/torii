@@ -164,5 +164,8 @@ func (e *Engine) ImportEventsJSONL(r io.Reader) (imported, duplicate, invalid in
 			duplicate++
 		}
 	}
+	if imported > 0 {
+		e.notifyImport() // a JSONL archive can hold events older than a retention window; let GC re-walk
+	}
 	return
 }

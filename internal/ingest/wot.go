@@ -65,7 +65,10 @@ func (e *Engine) resolveWoT(ctx context.Context) {
 // the dashboard settings, so it takes effect promptly instead of on the next
 // hourly tick. A no-op before Run has started, or when wot_inbox is off.
 func (e *Engine) RefreshWoT() {
-	if ctx := e.runCtx; ctx != nil {
+	e.mu.Lock()
+	ctx := e.runCtx // read under e.mu, like the sibling Trigger* methods
+	e.mu.Unlock()
+	if ctx != nil {
 		go e.resolveWoT(ctx)
 	}
 }

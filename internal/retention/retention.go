@@ -4,7 +4,10 @@ package retention
 
 import (
 	"context"
+	"encoding/json"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -23,14 +26,15 @@ type GC struct {
 	dataDir string
 	log     *log.Logger
 
-	mu          sync.RWMutex          // guards the policy, which SetPolicy swaps on reload
-	windows     map[nostr.Kind]int    // regular kind -> retention days
+	mu          sync.RWMutex       // guards the policy, which SetPolicy swaps on reload
+	windows     map[nostr.Kind]int // regular kind -> retention days
 	maxDays     int
 	globalBytes int64
 	exempt      map[nostr.PubKey]bool // member pubkeys — their own events are never auto-pruned
 
-	pruneMu sync.Mutex                  // serializes prune passes (ticker + manual "Prune now")
-	cleaned map[nostr.Kind]nostr.Timestamp // per-kind: created_at below which non-exempt events are already pruned
+	pruneMu   sync.Mutex                     // serializes prune passes (ticker + manual "Prune now")
+	cleaned   map[nostr.Kind]nostr.Timestamp // per-kind: created_at below which non-exempt events are already pruned
+	cleanPath string                         // persists `cleaned` so a restart resumes instead of rescanning full history
 
 	protectedIDs func() map[nostr.ID]bool // optional: extra event ids to keep (private-list refs)
 }
@@ -75,16 +79,59 @@ func (g *GC) exemptSet() map[nostr.PubKey]bool {
 // New builds a GC. windows maps regular kinds to their retention in days; members
 // are the pubkeys whose own events are never age-pruned.
 func New(store eventstore.Store, dataDir string, windows map[nostr.Kind]int, maxDays int, globalBytes int64, members map[nostr.PubKey]bool, logger *log.Logger) *GC {
-	return &GC{
+	g := &GC{
 		store:       store,
 		dataDir:     dataDir,
 		windows:     windows,
 		maxDays:     maxDays,
 		globalBytes: globalBytes,
 		exempt:      members,
-		cleaned:     map[nostr.Kind]nostr.Timestamp{},
+		cleanPath:   filepath.Join(dataDir, "gc-cleaned.json"),
 		log:         logger,
 	}
+	g.cleaned = loadCleaned(g.cleanPath)
+	return g
+}
+
+// loadCleaned restores the persisted per-kind prune floor (missing/corrupt = empty,
+// which just means the next pass rescans from the retention cutoff — safe, only
+// slower). It lets a restart resume where the last pass left off instead of walking
+// each kind's full history down to its cutoff again.
+func loadCleaned(path string) map[nostr.Kind]nostr.Timestamp {
+	m := map[nostr.Kind]nostr.Timestamp{}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	return m
+}
+
+// saveCleaned persists the prune floor. Best-effort via temp+rename; a torn or
+// missing file just triggers a harmless full rescan on the next start. Caller holds
+// pruneMu, so `cleaned` is stable.
+func (g *GC) saveCleaned() {
+	if g.cleanPath == "" {
+		return
+	}
+	b, err := json.Marshal(g.cleaned)
+	if err != nil {
+		return
+	}
+	tmp := g.cleanPath + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, g.cleanPath)
+}
+
+// ResetFloor clears the prune floor so the next pass rescans each kind's full
+// history. Call after an import: imports are the only path that inserts events
+// OLDER than a retention window (backfill and reconcile both page per-window), and
+// those below-floor non-exempt events would otherwise be skipped forever.
+func (g *GC) ResetFloor() {
+	g.pruneMu.Lock()
+	g.cleaned = map[nostr.Kind]nostr.Timestamp{}
+	g.saveCleaned()
+	g.pruneMu.Unlock()
 }
 
 // Run prunes once immediately, then on every interval until ctx is cancelled.
@@ -115,15 +162,18 @@ func (g *GC) Once(ctx context.Context) {
 	for kind, days := range windows {
 		cutoff := nostr.Timestamp(now.AddDate(0, 0, -days).Unix())
 		// Don't re-walk below where a prior pass already cleaned all non-exempt
-		// events: backfill never inserts a kind older than its retention window,
-		// so the deep tail is only exempt (member/imported) events. The floor is
-		// in-memory (reset on restart, where the first pass runs full).
+		// events: the ingest paths that pull history (backfill and negentropy
+		// reconcile) both page per-kind-window, so nothing non-exempt is inserted
+		// older than its window and the deep tail is only exempt (member) events. The
+		// floor is persisted (loaded on start, so a restart resumes) and reset on
+		// import -- the one path that CAN insert below-window non-exempt events.
 		deleted += g.pruneOlderThan(ctx, kind, cutoff, g.cleaned[kind], exempt, refIDs)
 		if ctx.Err() != nil {
 			return
 		}
 		g.cleaned[kind] = cutoff
 	}
+	g.saveCleaned() // resume from here after a restart instead of rescanning
 	if deleted > 0 {
 		g.log.Printf("gc: pruned %d aged-out events", deleted)
 	}

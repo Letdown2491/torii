@@ -32,6 +32,12 @@ type Engine struct {
 	prof  *profile.Profiler
 	rep   *Reputation
 
+	// importHook fires when an import finishes. Wired to the GC's ResetFloor so the
+	// next prune re-walks: imports can insert events older than a retention window,
+	// which the persisted prune floor would otherwise skip forever. Set once at
+	// startup before any import can run, so it needs no lock.
+	importHook func()
+
 	mu        sync.Mutex
 	current   []nostr.PubKey
 	routing   map[string][]nostr.PubKey
@@ -496,6 +502,17 @@ func (e *Engine) rebuildOwnNotes(ctx context.Context) {
 	e.ownMu.Unlock()
 }
 
+// SetImportHook registers a callback fired when an import completes (wired to the
+// GC's ResetFloor). Call once at startup, before Run.
+func (e *Engine) SetImportHook(fn func()) { e.importHook = fn }
+
+// notifyImport fires the import hook if one is set.
+func (e *Engine) notifyImport() {
+	if e.importHook != nil {
+		e.importHook()
+	}
+}
+
 // RelayCount is the number of source relays currently in the routing table.
 func (e *Engine) RelayCount() int {
 	e.mu.Lock()
@@ -595,12 +612,31 @@ func (e *Engine) resolveAuthors(ctx context.Context) []nostr.PubKey {
 		ingesting[m] = true
 	}
 
+	// Fetch every member's follow list concurrently: on a cold start these are
+	// uncached network round trips, and doing them serially delays the first stream
+	// by their sum. Bounded fan-out; results land in per-member slots (distinct
+	// indices, no shared-map race), then aggregate single-threaded below.
+	members := memberPubkeys(e.conf())
+	followItems := make([][]sdk.ProfileRef, len(members))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, member := range members {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, member nostr.PubKey) {
+			defer e.recovered("resolveFollowList")
+			defer wg.Done()
+			defer func() { <-sem }()
+			followItems[i] = e.sys.FetchFollowList(ctx, member).Items
+		}(i, member)
+	}
+	wg.Wait()
+
 	union := make(map[nostr.PubKey]struct{})
 	perMember := make(map[nostr.PubKey]map[nostr.PubKey]struct{})
-	for _, member := range memberPubkeys(e.conf()) {
+	for i, member := range members {
 		fs := map[nostr.PubKey]struct{}{member: {}} // a member always sees their own posts
-		fl := e.sys.FetchFollowList(ctx, member)
-		items := fl.Items
+		items := followItems[i]
 		if len(items) > maxFollowsPerMember {
 			e.log.Printf("ingest: member %s follows %d accounts; aggregating the first %d",
 				member.Hex()[:8], len(items), maxFollowsPerMember)

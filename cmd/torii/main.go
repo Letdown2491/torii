@@ -125,6 +125,9 @@ func main() {
 	// Keep events referenced by members' private (encrypted) lists, which the
 	// dashboard decrypts and submits (torii is keyless and can't read them).
 	gc.SetProtectedIDs(eng.ProtectedIDs)
+	// An import can land events older than a retention window; reset the GC's prune
+	// floor so the next pass re-walks and ages them out per policy.
+	eng.SetImportHook(gc.ResetFloor)
 
 	// Outbox blaster: re-publish a member's own signed events to their NIP-65
 	// write relays (and route gift wraps to recipients' DM relays). We hook OnEvent

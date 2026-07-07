@@ -85,8 +85,14 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 		return
 	}
 
-	since := nostr.Timestamp(time.Now().AddDate(0, 0, -e.conf().MaxRetentionDays()).Unix())
-	kinds := e.conf().IngestKinds()
+	// Reconcile per retention tier, not one filter back to the max window: pulling a
+	// kind as deep as the LARGEST window would gap-fill events already past that
+	// kind's own window, which then just churn (stored, then pruned next GC pass) and
+	// -- since they land below the persisted prune floor -- would escape pruning
+	// entirely. Tiering here mirrors backfill and keeps the floor's invariant true:
+	// nothing non-exempt is inserted older than its kind's window.
+	now := time.Now()
+	tiers := e.tierByWindow(e.conf().IngestKinds())
 	src := storeQuerier{e.store}
 
 	var wg sync.WaitGroup
@@ -106,14 +112,24 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
+			// One negentropy round per tier, each scoped to its kinds' own window.
 			var n atomic.Int64
-			filter := nostr.Filter{Authors: authors, Kinds: kinds, Since: since}
-			rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-			defer cancel()
-
-			err := nip77.NegentropySync(rctx, url, filter, src, countingTarget{e.pub, &n}, nip77.SyncEventsFromIDs)
-			e.prof.OnNegentropy(url, err == nil, n.Load())
-			if err == nil {
+			anyOK := false
+			for _, tier := range tiers {
+				since := nostr.Timestamp(now.AddDate(0, 0, -tier.days).Unix())
+				filter := nostr.Filter{Authors: authors, Kinds: tier.kinds, Since: since}
+				rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+				err := nip77.NegentropySync(rctx, url, filter, src, countingTarget{e.pub, &n}, nip77.SyncEventsFromIDs)
+				cancel()
+				if err == nil {
+					anyOK = true
+				}
+				if ctx.Err() != nil {
+					break // engine shutting down; stop probing further tiers
+				}
+			}
+			e.prof.OnNegentropy(url, anyOK, n.Load())
+			if anyOK {
 				capable.Add(1)
 				gained.Add(n.Load())
 			}

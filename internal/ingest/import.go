@@ -223,6 +223,7 @@ func (e *Engine) runImport(member nostr.PubKey, since int64, extra []string, j *
 
 	e.log.Printf("import: pulled %d events+DMs for %s across %d targets (since %d)",
 		j.pulled.Load(), member.Hex()[:8], len(targets), since)
+	e.notifyImport() // a deep pull can land events older than a retention window; let GC re-walk
 }
 
 // importTarget is one (relay, filter) pull in an import job — an author-scoped
