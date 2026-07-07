@@ -118,9 +118,12 @@ purpose. Point a normal nostr client at it, but know what to expect:
   and inbox, not the whole network. Fetching a specific note or profile by id
   still works.
 - **Notifications are filtered to your web of trust** (people you follow plus
-  their follows). A mention from a brand-new account outside that graph is held
-  back; review and rescue it from the WoT tab in the dashboard. Toggle the filter
-  off in Settings if you'd rather see everything.
+  their follows). A mention, reaction, or zap from a brand-new account outside that
+  graph is held back; review and rescue it from the WoT tab in the dashboard, or
+  toggle the filter off in Settings if you'd rather see everything. One exception:
+  a **direct reply to one of your own notes always comes through**, even from
+  outside your web of trust, so an answer to something you posted is never silently
+  dropped. An account you have explicitly blocked stays blocked regardless.
 - **Engagement (reactions, zaps) reflects your circle.** torii aggregates your
   follows' reactions and zaps, so like/zap counts show your network's engagement,
   not the whole network's.

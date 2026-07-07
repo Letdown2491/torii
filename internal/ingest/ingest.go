@@ -76,6 +76,15 @@ type Engine struct {
 	trust     map[string]*trustSet // memberHex -> manual allow/block overrides on the WoT filter
 	trustPath string
 
+	// ownNotes holds each member's own note/comment ids, so a stranger's DIRECT
+	// reply to a member's note can pass the WoT inbox filter (a reply to you is
+	// almost never spam, and silently dropping it is the filter's worst surprise).
+	// Checked with a pure map lookup on the serve path — never a store read, which
+	// would recursively RLock the store Handle inside its own query iterator.
+	// Rebuilt each resolve from the store (bounded per member).
+	ownMu    sync.RWMutex
+	ownNotes map[nostr.PubKey]map[nostr.ID]struct{}
+
 	ingested atomic.Uint64
 
 	seriesMu sync.Mutex
@@ -437,6 +446,10 @@ func (e *Engine) Close() {
 // refresh re-resolves the author set and restarts the live feed if it changed.
 func (e *Engine) refresh(ctx context.Context) {
 	defer e.recovered("refresh")
+	// Refresh the own-note set every resolve (a member's notes grow even when their
+	// follow set doesn't), before the unchanged-authors early return below.
+	e.rebuildOwnNotes(ctx)
+
 	authors := e.resolveAuthors(ctx)
 	if len(authors) == 0 {
 		e.log.Printf("ingest: no authors resolved yet (follow lists not found)")
@@ -452,6 +465,35 @@ func (e *Engine) refresh(ctx context.Context) {
 
 	e.log.Printf("ingest: (re)starting live feed for %d authors across their write relays", len(authors))
 	e.startStream(ctx, authors, true)
+}
+
+// maxOwnNotesPerMember caps the per-member own-note id set that backs the reply-to-
+// you WoT carve-out. Generous for a personal relay; if a member's history exceeds
+// it, only their oldest notes lose the carve-out (replies to them stay WoT-filtered
+// until curated), never a correctness or isolation issue.
+const maxOwnNotesPerMember = 50_000
+
+// rebuildOwnNotes reloads each member's own note/comment ids from the store into
+// ownNotes, backing repliesToOwnNote. Runs on the resolve path (off the serve
+// iterator), so its store reads don't nest inside a Handle query.
+func (e *Engine) rebuildOwnNotes(ctx context.Context) {
+	members := memberPubkeys(e.conf())
+	next := make(map[nostr.PubKey]map[nostr.ID]struct{}, len(members))
+	for _, m := range members {
+		if ctx.Err() != nil {
+			return
+		}
+		ids := make(map[nostr.ID]struct{})
+		for ev := range e.store.QueryEvents(nostr.Filter{
+			Authors: []nostr.PubKey{m}, Kinds: replyableKinds,
+		}, maxOwnNotesPerMember) {
+			ids[ev.ID] = struct{}{}
+		}
+		next[m] = ids
+	}
+	e.ownMu.Lock()
+	e.ownNotes = next
+	e.ownMu.Unlock()
 }
 
 // RelayCount is the number of source relays currently in the routing table.

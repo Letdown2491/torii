@@ -129,6 +129,9 @@ func (e *Engine) scanFilteredSenders(member nostr.PubKey) []SenderCount {
 		if !wotFiltered(member, ev.PubKey, wotFollows, wotFilter, ts) {
 			continue // in trust, or already decided via allow/block
 		}
+		if e.repliesToOwnNote(member, &ev) {
+			continue // a direct reply to the member's own note is shown, not held back
+		}
 		a := byAuthor[ev.PubKey]
 		if a == nil {
 			a = &agg{}

@@ -15,6 +15,12 @@ import (
 // inbox: replies/mentions, comments, reposts, reactions, and zaps.
 var inboxKinds = []nostr.Kind{1, 1111, 6, 16, 7, 9735}
 
+// replyableKinds are the note/comment kinds that can be a direct reply AND the
+// parent kinds a reply may point at. A reply to the member's own note of these
+// kinds passes the WoT inbox filter (repliesToOwnNote); reactions/reposts/zaps do
+// not, so unsolicited engagement from outside the web of trust stays filtered.
+var replyableKinds = []nostr.Kind{1, 1111}
+
 // startInbox subscribes to each member's declared read (inbox) relays for events
 // that tag them, pulling their inbox into the local store. This is the mirror of
 // the feed aggregator — torii harvests a member's mentions FROM their public read

@@ -89,7 +89,7 @@ func TestScopeReadFiltersAndPassesById(t *testing.T) {
 	}
 
 	all := []nostr.Event{
-		{PubKey: friend.Public(), Kind: 1},  // entitled (followed)
+		{PubKey: friend.Public(), Kind: 1},   // entitled (followed)
 		{PubKey: stranger.Public(), Kind: 1}, // not entitled
 		{PubKey: me.Public(), Kind: 1},       // entitled (own)
 	}
@@ -180,6 +180,57 @@ func TestScopeReadWoTFilter(t *testing.T) {
 		if ev.PubKey == spammer.Public() && ev.Kind == 1 {
 			t.Error("spammer's non-WoT inbox mention leaked through the WoT filter")
 		}
+	}
+}
+
+// A stranger's DIRECT reply to the member's own note passes the WoT filter (the
+// carve-out), while a mention/reaction from the same stranger stays filtered, and a
+// blocked stranger's reply stays hidden.
+func TestInboxReplyToOwnNoteCarveOut(t *testing.T) {
+	me := nostr.Generate()
+	e := engineWithMember(t, me.Public())
+	e.follows = map[nostr.PubKey]map[nostr.PubKey]struct{}{me.Public(): {me.Public(): {}}}
+
+	// Empty-but-non-zero WoT: nobody is trusted, so every non-follow inbox author is
+	// filtered unless the carve-out (or an override) lets them through.
+	xf, err := xorfilter.Populate([]uint64{sdk.PubKeyToShid(me.Public())})
+	if err != nil {
+		t.Fatalf("populate: %v", err)
+	}
+	wf := sdk.WotXorFilter{Items: 1, Xor8: *xf}
+	e.wot = map[nostr.PubKey]sdk.WotXorFilter{me.Public(): wf}
+	var stranger nostr.SecretKey
+	for {
+		if stranger = nostr.Generate(); !wf.Contains(stranger.Public()) {
+			break
+		}
+	}
+
+	// The member owns note `myNote`; the stranger replies to it, mentions the member
+	// separately, and reacts to the note.
+	myNote := nostr.ID{0xab, 0xcd}
+	e.ownNotes = map[nostr.PubKey]map[nostr.ID]struct{}{me.Public(): {myNote: {}}}
+	reply := nostr.Event{PubKey: stranger.Public(), Kind: 1,
+		Tags: nostr.Tags{{"e", myNote.Hex()}, {"p", me.Public().Hex()}}}
+	mention := nostr.Event{PubKey: stranger.Public(), Kind: 1, Tags: nostr.Tags{{"p", me.Public().Hex()}}}
+	reaction := nostr.Event{PubKey: stranger.Public(), Kind: 7,
+		Tags: nostr.Tags{{"e", myNote.Hex()}, {"p", me.Public().Hex()}}}
+
+	fs := e.follows[me.Public()]
+	if e.inboxSuppressed(me.Public(), &reply, fs, wf, nil) {
+		t.Error("a stranger's direct reply to the member's own note was filtered (carve-out failed)")
+	}
+	if !e.inboxSuppressed(me.Public(), &mention, fs, wf, nil) {
+		t.Error("a stranger's bare mention passed the WoT filter (should stay filtered)")
+	}
+	if !e.inboxSuppressed(me.Public(), &reaction, fs, wf, nil) {
+		t.Error("a stranger's reaction to the note passed the filter (only replies get the carve-out)")
+	}
+
+	// An explicit block wins over the carve-out.
+	blocked := &trustSet{allow: map[nostr.PubKey]struct{}{}, block: map[nostr.PubKey]struct{}{stranger.Public(): {}}}
+	if !e.inboxSuppressed(me.Public(), &reply, fs, wf, blocked) {
+		t.Error("a blocked stranger's reply passed the filter (block must win over the reply carve-out)")
 	}
 }
 

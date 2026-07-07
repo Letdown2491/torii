@@ -119,6 +119,50 @@ func inboxHidden(member, author nostr.PubKey, fs map[nostr.PubKey]struct{}, wf s
 	return wotFiltered(member, author, fs, wf, ts)
 }
 
+// inboxSuppressed is inboxHidden plus the direct-reply carve-out: an inbox event
+// that would be hidden by the WoT graph is still shown when it is a direct reply to
+// one of the member's own notes. An explicit block still wins (the carve-out only
+// overrides the graph filter, never a member's own block). Use this on the serve
+// and count paths (CanServe/ScopeRead/countScoped) so all three agree.
+func (e *Engine) inboxSuppressed(member nostr.PubKey, evt *nostr.Event, fs map[nostr.PubKey]struct{}, wf sdk.WotXorFilter, ts *trustSet) bool {
+	if ts != nil {
+		if _, blocked := ts.block[evt.PubKey]; blocked {
+			return true // block is an explicit decision; a reply doesn't override it
+		}
+	}
+	if !wotFiltered(member, evt.PubKey, fs, wf, ts) {
+		return false // in trust, a follow, or explicitly allowed
+	}
+	return !e.repliesToOwnNote(member, evt) // outside trust: hidden unless it replies to your note
+}
+
+// repliesToOwnNote reports whether evt is a direct reply (kind 1 or 1111) carrying
+// an e-tag to a note the member authored. It reads only the in-memory ownNotes set,
+// never the store, so it is safe to call inside a serve-query iterator (a store read
+// there would recursively RLock the Handle).
+func (e *Engine) repliesToOwnNote(member nostr.PubKey, evt *nostr.Event) bool {
+	if evt.Kind != 1 && evt.Kind != 1111 {
+		return false
+	}
+	e.ownMu.RLock()
+	own := e.ownNotes[member]
+	e.ownMu.RUnlock()
+	if len(own) == 0 {
+		return false
+	}
+	for tag := range evt.Tags.FindAll("e") {
+		if len(tag) < 2 {
+			continue
+		}
+		if id, err := nostr.IDFromHex(tag[1]); err == nil {
+			if _, ok := own[id]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // wotFiltered reports whether an inbox event is hidden by the WoT graph AND the
 // member hasn't already decided it (not allowed, not blocked, not a follow). These
 // are the review candidates the Trust tab lists for allow/block. Caller applies it

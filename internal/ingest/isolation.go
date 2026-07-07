@@ -53,7 +53,7 @@ func (e *Engine) CanServe(who nostr.PubKey, evt *nostr.Event) bool {
 		return tc != nil && tc[evt.ID.Hex()]
 	}
 	if e.conf().WoTInboxEnabled() && isInboxKind(evt.Kind) &&
-		inboxHidden(who, evt.PubKey, fs, e.wotFor(who), e.trustFor(who)) {
+		e.inboxSuppressed(who, evt, fs, e.wotFor(who), e.trustFor(who)) {
 		return false // entitled inbox item, but outside the member's web of trust
 	}
 	return true
@@ -119,7 +119,7 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 				}
 				byThread = true
 			}
-			if !byThread && applyWoT && isInboxKind(evt.Kind) && inboxHidden(who, evt.PubKey, fs, wf, ts) {
+			if !byThread && applyWoT && isInboxKind(evt.Kind) && e.inboxSuppressed(who, &evt, fs, wf, ts) {
 				continue // inbox item from outside the member's web of trust
 			}
 			if !yield(evt) {
@@ -187,7 +187,7 @@ func (e *Engine) countScoped(who nostr.PubKey, filter nostr.Filter) uint32 {
 		if !entitled(fs, who, &evt) {
 			continue
 		}
-		if applyWoT && isInboxKind(evt.Kind) && inboxHidden(who, evt.PubKey, fs, wf, ts) {
+		if applyWoT && isInboxKind(evt.Kind) && e.inboxSuppressed(who, &evt, fs, wf, ts) {
 			continue
 		}
 		n++

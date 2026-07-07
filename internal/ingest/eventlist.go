@@ -67,12 +67,14 @@ func (e *Engine) EventPage(member nostr.PubKey, view string, before int64, limit
 				continue // hidden from this member's inbox
 			}
 			if hiddenOnly {
-				// Review mode: keep ONLY the WoT-filtered, undecided items.
-				if !wotOn || !wotFiltered(member, ev.PubKey, wotFollows, wotFilter, ts) {
+				// Review mode: keep ONLY the WoT-filtered, undecided items. A direct
+				// reply to the member's own note is shown (not held), so it isn't a
+				// review candidate.
+				if !wotOn || !wotFiltered(member, ev.PubKey, wotFollows, wotFilter, ts) || e.repliesToOwnNote(member, &ev) {
 					continue
 				}
-			} else if applyWoT && inboxHidden(member, ev.PubKey, wotFollows, wotFilter, ts) {
-				continue // outside the member's web of trust
+			} else if applyWoT && e.inboxSuppressed(member, &ev, wotFollows, wotFilter, ts) {
+				continue // outside the member's web of trust (and not a reply to your note)
 			}
 		} else if ev.Kind == 5 {
 			continue // deletion tombstones aren't archive content
