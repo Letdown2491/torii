@@ -144,14 +144,12 @@ everything else type-agnostically.
 - **Consume for routing/discovery (not served/advertised):** NIP-65 (relay
   lists), NIP-02 (follows), NIP-66 (relay-liveness monitors, used to *find*
   productive sources; torii never announces itself).
-- **Admin:** NIP-86 management API (owner-only; implemented but intentionally not
-  listed in `supported_nips`, since it's a private HTTP control plane, not a
-  relay-wire capability to announce).
+- **Admin:** NIP-86 management API (owner-only HTTP control plane).
 - **Store type-agnostically:** every content kind (notes, comments, articles,
   pictures, videos, highlights, wiki, calendar, code, lists, zaps, …).
 - **Deliberately not:** announcing via NIP-66; public/open writes.
 
-Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77]`.
+Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 
 ## Build plan
 
