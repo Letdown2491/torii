@@ -9,7 +9,7 @@ import (
 	"fiatjaf.com/nostr"
 )
 
-func mkEvent(t *testing.T, content string) nostr.Event {
+func mkEvent(t testing.TB, content string) nostr.Event {
 	t.Helper()
 	sk := nostr.Generate()
 	ev := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: content}
