@@ -33,10 +33,13 @@ type Config struct {
 	TrustedProxies []string `toml:"trusted_proxies"`
 
 	// MaxConnsPerIP caps concurrent websocket connections from one client IP, a
-	// defense against anonymous connection floods on a public instance. 0 (the
-	// default) disables it. Loopback and trusted-proxy sources are never capped,
-	// since they aggregate many real clients (localhost, Tor, an onion, or a
-	// proxy that didn't forward XFF). Restart to apply.
+	// defense against anonymous connection floods on a public instance (this is
+	// INBOUND clients connecting to torii; it does not touch torii's own outbound
+	// outbox/aggregator pool). Unset (0) applies the default of 32 -- generous for a
+	// household of devices, since loopback and trusted-proxy sources are never capped
+	// (localhost, Tor, an onion, or a proxy that didn't forward XFF all aggregate
+	// many real clients). Set a NEGATIVE value to disable the cap entirely. Restart
+	// to apply.
 	MaxConnsPerIP int `toml:"max_conns_per_ip"`
 
 	RelayInfo RelayInfo `toml:"relay_info"`
@@ -259,6 +262,11 @@ func Save(c *Config, path string) error {
 // it's persisted. Exported so callers can reject a bad key before Save.
 func ParsePubKey(s string) (nostr.PubKey, error) { return parsePubKey(s) }
 
+// defaultMaxConnsPerIP is the inbound per-client-IP websocket cap applied when
+// unset. Generous for a household of devices on one IP (loopback/Tor/proxy sources
+// are exempt), while bounding a direct-IP connection flood to a trivial footprint.
+const defaultMaxConnsPerIP = 32
+
 func clampMax(v *int, max int) {
 	if *v > max {
 		*v = max
@@ -328,8 +336,11 @@ func (c *Config) resolve() error {
 	if c.Retention.GlobalMaxGB < 0 {
 		c.Retention.GlobalMaxGB = 0
 	}
-	if c.MaxConnsPerIP < 0 {
-		c.MaxConnsPerIP = 0
+	switch {
+	case c.MaxConnsPerIP < 0:
+		c.MaxConnsPerIP = 0 // explicit opt-out: ConnLimiter treats <=0 as disabled
+	case c.MaxConnsPerIP == 0:
+		c.MaxConnsPerIP = defaultMaxConnsPerIP // unset: harden with a sane default
 	}
 	clampMax(&c.MaxConnsPerIP, 100000)
 	if c.Dashboard.ListenAddr != "" && addrsOverlap(c.Dashboard.ListenAddr, c.ListenAddr) {
