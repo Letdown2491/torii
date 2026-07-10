@@ -185,14 +185,18 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	}}
 	sys.Publisher = e.pub
 
-	// Optional override of the discovery ("phone book") relays.
-	if len(cfg.Discovery.Relays) > 0 {
-		rs := sdk.NewRelayStream(cfg.Discovery.Relays...)
-		sys.RelayListRelays = rs
-		sys.FollowListRelays = rs
-		sys.MetadataRelays = rs
-		sys.FallbackRelays = rs
+	// Point the SDK's discovery ("phone book") resolvers at our own relay set, never
+	// the SDK's built-in defaults (which hardcode soon-dead relays like damus). The
+	// operator's [discovery].relays wins; otherwise our damus-free default.
+	disc := cfg.Discovery.Relays
+	if len(disc) == 0 {
+		disc = defaultDiscoveryRelays
 	}
+	rs := sdk.NewRelayStream(disc...)
+	sys.RelayListRelays = rs
+	sys.FollowListRelays = rs
+	sys.MetadataRelays = rs
+	sys.FallbackRelays = rs
 
 	return e
 }
@@ -575,8 +579,17 @@ func (e *Engine) fallbackRelays() []string {
 	if d := e.conf().Discovery.Relays; len(d) > 0 {
 		return d
 	}
-	return []string{"wss://relay.primal.net", "wss://nos.lol"}
+	return defaultDiscoveryRelays
 }
+
+// defaultDiscoveryRelays is torii's built-in "phone book", used when the operator
+// leaves [discovery].relays empty: for looking up profiles / follow lists / relay
+// lists, and as the outbox for authors whose own relays can't be resolved. Kept
+// damus-free on purpose (relay.damus.io is winding down) and pointed at healthy
+// relays. A user's own kind:10002 is still honored even if THEY list damus -- we
+// only avoid hardcoding it as OUR default. purplepag.es is the dedicated relay-list
+// indexer (great for lookups); note routing filters it out via pickLiveRelays.
+var defaultDiscoveryRelays = []string{"wss://purplepag.es", "wss://nos.lol", "wss://relay.primal.net"}
 
 // prefetchRelayLists fetches everyone's NIP-65 (kind:10002) and profiles (kind:0)
 // in a single batched query per discovery relay, rather than one trickled lookup

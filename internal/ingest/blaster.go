@@ -352,12 +352,14 @@ func loadBlasts(path string) map[string][]BlastRecord {
 	return m
 }
 
-// relayListIndexers are well-known relays that index kind:10002 relay lists;
-// publishing there makes an author's outbox/inbox discoverable network-wide.
+// relayListIndexers are well-known relays where publishing a member's kind:10002
+// makes their outbox/inbox discoverable network-wide. purplepag.es is the dedicated
+// profile/relay-list indexer; the others are large general relays that reliably
+// carry and serve the list.
 var relayListIndexers = []string{
 	"wss://purplepag.es",
-	"wss://relay.nostr.band",
-	"wss://relay.damus.io",
+	"wss://nos.lol",
+	"wss://relay.primal.net",
 }
 
 // announceReplaceable stores a member's signed replaceable relay-list event and
