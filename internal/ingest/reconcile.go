@@ -78,6 +78,13 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 	if !e.conf().Ingest.NegentropySync {
 		return
 	}
+	// Single-flight: a pass can take many minutes when slow relays burn their 90s
+	// timeouts, and it now runs as a goroutine off the ticker -- an overlapping run
+	// (ticker + dashboard trigger) would double every relay dial for no gain.
+	if !e.reconciling.CompareAndSwap(false, true) {
+		return
+	}
+	defer e.reconciling.Store(false)
 	e.mu.Lock()
 	routing := e.routing
 	e.mu.Unlock()
@@ -123,6 +130,11 @@ func (e *Engine) reconcileAll(ctx context.Context) {
 				cancel()
 				if err == nil {
 					anyOK = true
+				} else if !anyOK {
+					// First contact failed with nothing gained: the relay likely can't
+					// do NIP-77 at all (a connectable-but-incapable relay burns the full
+					// 90s timeout), so don't pay that timeout again for every tier.
+					break
 				}
 				if ctx.Err() != nil {
 					break // engine shutting down; stop probing further tiers

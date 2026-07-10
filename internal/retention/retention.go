@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -32,9 +33,10 @@ type GC struct {
 	globalBytes int64
 	exempt      map[nostr.PubKey]bool // member pubkeys — their own events are never auto-pruned
 
-	pruneMu   sync.Mutex                     // serializes prune passes (ticker + manual "Prune now")
-	cleaned   map[nostr.Kind]nostr.Timestamp // per-kind: created_at below which non-exempt events are already pruned
-	cleanPath string                         // persists `cleaned` so a restart resumes instead of rescanning full history
+	pruneMu      sync.Mutex                     // serializes prune passes (ticker + manual "Prune now")
+	cleaned      map[nostr.Kind]nostr.Timestamp // per-kind: created_at below which non-exempt events are already pruned
+	cleanPath    string                         // persists `cleaned` so a restart resumes instead of rescanning full history
+	resetPending atomic.Bool                    // a ResetFloor arrived while a pass held pruneMu; consumed before the pass releases it
 
 	protectedIDs func() map[nostr.ID]bool // optional: extra event ids to keep (private-list refs)
 }
@@ -127,11 +129,26 @@ func (g *GC) saveCleaned() {
 // history. Call after an import: imports are the only path that inserts events
 // OLDER than a retention window (backfill and reconcile both page per-window), and
 // those below-floor non-exempt events would otherwise be skipped forever.
+//
+// Non-blocking: it's called synchronously from the import paths (including the
+// dashboard's file-upload HTTP handler), and a blocking Lock would park that
+// response behind a running GC pass for the pass's whole duration. If a pass holds
+// pruneMu, we just flag the reset; the pass consumes the flag (clearing and
+// persisting the floor) before it releases the lock, so the reset is never lost to
+// anything short of a crash mid-pass -- the same window the blocking version had.
 func (g *GC) ResetFloor() {
-	g.pruneMu.Lock()
+	if g.pruneMu.TryLock() {
+		g.clearFloorLocked()
+		g.pruneMu.Unlock()
+		return
+	}
+	g.resetPending.Store(true)
+}
+
+// clearFloorLocked wipes and persists the prune floor. Caller holds pruneMu.
+func (g *GC) clearFloorLocked() {
 	g.cleaned = map[nostr.Kind]nostr.Timestamp{}
 	g.saveCleaned()
-	g.pruneMu.Unlock()
 }
 
 // Run prunes once immediately, then on every interval until ctx is cancelled.
@@ -153,6 +170,14 @@ func (g *GC) Run(ctx context.Context, interval time.Duration) {
 func (g *GC) Once(ctx context.Context) {
 	g.pruneMu.Lock()
 	defer g.pruneMu.Unlock()
+	// Consume any floor reset that arrived while this pass ran (LIFO: this fires
+	// before the Unlock above), so an import completing mid-pass still forces the
+	// next pass to rescan. Runs on every exit path, including ctx cancellation.
+	defer func() {
+		if g.resetPending.Swap(false) {
+			g.clearFloorLocked()
+		}
+	}()
 
 	now := time.Now()
 	windows, _, _ := g.policy()

@@ -93,13 +93,20 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 	// mention/reaction/zap spam from what clients see, mirroring the dashboard
 	// filter. DMs (kind:1059) are not inbox kinds, so they are never WoT-filtered.
 	// The filter is snapshotted once here, like fs, so the loop needs no per-event
-	// lock. Clients have no bypass by design; the dashboard is the raw view.
+	// lock. Clients have no bypass by design; the dashboard is the raw view. (One
+	// deliberate exception to the no-per-event-lock rule: the direct-reply
+	// carve-out inside inboxSuppressed takes ownMu per suppressed-candidate event,
+	// because ownNotes is maintained in place and can't be snapshotted; its kind
+	// gate skips the lock for most events and the cost is measured noise.)
 	applyWoT := e.conf().WoTInboxEnabled()
 	wf := e.wotFor(who)
 	ts := e.trustFor(who)
 	// Snapshot the member's thread-context set once, like fs, so the loop needs no
 	// per-event lock. nil (the common case: no backfilled threads) costs nothing.
-	tc := e.threadSet(who.Hex())
+	// whoHex is hoisted for the same reason: entitled's p-tag compare needs it per
+	// event, and Hex() allocates.
+	whoHex := who.Hex()
+	tc := e.threadSet(whoHex)
 
 	return func(yield func(nostr.Event) bool) {
 		n := 0
@@ -113,7 +120,7 @@ func (e *Engine) ScopeRead(ctx context.Context, who nostr.PubKey, filter nostr.F
 			// entitlement, and it bypasses the WoT filter too (you asked for this
 			// thread, so its replies are not spam to hide).
 			byThread := false
-			if !entitled(fs, who, &evt) {
+			if !entitledHex(fs, who, whoHex, &evt) {
 				if tc == nil || !tc[evt.ID.Hex()] {
 					continue
 				}
@@ -182,9 +189,10 @@ func (e *Engine) countScoped(who nostr.PubKey, filter nostr.Filter) uint32 {
 	applyWoT := e.conf().WoTInboxEnabled()
 	wf := e.wotFor(who)
 	ts := e.trustFor(who)
+	whoHex := who.Hex() // hoisted: entitled's p-tag compare needs it per event, and Hex() allocates
 	var n uint32
 	for evt := range e.store.QueryEvents(filter, maxCountScan) {
-		if !entitled(fs, who, &evt) {
+		if !entitledHex(fs, who, whoHex, &evt) {
 			continue
 		}
 		if applyWoT && isInboxKind(evt.Kind) && e.inboxSuppressed(who, &evt, fs, wf, ts) {
@@ -273,6 +281,13 @@ func (e *Engine) MemberStats(member nostr.PubKey) MemberStats {
 // because it happens to p-tag B. Only "directed at you" message kinds count as
 // inbox, matching what startInbox actually collects.
 func entitled(fs map[nostr.PubKey]struct{}, who nostr.PubKey, evt *nostr.Event) bool {
+	return entitledHex(fs, who, who.Hex(), evt)
+}
+
+// entitledHex is entitled with the member's hex form precomputed: Hex() allocates a
+// 64-byte string per call, so the scan loops (ScopeRead, countScoped — up to 100k
+// events per pass) hoist it once instead of allocating per event.
+func entitledHex(fs map[nostr.PubKey]struct{}, who nostr.PubKey, whoHex string, evt *nostr.Event) bool {
 	if evt.PubKey == who {
 		return true
 	}
@@ -290,7 +305,6 @@ func entitled(fs map[nostr.PubKey]struct{}, who nostr.PubKey, evt *nostr.Event) 
 	// non-matching tag costs a string compare, not a Schnorr-point decode. A
 	// non-standard uppercase-hex p-tag simply won't match here; that only fails
 	// closed (a malformed mention isn't served), never a leak.
-	whoHex := who.Hex()
 	for tag := range evt.Tags.FindAll("p") {
 		if len(tag) >= 2 && tag[1] == whoHex {
 			return true

@@ -327,3 +327,32 @@ func TestCountScopedWoT(t *testing.T) {
 		t.Error("WoTCount intercepted a non-inbox filter; should fall through")
 	}
 }
+
+// noteOwn keeps the reply-to-you carve-out current incrementally: a member's
+// freshly stored note is immediately recognized by repliesToOwnNote, a
+// non-member's is not.
+func TestNoteOwnIncremental(t *testing.T) {
+	me, stranger := nostr.Generate(), nostr.Generate()
+	e := engineWithMember(t, me.Public())
+
+	mine := nostr.Event{ID: nostr.ID{0x11}, PubKey: me.Public(), Kind: 1}
+	theirs := nostr.Event{ID: nostr.ID{0x22}, PubKey: stranger.Public(), Kind: 1}
+	reaction := nostr.Event{ID: nostr.ID{0x33}, PubKey: me.Public(), Kind: 7}
+	e.noteOwn(&mine)
+	e.noteOwn(&theirs)   // non-member: ignored
+	e.noteOwn(&reaction) // not a replyable kind: ignored
+
+	reply := func(to nostr.ID) *nostr.Event {
+		return &nostr.Event{PubKey: stranger.Public(), Kind: 1,
+			Tags: nostr.Tags{{"e", to.Hex()}, {"p", me.Public().Hex()}}}
+	}
+	if !e.repliesToOwnNote(me.Public(), reply(mine.ID)) {
+		t.Error("reply to a freshly noteOwn'd member note not recognized (incremental carve-out broken)")
+	}
+	if e.repliesToOwnNote(me.Public(), reply(theirs.ID)) {
+		t.Error("a non-member's note leaked into the member's ownNotes set")
+	}
+	if e.repliesToOwnNote(me.Public(), reply(reaction.ID)) {
+		t.Error("a non-replyable kind leaked into ownNotes")
+	}
+}

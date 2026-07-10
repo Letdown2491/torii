@@ -77,6 +77,7 @@ type Engine struct {
 	wotMu        sync.RWMutex
 	wot          map[nostr.PubKey]sdk.WotXorFilter // per-member web-of-trust membership (degree<=2), for inbox filtering
 	wotResolving atomic.Bool                       // guards against overlapping resolveWoT runs
+	reconciling  atomic.Bool                       // guards against overlapping reconcileAll runs
 
 	trustMu   sync.RWMutex
 	trust     map[string]*trustSet // memberHex -> manual allow/block overrides on the WoT filter
@@ -85,9 +86,13 @@ type Engine struct {
 	// ownNotes holds each member's own note/comment ids, so a stranger's DIRECT
 	// reply to a member's note can pass the WoT inbox filter (a reply to you is
 	// almost never spam, and silently dropping it is the filter's worst surprise).
-	// Checked with a pure map lookup on the serve path — never a store read, which
-	// would recursively RLock the store Handle inside its own query iterator.
-	// Rebuilt each resolve from the store (bounded per member).
+	// Checked with a map lookup under ownMu on the serve path — never a store read,
+	// which would recursively RLock the store Handle inside its own query iterator.
+	// Built from the store at startup and on config reload; maintained
+	// incrementally by noteOwn (publisher onStored hook) in between, so the inner
+	// maps mutate in place — readers must hold ownMu.RLock across their whole
+	// lookup, not snapshot-and-release. A deleted own note lingers until the next
+	// full rebuild; the only effect is replies to it keep passing the carve-out.
 	ownMu    sync.RWMutex
 	ownNotes map[nostr.PubKey]map[nostr.ID]struct{}
 
@@ -180,8 +185,9 @@ func New(cfg *config.Config, relay *khatru.Relay, store eventstore.Store, dataDi
 	// Every ingested event flows through this sink: replace-aware persistence
 	// (coordinate-collapse for replaceable/addressable kinds) plus a live
 	// broadcast to connected clients for anything genuinely new.
-	e.pub = &publisher{store: store, relay: relay, onStored: func(nostr.Event) {
+	e.pub = &publisher{store: store, relay: relay, onStored: func(evt nostr.Event) {
 		e.recordStore()
+		e.noteOwn(&evt) // keep the reply-to-you carve-out set current incrementally
 	}}
 	sys.Publisher = e.pub
 
@@ -218,6 +224,15 @@ func (e *Engine) Run(ctx context.Context) {
 		e.hydrateAllMemberLists()
 		e.hydrateAllPrivateRefs()
 	})
+
+	// Build the own-notes set (backing the WoT direct-reply carve-out) BEFORE the
+	// first stream starts serving: it used to be built by the first 15-minute
+	// refresh tick, which left a window after every restart where strangers'
+	// replies to a member's own notes were wrongly WoT-filtered. It's a local
+	// LMDB scan (no network), so doing it synchronously here is cheap. From here
+	// on it's maintained incrementally by the publisher's onStored hook; a full
+	// rebuild recurs only on config reload (member set may have changed).
+	e.rebuildOwnNotes(ctx)
 
 	// Initial resolution + a warm-up pass. On a cold or flaky start — notably
 	// over Tor, where the follow-list and per-follow kind:10002 lookups are slow
@@ -263,7 +278,10 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-wotTick.C:
 			go e.resolveWoT(ctx)
 		case <-reconcile.C:
-			e.reconcileAll(ctx)
+			// Async: a pass can run tens of minutes when relays stall on their
+			// timeouts; running it inline would freeze the refresh/stats tickers
+			// for the duration. Single-flighted inside reconcileAll.
+			go e.reconcileAll(ctx)
 		case <-minute.C:
 			e.seriesMu.Lock()
 			e.series = append(e.series[1:], 0) // advance the ingestion sparkline
@@ -437,6 +455,10 @@ func (e *Engine) Reload(nc *config.Config) {
 	// here: the SDK reads those fields lock-free from ingestion goroutines, so
 	// swapping them live would be a data race. A change to [discovery].relays
 	// therefore takes effect on restart (the dashboard save note says as much).
+	go func() {
+		defer e.recovered("rebuildOwnNotes")
+		e.rebuildOwnNotes(e.bgCtx) // member set may have changed; refresh the carve-out sets
+	}()
 	e.TriggerResolve()
 }
 
@@ -456,10 +478,6 @@ func (e *Engine) Close() {
 // refresh re-resolves the author set and restarts the live feed if it changed.
 func (e *Engine) refresh(ctx context.Context) {
 	defer e.recovered("refresh")
-	// Refresh the own-note set every resolve (a member's notes grow even when their
-	// follow set doesn't), before the unchanged-authors early return below.
-	e.rebuildOwnNotes(ctx)
-
 	authors := e.resolveAuthors(ctx)
 	if len(authors) == 0 {
 		e.log.Printf("ingest: no authors resolved yet (follow lists not found)")
@@ -483,9 +501,38 @@ func (e *Engine) refresh(ctx context.Context) {
 // until curated), never a correctness or isolation issue.
 const maxOwnNotesPerMember = 50_000
 
+// noteOwn incrementally records a just-stored member note/comment id into
+// ownNotes, keeping the reply-to-you carve-out current between full rebuilds
+// without rescanning up to 50k events per member every refresh. Called from the
+// publisher's onStored hook (i.e. per stored event), so the fast paths — non-
+// replyable kind, non-member author — bail before taking the lock.
+func (e *Engine) noteOwn(evt *nostr.Event) {
+	if evt.Kind != 1 && evt.Kind != 1111 {
+		return
+	}
+	if !e.conf().IsMember(evt.PubKey) {
+		return
+	}
+	e.ownMu.Lock()
+	defer e.ownMu.Unlock()
+	if e.ownNotes == nil {
+		e.ownNotes = map[nostr.PubKey]map[nostr.ID]struct{}{}
+	}
+	m := e.ownNotes[evt.PubKey]
+	if m == nil {
+		m = make(map[nostr.ID]struct{})
+		e.ownNotes[evt.PubKey] = m
+	}
+	if len(m) < maxOwnNotesPerMember {
+		m[evt.ID] = struct{}{}
+	}
+}
+
 // rebuildOwnNotes reloads each member's own note/comment ids from the store into
-// ownNotes, backing repliesToOwnNote. Runs on the resolve path (off the serve
-// iterator), so its store reads don't nest inside a Handle query.
+// ownNotes, backing repliesToOwnNote. Runs at startup (before the first stream
+// serves) and on config reload; between rebuilds noteOwn maintains the set
+// incrementally. Off the serve iterator, so its store reads don't nest inside a
+// Handle query.
 func (e *Engine) rebuildOwnNotes(ctx context.Context) {
 	members := memberPubkeys(e.conf())
 	next := make(map[nostr.PubKey]map[nostr.ID]struct{}, len(members))
@@ -502,6 +549,23 @@ func (e *Engine) rebuildOwnNotes(ctx context.Context) {
 		next[m] = ids
 	}
 	e.ownMu.Lock()
+	// Merge, don't blind-swap: noteOwn runs concurrently with the (lock-free) store
+	// scan above, so a note stored after its member was scanned but before this swap
+	// would exist only in the old map and be silently dropped -- and with rebuilds
+	// now rare (startup/reload, not every refresh), that miss would persist. Union
+	// the old sets in; members absent from next (removed from config) still drop.
+	for m, old := range e.ownNotes {
+		ids, ok := next[m]
+		if !ok {
+			continue
+		}
+		for id := range old {
+			if len(ids) >= maxOwnNotesPerMember {
+				break
+			}
+			ids[id] = struct{}{}
+		}
+	}
 	e.ownNotes = next
 	e.ownMu.Unlock()
 }

@@ -101,6 +101,11 @@ func (e *Engine) OnMemberPublish(who nostr.PubKey, evt nostr.Event) {
 	if isContentList(evt.Kind) {
 		e.enqueueRefs(evt) // hydrate the notes this bookmark/pin list points at
 	}
+	// Client writes land via khatru's store path, not the ingest publisher, so the
+	// onStored hook never sees them: record the member's own note here so replies
+	// to it pass the WoT carve-out immediately (their newest notes are exactly the
+	// ones most likely to draw replies).
+	e.noteOwn(&evt)
 	e.Blast(evt)
 }
 

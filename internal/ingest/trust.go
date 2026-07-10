@@ -139,14 +139,18 @@ func (e *Engine) inboxSuppressed(member nostr.PubKey, evt *nostr.Event, fs map[n
 // repliesToOwnNote reports whether evt is a direct reply (kind 1 or 1111) carrying
 // an e-tag to a note the member authored. It reads only the in-memory ownNotes set,
 // never the store, so it is safe to call inside a serve-query iterator (a store read
-// there would recursively RLock the Handle).
+// there would recursively RLock the Handle). The RLock is held across the whole
+// lookup because noteOwn mutates the inner map in place — snapshot-and-release
+// would race it. The kind gate above bails before the lock for most inbox spam
+// (reactions/reposts/zaps), and the lock spans ~100ns of map lookups; measured
+// noise even on 100k-event count passes.
 func (e *Engine) repliesToOwnNote(member nostr.PubKey, evt *nostr.Event) bool {
 	if evt.Kind != 1 && evt.Kind != 1111 {
 		return false
 	}
 	e.ownMu.RLock()
+	defer e.ownMu.RUnlock()
 	own := e.ownNotes[member]
-	e.ownMu.RUnlock()
 	if len(own) == 0 {
 		return false
 	}

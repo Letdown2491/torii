@@ -23,6 +23,7 @@ type RelayStat struct {
 	NegSupported bool      // relay speaks NIP-77
 	NegCheckedAt time.Time // when we last probed NIP-77 support
 	NegGained    int64     // events pulled via negentropy
+	negFails     int       // consecutive failed passes; a proven-capable relay gets one free flake
 }
 
 // DeadWeight is true for a relay we routed authors to that has produced nothing
@@ -86,7 +87,12 @@ func (p *Profiler) OnEOSE(url string, latency time.Duration) {
 	}
 }
 
-// OnNegentropy records the outcome of a NIP-77 reconcile against a relay.
+// OnNegentropy records the outcome of a NIP-77 reconcile against a relay. A relay
+// that has proven capable keeps its status through ONE failed pass (a Tor circuit
+// flake or mid-restart relay shouldn't cost it the 24h NegSkip blacklist,
+// especially since reconcile now bails after the first failed tier); two
+// consecutive failures demote it. A never-capable relay is marked unsupported on
+// its first failure, unchanged.
 func (p *Profiler) OnNegentropy(url string, supported bool, gained int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -96,9 +102,17 @@ func (p *Profiler) OnNegentropy(url string, supported bool, gained int64) {
 		p.relays[url] = s
 	}
 	s.NegChecked = true
-	s.NegSupported = supported
 	s.NegCheckedAt = time.Now()
 	s.NegGained += gained
+	if supported {
+		s.NegSupported = true
+		s.negFails = 0
+		return
+	}
+	s.negFails++
+	if !s.NegSupported || s.negFails >= 2 {
+		s.NegSupported = false
+	}
 }
 
 // NegSkip reports whether a NIP-77 probe to url can be skipped right now: we
