@@ -907,15 +907,23 @@ func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[s
 			defer e.recovered("buildRouting")
 			defer wg.Done()
 			defer func() { <-sem }()
-			// Fetch a few of the author's write relays, then keep up to 2 that
-			// aren't known dead weight (see pickLiveRelays).
-			relays := e.sys.FetchOutboxRelays(ctx, a, 4)
-			// When the author's outbox can't be resolved (no kind:10002 / no
-			// seen-on hints), the SDK returns a hardcoded default; route to the
-			// user's own discovery relays instead.
-			if len(e.sys.Hints.TopN(a, 1)) == 0 {
-				relays = e.fallbackRelays()
+			// Route to the author's DECLARED write relays (their kind:10002 outbox).
+			// This resolves from the relay list alone, so a follow we haven't ingested
+			// yet still routes to their real relays -- no prior sighting needed. (The
+			// old code keyed off seen-on hints, which a not-yet-seen follow lacks even
+			// when they have a perfectly good kind:10002, so it wrongly dumped them on
+			// the fallback relays and could never bootstrap them.)
+			relays := e.sys.FetchWriteRelays(ctx, a)
+			if len(relays) == 0 {
+				// No declared relay list: fall back to seen-on hints, and only if
+				// there are none either (truly unresolvable) route to the user's own
+				// discovery relays instead of the SDK's hardcoded default.
+				relays = e.sys.FetchOutboxRelays(ctx, a, 4)
+				if len(e.sys.Hints.TopN(a, 1)) == 0 {
+					relays = e.fallbackRelays()
+				}
 			}
+			// Keep up to 2 that aren't known dead weight (see pickLiveRelays).
 			for _, relayURL := range e.pickLiveRelays(relays, 2) {
 				mu.Lock()
 				if grouped[relayURL] == nil {
