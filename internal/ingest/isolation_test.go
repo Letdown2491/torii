@@ -356,3 +356,27 @@ func TestNoteOwnIncremental(t *testing.T) {
 		t.Error("a non-replyable kind leaked into ownNotes")
 	}
 }
+
+// allRelaysDead only fires when every relay in the set has PROVEN dead weight;
+// unknown relays, mixed sets, and empty sets must all report false (fail open:
+// normal routing already covers those).
+func TestAllRelaysDead(t *testing.T) {
+	e := engineWithMember(t, nostr.Generate().Public())
+	e.rep = LoadReputation("") // in-memory, empty
+
+	dead1, dead2, unknown := "wss://dead1.example", "wss://dead2.example", "wss://fresh.example"
+	for i := 0; i < 6; i++ { // past repNMin samples of zero delivery
+		e.rep.Sample(dead1, 0)
+		e.rep.Sample(dead2, 0)
+	}
+
+	if !e.allRelaysDead([]string{dead1, dead2}) {
+		t.Error("two proven-dead relays should report allRelaysDead")
+	}
+	if e.allRelaysDead([]string{dead1, unknown}) {
+		t.Error("an unsampled relay must not count as dead (fail open)")
+	}
+	if e.allRelaysDead(nil) {
+		t.Error("an empty set is not dead — nothing is known")
+	}
+}

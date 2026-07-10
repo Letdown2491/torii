@@ -974,6 +974,7 @@ func (e *Engine) backfillPages(ctx context.Context, url string, base nostr.Filte
 func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[string][]nostr.PubKey {
 	var mu sync.Mutex
 	grouped := make(map[string]map[nostr.PubKey]struct{})
+	var uncovered atomic.Int64 // follows whose every known relay looks dead (see below)
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 24) // cap concurrent outbox lookups
@@ -1001,17 +1002,38 @@ func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[s
 				}
 			}
 			// Keep up to 2 that aren't known dead weight (see pickLiveRelays).
-			for _, relayURL := range e.pickLiveRelays(relays, 2) {
+			picked := e.pickLiveRelays(relays, 2)
+			// Coverage self-heal: when EVERY relay this author is known by has
+			// proven dead weight (typical over Tor: their write relays all block
+			// exit IPs), pickLiveRelays falls back to those same dead relays and
+			// the author would be silently missed forever. Keep them (reputation
+			// goes stale after 6h, so recovery is still probed) but ALSO route the
+			// author via seen-on hints or the discovery relays, where cross-posted
+			// copies of their notes can still arrive.
+			if e.allRelaysDead(relays) {
+				uncovered.Add(1)
+				extra := e.sys.Hints.TopN(a, 2)
+				if len(extra) == 0 {
+					extra = e.fallbackRelays()
+				}
+				picked = append(picked, e.pickLiveRelays(extra, 2)...)
+			}
+			for _, relayURL := range picked {
 				mu.Lock()
 				if grouped[relayURL] == nil {
 					grouped[relayURL] = make(map[nostr.PubKey]struct{})
 				}
-				grouped[relayURL][a] = struct{}{}
+				grouped[relayURL][a] = struct{}{} // set semantics: duplicate picks collapse
 				mu.Unlock()
 			}
 		}(author)
 	}
 	wg.Wait()
+
+	if n := uncovered.Load(); n > 0 {
+		e.log.Printf("coverage: %d follow(s) whose relays all look dead from here (unreachable or Tor-blocked); "+
+			"also routing them via seen-on hints/discovery so their notes aren't silently missed", n)
+	}
 
 	routing := make(map[string][]nostr.PubKey, len(grouped))
 	for relayURL, set := range grouped {
@@ -1022,6 +1044,23 @@ func (e *Engine) buildRouting(ctx context.Context, authors []nostr.PubKey) map[s
 		routing[relayURL] = batch
 	}
 	return routing
+}
+
+// allRelaysDead reports whether every relay in the set has proven dead weight
+// (enough samples, recently observed, ~zero delivery — see Reputation.IsEmpty).
+// An empty set is not "dead": nothing is known yet, and the caller's fallback
+// chain already handles the no-relays case. Requires avoid_dead_relays, since
+// without it there's no dead-weight signal to act on.
+func (e *Engine) allRelaysDead(relays []string) bool {
+	if !e.conf().Ingest.AvoidDeadRelays || len(relays) == 0 {
+		return false
+	}
+	for _, r := range relays {
+		if !e.rep.IsEmpty(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) stopStream() {
