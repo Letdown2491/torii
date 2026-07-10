@@ -18,11 +18,13 @@ Each member is an isolated tenant; nobody sees another's feed, inbox, or archive
 Not a public relay: reads and writes are gated to a trusted set of npubs via
 NIP-42 AUTH, and torii never advertises itself or appears in your public relay list.
 
-> ⚠️ **Status: experimental (0.x).** torii is usable and under active development,
-> but expect rough edges and breaking changes, and treat it as "for testing" until
-> `1.0.0`. It is designed to run **privately** (bound to localhost and reached over
-> Tailscale or a Tor hidden service). A public instance is supported but hardened,
-> behind a TLS reverse proxy (see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md));
+> ⚠️ **Status: beta (0.x).** torii is in daily use and has been through security,
+> resilience, and performance audits, but it is still pre-1.0: expect occasional
+> rough edges and breaking changes. Known limitation: events with content over
+> 64 KB cannot be stored (a storage-codec bound). It is designed to run
+> **privately** (bound to localhost and reached over Tailscale or a Tor hidden
+> service). A public instance is supported but hardened, behind a TLS reverse
+> proxy (see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md));
 > exposing the relay port directly with no proxy is not. See [SECURITY.md](SECURITY.md).
 
 ## Stack
