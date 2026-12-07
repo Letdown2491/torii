@@ -30,3 +30,35 @@ jobs:
       # race-clean (verify with `go test -race ./internal/ingest/...`).
       - name: Test
         run: go test ./...
+
+  # Language-neutral black-box suite (tests/blackbox): drives the built binary
+  # over websockets and HTTP only, so the same suite later runs against the Rust
+  # port. Fake upstream relays run on 127.0.0.2, which torii only dials with
+  # TORII_TEST_ALLOW_LOOPBACK_RELAYS=1 (the harness sets it).
+  blackbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build torii (Go)
+        run: CGO_ENABLED=1 go build -o "$RUNNER_TEMP/torii-go" ./cmd/torii
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/blackbox
+
+      - name: Black-box suite against the Go build
+        working-directory: tests/blackbox
+        env:
+          TORII_BIN: ${{ runner.temp }}/torii-go
+        run: cargo test

@@ -1,0 +1,21 @@
+[package]
+name = "torii-blackbox"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Language-neutral black-box tests for torii: drives a torii binary over websockets and HTTP only."
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+futures-util = "0.3"
+hex = "0.4"
+libc = "0.2"
+negentropy = "0.5"
+nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util"] }
+tokio-tungstenite = "0.28"

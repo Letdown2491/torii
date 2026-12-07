@@ -1,0 +1,33 @@
+//! NIP-11 relay information and the health endpoint.
+
+use torii_blackbox::http::{healthz, nip11};
+use torii_blackbox::*;
+
+#[tokio::test]
+async fn healthz_answers_ok() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    assert_eq!(healthz(&t).await, 200);
+}
+
+#[tokio::test]
+async fn nip11_advertises_a_private_relay() {
+    let a = Keys::generate();
+    let mut cfg = ToriiConfig::members(&[&a]);
+    cfg.max_query_limit = 123;
+    let t = Torii::start(cfg).await;
+    let info = nip11(&t).await;
+
+    assert_eq!(info["name"], "torii-blackbox");
+    let lim = &info["limitation"];
+    assert_eq!(lim["auth_required"], true, "reads must be advertised as auth-gated: {info}");
+    assert_eq!(lim["restricted_writes"], true, "writes must be advertised as restricted: {info}");
+    assert_eq!(lim["max_limit"], 123, "max_limit must reflect max_query_limit: {info}");
+
+    let nips: Vec<u64> = info["supported_nips"].as_array().expect("supported_nips").iter().filter_map(|n| n.as_u64()).collect();
+    for n in [1, 9, 11, 40, 42, 45, 70, 77, 86] {
+        assert!(nips.contains(&n), "NIP-{n} missing from supported_nips {nips:?}");
+    }
+    // torii is not a search relay; advertising NIP-50 would make clients send it queries it can't answer.
+    assert!(!nips.contains(&50), "NIP-50 must not be advertised");
+}

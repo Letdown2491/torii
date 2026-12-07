@@ -1,0 +1,86 @@
+//! NIP-86 management API: owner-only control of the member allowlist, applied
+//! live and persisted across restarts.
+
+use serde_json::json;
+use torii_blackbox::http::{is_error, nip86};
+use torii_blackbox::*;
+
+async fn can_read(t: &Torii, keys: &Keys) -> bool {
+    let mut c = t.connect().await;
+    let (ok, _) = c.auth(keys).await.unwrap();
+    ok && matches!(c.req(vec![json!({"kinds": [1], "limit": 1})]).await.unwrap(), Query::Events(_))
+}
+
+fn listed(resp: &serde_json::Value) -> Vec<String> {
+    resp["result"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|e| e["pubkey"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn only_the_owner_may_manage() {
+    let (owner, member, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner)).await;
+
+    let resp = nip86(&t, Some(&owner), "listallowedpubkeys", json!([])).await;
+    assert!(!is_error(&resp), "owner refused: {resp}");
+    let keys = listed(&resp);
+    assert!(keys.contains(&pk(&owner)) && keys.contains(&pk(&member)), "member list incomplete: {keys:?}");
+
+    for (who, keys) in [("a member", Some(&member)), ("a stranger", Some(&stranger)), ("an anonymous caller", None)] {
+        let resp = nip86(&t, keys, "listallowedpubkeys", json!([])).await;
+        assert!(is_error(&resp), "{who} could list members: {resp}");
+        let resp = nip86(&t, keys, "allowpubkey", json!([pk(&stranger)])).await;
+        assert!(is_error(&resp), "{who} could add a member: {resp}");
+    }
+    assert!(!can_read(&t, &stranger).await, "a refused allowpubkey still let the stranger in");
+}
+
+#[tokio::test]
+async fn allow_and_ban_apply_live_and_persist() {
+    let (owner, newcomer) = (Keys::generate(), Keys::generate());
+    let mut t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    assert!(!can_read(&t, &newcomer).await);
+
+    let resp = nip86(&t, Some(&owner), "allowpubkey", json!([pk(&newcomer)])).await;
+    assert!(!is_error(&resp), "allowpubkey failed: {resp}");
+    assert!(can_read(&t, &newcomer).await, "an allowed key can't read without a restart");
+
+    t.restart().await;
+    assert!(can_read(&t, &newcomer).await, "an allowed key lost access after a restart");
+
+    let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&newcomer)])).await;
+    assert!(!is_error(&resp), "banpubkey failed: {resp}");
+    assert!(!can_read(&t, &newcomer).await, "a banned key can still read");
+    let keys = listed(&nip86(&t, Some(&owner), "listallowedpubkeys", json!([])).await);
+    assert!(!keys.contains(&pk(&newcomer)), "a banned key is still listed");
+
+    t.restart().await;
+    assert!(!can_read(&t, &newcomer).await, "a ban didn't survive a restart");
+}
+
+#[tokio::test]
+async fn auth_header_must_match_the_request() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    // A header signed for a different body (payload hash mismatch) is refused.
+    use base64::Engine as _;
+    let body = json!({"method": "listallowedpubkeys", "params": []}).to_string();
+    let ev = event(&owner, 27235, "", &[&["u", &t.http_url()], &["method", "POST"], &["payload", &"00".repeat(32)]]);
+    let token = base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&ev).unwrap());
+    let resp: serde_json::Value = reqwest::Client::new()
+        .post(t.http_url())
+        .header("Content-Type", "application/nostr+json+rpc")
+        .header("Authorization", format!("Nostr {token}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap_or(json!({"error": "unparseable"}));
+    assert!(is_error(&resp), "a NIP-98 header with the wrong payload hash was accepted: {resp}");
+}

@@ -43,3 +43,19 @@ func TestClientIP(t *testing.T) {
 		})
 	}
 }
+
+func TestIsLoopbackIPURL(t *testing.T) {
+	cases := map[string]bool{
+		"ws://127.0.0.2:4000":   true,
+		"ws://[::1]:4000":       true,
+		"ws://localhost:4000":   false, // names stay blocked by IsPrivateURL
+		"ws://10.0.0.1:4000":    false,
+		"wss://relay.example":   false,
+		"ws://192.168.1.5:4000": false,
+	}
+	for raw, want := range cases {
+		if got := IsLoopbackIPURL(raw); got != want {
+			t.Errorf("IsLoopbackIPURL(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}

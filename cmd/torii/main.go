@@ -84,6 +84,11 @@ func main() {
 			"Set service_url to your public wss:// URL.", cfg.ListenAddr)
 	}
 
+	if netx.LoopbackRelaysAllowed() {
+		log.Printf("WARNING: %s=1: torii will dial relays on loopback IPs. "+
+			"This is for the black-box test suite only; never set it on a real instance.", netx.LoopbackRelaysEnv)
+	}
+
 	// Quiet the SDK's per-event info spam unless asked for it.
 	if !*verbose {
 		nostr.InfoLogger.SetOutput(io.Discard)

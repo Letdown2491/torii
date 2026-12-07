@@ -1,0 +1,134 @@
+//! Notes out: torii re-publishes a member's signed events to the member's NIP-65
+//! write relays, and routes events that tag people to those people's read
+//! relays. It never signs anything itself.
+
+use serde_json::json;
+use torii_blackbox::*;
+
+/// A member A whose kind:10002 lists `a_write` as write relay, and an outside
+/// account X whose kind:10002 lists `x_read` as read relay. Both lists sit on
+/// the discovery relay before torii starts.
+struct World {
+    t: Torii,
+    a: Keys,
+    x: Keys,
+    a_write: FakeRelay,
+    x_read: FakeRelay,
+    _disc: FakeRelay,
+}
+
+async fn world() -> World {
+    let (a, x) = (Keys::generate(), Keys::generate());
+    let (disc, a_write, x_read) = (FakeRelay::start().await, FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&relay_list(&a, &[&a_write.url], &[]));
+    disc.seed(&relay_list(&x, &[], &[&x_read.url]));
+    let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc.url])).await;
+    World { t, a, x, a_write, x_read, _disc: disc }
+}
+
+async fn arrives(relay: &FakeRelay, id: &str, what: &str) {
+    eventually(ROUTE, what, || async { relay.got(id).then_some(()) }).await;
+}
+
+#[tokio::test]
+async fn notes_go_to_the_authors_write_relays() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let note = event(&w.a, 1, "out into the world", &[]);
+    a.publish_ok(&note).await;
+    arrives(&w.a_write, &note.id.to_hex(), "A's note on A's write relay").await;
+    // Exactly as signed: torii is a keyless hop, not a re-signer.
+    let sent = w.a_write.received().into_iter().find(|e| id_of(e) == note.id.to_hex()).unwrap();
+    assert_eq!(sent, serde_json::to_value(&note).unwrap(), "torii altered the event in transit");
+}
+
+#[tokio::test]
+async fn replies_also_reach_the_tagged_persons_read_relays() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let x_hex = pk(&w.x);
+    let reply = event(&w.a, 1, "@x hello", &[&["p", &x_hex]]);
+    a.publish_ok(&reply).await;
+    let id = reply.id.to_hex();
+    arrives(&w.a_write, &id, "the reply on A's write relay").await;
+    arrives(&w.x_read, &id, "the reply on X's read relay").await;
+}
+
+#[tokio::test]
+async fn follow_lists_are_not_sent_to_the_people_they_list() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let follows = follow_list(&w.a, &[&w.x]);
+    a.publish_ok(&follows).await;
+    let id = follows.id.to_hex();
+    arrives(&w.a_write, &id, "A's follow list on A's write relay").await;
+    // Following someone isn't a notification; their inbox must not get it.
+    never(SETTLE, "A's follow list on X's read relay", || async { w.x_read.got(&id) }).await;
+}
+
+#[tokio::test]
+async fn ephemeral_events_are_not_blasted() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let eph = event(&w.a, 20001, "fleeting", &[]);
+    let _ = a.publish(&eph).await.unwrap();
+    let note = event(&w.a, 1, "control", &[]);
+    a.publish_ok(&note).await;
+    arrives(&w.a_write, &note.id.to_hex(), "the control note").await;
+    never(SETTLE, "an ephemeral event on the write relay", || async { w.a_write.got(&eph.id.to_hex()) }).await;
+}
+
+#[tokio::test]
+async fn other_peoples_events_are_not_blasted() {
+    // A member may upload someone else's signed event (e.g. to keep a copy), but
+    // torii only fans out events its members authored.
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let theirs = event(&w.x, 1, "x wrote this", &[]);
+    a.publish_ok(&theirs).await;
+    let mine = event(&w.a, 1, "control", &[]);
+    a.publish_ok(&mine).await;
+    arrives(&w.a_write, &mine.id.to_hex(), "the control note").await;
+    never(SETTLE, "X's note blasted anywhere", || async {
+        w.a_write.got(&theirs.id.to_hex()) || w.x_read.got(&theirs.id.to_hex())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gift_wraps_go_to_the_recipients_dm_relays_and_nowhere_else() {
+    let w = world().await;
+    let x_dm = FakeRelay::start().await;
+    let mut a = w.t.authed(&w.a).await;
+    // torii only routes to a kind:10050 it can find. Hand it X's list directly
+    // (a member may upload any signed event), so the test needs no indexer.
+    a.publish_ok(&dm_relay_list(&w.x, &[&x_dm.url])).await;
+
+    let wrap = gift_wrap(&w.x);
+    a.publish_ok(&wrap).await;
+    let id = wrap.id.to_hex();
+    arrives(&x_dm, &id, "the gift wrap on X's DM relay").await;
+    // A DM is not a public note: not on A's outbox, not on X's public inbox.
+    assert!(!w.a_write.got(&id), "a gift wrap was blasted to the sender's write relay");
+    assert!(!w.x_read.got(&id), "a gift wrap was sent to the recipient's NIP-65 read relay");
+    // Mail for a non-member is routed, not kept: no member can ever read it.
+    let got = a.query(json!({"ids": [id]})).await;
+    assert!(got.is_empty(), "a gift wrap for a non-member was stored");
+}
+
+#[tokio::test]
+async fn gift_wraps_for_members_are_kept_for_them() {
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a, &b])).await;
+    let mut ca = t.authed(&a).await;
+    let wrap = gift_wrap(&b);
+    ca.publish_ok(&wrap).await;
+    let mut cb = t.authed(&b).await;
+    let got = cb.query(json!({"kinds": [1059], "#p": [pk(&b)]})).await;
+    assert!(has_id(&got, &wrap.id.to_hex()), "B can't read a gift wrap addressed to B");
+    // The wrap's author is a throwaway key and it doesn't tag A: A's scoped view
+    // must not include it.
+    let got = ca.query(json!({"kinds": [1059]})).await;
+    assert!(!has_id(&got, &wrap.id.to_hex()), "A sees B's DMs");
+}

@@ -1,0 +1,53 @@
+# torii black-box suite
+
+These tests treat torii as a sealed box. They start the binary, then talk to it only the way clients and other relays do: websockets for NIP-01, NIP-42, NIP-45 and NIP-77, and HTTP for NIP-11, NIP-86 and `/healthz`. Nothing imports torii's code, so the same suite runs against the Go build (the reference, v0.38.0) and the Rust port.
+
+## Running it
+
+The binary under test comes from `TORII_BIN`:
+
+```sh
+cd tests/blackbox
+TORII_BIN=/path/to/torii cargo test
+cargo test --test isolation        # one area
+```
+
+Building torii and the suite both need a C compiler (LMDB through cgo, and secp256k1). On a host without one, `run.sh` builds the Go binary and runs the suite inside the `golang` image, using your own rustup toolchain and cargo cache:
+
+```sh
+tests/blackbox/run.sh                      # build torii, run everything
+tests/blackbox/run.sh --test outbox        # one area
+tests/blackbox/run.sh -- --ignored         # only the known-gap tests
+TORII_BIN=/src/path/in/container tests/blackbox/run.sh   # skip the Go build
+```
+
+CI runs the suite against the Go build on every push and pull request.
+
+## What a binary must do to be tested
+
+- Start as `$TORII_BIN --config <path>`, reading the TOML format of `config.example.toml`.
+- Answer `GET /healthz` with 200 once it is ready.
+- Shut down cleanly on SIGTERM and keep its data dir for the next start.
+- With `TORII_TEST_ALLOW_LOOPBACK_RELAYS=1`, dial relays on literal loopback IPs. torii's SSRF guard blocks them otherwise, and the suite's fake upstream relays live on `127.0.0.2` (nostr libraries drop `localhost` and `127.0.0.1` relay URLs from outbox routing). Hostnames and other private ranges stay blocked.
+
+## What it covers
+
+| File | Area |
+| --- | --- |
+| `info.rs` | NIP-11 document (private posture, NIP list, limits) and `/healthz` |
+| `auth.rs` | NIP-42 gating of REQ, EVENT and COUNT; forged and misdirected AUTH |
+| `isolation.rs` | Per-member scoping on REQ, live subscriptions, COUNT and negentropy |
+| `nip01.rs` | Replaceable and addressable events, deletion, expiration, protected events, ephemeral kinds, duplicates, invalid events, limits |
+| `outbox.rs` | Blasting to write relays, routing replies to recipients' read relays, gift-wrap routing |
+| `ingest.rs` | Follows' feeds from their write relays, the inbox from read relays, DMs from DM relays |
+| `wot.rs` | The web-of-trust inbox filter and its direct-reply exception |
+| `retention.rs` | Tiered age pruning, and what is never pruned |
+| `nip86.rs` | Owner-only member management, applied live and persisted |
+
+## Writing tests
+
+- Each test starts its own torii (`Torii::start`) with a fresh data dir and port, so tests run in parallel. When a test panics, the last 80 lines of torii's log are printed.
+- `FakeRelay` stands in for public relays. `seed` puts events on it before torii starts, `push` delivers one live, and `got` and `reqs` show what torii sent it.
+- Anything torii does in the background (ingest, routing, the WoT filter) needs polling: use `query_until` or `eventually`, never a fixed sleep.
+- For "this must not happen", first prove the path works with a positive control, then use `never` or a short `live_has` wait. Otherwise a broken path passes by doing nothing.
+- Assert what clients and the network can observe, not how torii does it. Where the Go build and NIP text allow more than one answer (for example a refused COUNT, which khatru answers with `0` and a NOTICE instead of CLOSED), accept each answer that keeps the property under test.

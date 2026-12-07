@@ -1,0 +1,244 @@
+//! Runs the torii binary under test.
+//!
+//! The contract with the binary is deliberately small, so the Go build and the
+//! Rust port can both satisfy it:
+//! - it is started as `$TORII_BIN --config <path>`;
+//! - it reads the TOML config format of `config.example.toml`;
+//! - it serves `/healthz` on `listen_addr` once it is up;
+//! - it shuts down cleanly on SIGTERM, keeping its data dir for the next start;
+//! - with `TORII_TEST_ALLOW_LOOPBACK_RELAYS=1` it will dial relays on literal
+//!   loopback IPs, so tests can run fake upstream relays.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use nostr::prelude::Keys;
+use tempfile::TempDir;
+use tokio::process::{Child, Command};
+
+use crate::client::Client;
+use crate::util::pk;
+
+/// Settings for one torii instance. Fields map onto config.toml keys.
+#[derive(Clone)]
+pub struct ToriiConfig {
+    /// Members as (hex pubkey, ingest).
+    pub members: Vec<(String, bool)>,
+    /// `[dashboard] owner`; NIP-86 management is limited to this key.
+    pub owner: Option<String>,
+    /// `[discovery] relays`. Defaults to an unreachable loopback port so a test
+    /// never dials torii's built-in public defaults.
+    pub discovery: Vec<String>,
+    /// `[ingest] wot_inbox`.
+    pub wot_inbox: bool,
+    pub max_query_limit: u32,
+    /// `[[retention.tiers]]` as (days, kinds). None keeps torii's defaults.
+    pub retention_tiers: Option<Vec<(u32, Vec<u16>)>>,
+    pub retention_default_days: Option<u32>,
+}
+
+impl Default for ToriiConfig {
+    fn default() -> Self {
+        Self {
+            members: Vec::new(),
+            owner: None,
+            discovery: vec!["ws://127.0.0.2:9".into()],
+            wot_inbox: false,
+            max_query_limit: 500,
+            retention_tiers: None,
+            retention_default_days: None,
+        }
+    }
+}
+
+impl ToriiConfig {
+    /// A config with these keys as ingesting members.
+    pub fn members(keys: &[&Keys]) -> Self {
+        Self { members: keys.iter().map(|k| (pk(k), true)).collect(), ..Self::default() }
+    }
+
+    pub fn owner(mut self, keys: &Keys) -> Self {
+        self.owner = Some(pk(keys));
+        self
+    }
+
+    pub fn discovery(mut self, urls: &[&str]) -> Self {
+        self.discovery = urls.iter().map(|u| u.to_string()).collect();
+        self
+    }
+
+    pub fn wot_inbox(mut self, on: bool) -> Self {
+        self.wot_inbox = on;
+        self
+    }
+
+    fn render(&self, port: u16, data_dir: &str) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "listen_addr = \"127.0.0.1:{port}\"");
+        let _ = writeln!(s, "data_dir = {data_dir:?}");
+        let _ = writeln!(s, "max_query_limit = {}", self.max_query_limit);
+        let _ = writeln!(s, "map_size_gb = 1");
+        let _ = writeln!(s, "\n[relay_info]\nname = \"torii-blackbox\"");
+        for (m, ingest) in &self.members {
+            let _ = writeln!(s, "\n[[members]]\npubkey = \"{m}\"\ningest = {ingest}");
+        }
+        if let Some(o) = &self.owner {
+            let _ = writeln!(s, "\n[dashboard]\nowner = \"{o}\"");
+        }
+        let disc: Vec<String> = self.discovery.iter().map(|d| format!("{d:?}")).collect();
+        let _ = writeln!(s, "\n[discovery]\nrelays = [{}]", disc.join(", "));
+        let _ = writeln!(
+            s,
+            "\n[ingest]\nnegentropy_sync = false\nwot_inbox = {}\nthread_completion = false\ncomment_backfill = false\navoid_dead_relays = false",
+            self.wot_inbox
+        );
+        let _ = writeln!(s, "\n[retention]\ngc_interval_minutes = 60\nglobal_max_gb = 0");
+        if let Some(d) = self.retention_default_days {
+            let _ = writeln!(s, "default_days = {d}");
+        }
+        if let Some(tiers) = &self.retention_tiers {
+            for (days, kinds) in tiers {
+                let k: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+                let _ = writeln!(s, "\n[[retention.tiers]]\ndays = {days}\nkinds = [{}]", k.join(", "));
+            }
+        }
+        s
+    }
+}
+
+pub struct Torii {
+    dir: TempDir,
+    port: u16,
+    child: Option<Child>,
+    pub config: ToriiConfig,
+}
+
+fn binary() -> PathBuf {
+    match std::env::var_os("TORII_BIN") {
+        Some(p) => PathBuf::from(p),
+        None => panic!("set TORII_BIN to the torii binary under test (see tests/blackbox/README.md)"),
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+impl Torii {
+    /// Start a fresh torii with `config` and wait until `/healthz` answers.
+    pub async fn start(config: ToriiConfig) -> Self {
+        let dir = tempfile::Builder::new().prefix("torii-blackbox-").tempdir().expect("tempdir");
+        let mut t = Self { dir, port: free_port(), child: None, config };
+        t.spawn().await;
+        t
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.dir.path().join("config.toml")
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.dir.path().join("torii.log")
+    }
+
+    async fn spawn(&mut self) {
+        let data = self.dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // Only (re)write the config on first start: torii may have rewritten it
+        // (NIP-86 membership changes), and a restart must keep those.
+        if !self.config_path().exists() {
+            std::fs::write(self.config_path(), self.config.render(self.port, data.to_str().unwrap())).unwrap();
+        }
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.log_path()).unwrap();
+        let child = Command::new(binary())
+            .arg("--config")
+            .arg(self.config_path())
+            .env("TORII_TEST_ALLOW_LOOPBACK_RELAYS", "1")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn torii");
+        self.child = Some(child);
+        self.wait_healthy().await;
+    }
+
+    async fn wait_healthy(&mut self) {
+        let url = format!("{}/healthz", self.http_url());
+        let http = reqwest::Client::new();
+        for _ in 0..200 {
+            if let Some(Ok(Some(status))) = self.child.as_mut().map(|c| c.try_wait()) {
+                panic!("torii exited during startup ({status}):\n{}", self.log_tail(60));
+            }
+            if let Ok(r) = http.get(&url).send().await {
+                if r.status().is_success() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("torii never became healthy:\n{}", self.log_tail(60));
+    }
+
+    /// Stop with SIGTERM (falling back to SIGKILL) and start again on the same
+    /// data dir, config and port.
+    pub async fn restart(&mut self) {
+        self.stop().await;
+        self.spawn().await;
+    }
+
+    async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGTERM);
+                }
+            }
+            if tokio::time::timeout(Duration::from_secs(15), child.wait()).await.is_err() {
+                let _ = child.kill().await;
+            }
+        }
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// A fresh, unauthenticated connection.
+    pub async fn connect(&self) -> Client {
+        Client::connect(&self.ws_url()).await.expect("connect to torii")
+    }
+
+    /// A connection authenticated as `keys`, asserting the AUTH succeeded.
+    pub async fn authed(&self, keys: &Keys) -> Client {
+        let mut c = self.connect().await;
+        let (ok, msg) = c.auth(keys).await.expect("auth");
+        assert!(ok, "AUTH rejected: {msg}");
+        c
+    }
+
+    /// The last `n` lines torii logged, for failure output.
+    pub fn log_tail(&self, n: usize) -> String {
+        let log = std::fs::read_to_string(self.log_path()).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
+}
+
+impl Drop for Torii {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("---- torii log (last 80 lines) ----\n{}\n----", self.log_tail(80));
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}

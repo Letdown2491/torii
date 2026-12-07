@@ -1,0 +1,122 @@
+//! NIP-42 gating: every read, count and write needs an authenticated member.
+
+use serde_json::json;
+use torii_blackbox::*;
+
+#[tokio::test]
+async fn unauthenticated_req_is_closed_with_auth_required() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.connect().await;
+    match c.req(vec![json!({"kinds": [1]})]).await.unwrap() {
+        Query::Closed(m) => assert!(m.starts_with("auth-required:"), "reason: {m}"),
+        Query::Events(e) => panic!("unauthenticated REQ was served {} events", e.len()),
+    }
+    // The refusal must come with a challenge so the client can authenticate.
+    c.challenge().await.expect("an AUTH challenge after the refusal");
+}
+
+#[tokio::test]
+async fn unauthenticated_event_is_rejected() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.connect().await;
+    let (ok, msg) = c.publish(&event(&a, 1, "hi", &[])).await.unwrap();
+    assert!(!ok);
+    assert!(msg.starts_with("auth-required:"), "reason: {msg}");
+}
+
+/// A refused COUNT must not reveal the real number. NIP-45 lets a relay answer
+/// with CLOSED; khatru (the Go build) answers `count: 0` plus a NOTICE instead.
+/// Both keep the number secret, so both pass; a real count fails.
+fn assert_count_refused(r: CountResult, prefix: &str) {
+    match r {
+        CountResult::Closed(m) => assert!(m.starts_with(prefix), "reason: {m}"),
+        CountResult::Count(n) => assert_eq!(n, 0, "a refused COUNT leaked the real count"),
+    }
+}
+
+/// Publish three notes as member `a`, so a leaked count would be non-zero.
+async fn seed_three(t: &Torii, a: &Keys) {
+    let mut c = t.authed(a).await;
+    for i in 0..3 {
+        c.publish_ok(&event(a, 1, &format!("note {i}"), &[])).await;
+    }
+    assert_eq!(c.count(json!({"authors": [pk(a)]})).await.unwrap(), CountResult::Count(3));
+}
+
+#[tokio::test]
+async fn unauthenticated_count_is_refused() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    seed_three(&t, &a).await;
+    let mut c = t.connect().await;
+    assert_count_refused(c.count(json!({"authors": [pk(&a)]})).await.unwrap(), "auth-required:");
+}
+
+#[tokio::test]
+async fn non_member_is_restricted() {
+    let a = Keys::generate();
+    let stranger = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    seed_three(&t, &a).await;
+    // A stranger can complete AUTH (it proves who they are) ...
+    let mut c = t.authed(&stranger).await;
+    // ... but gets nothing for it.
+    match c.req(vec![json!({"kinds": [1]})]).await.unwrap() {
+        Query::Closed(m) => assert!(m.starts_with("restricted:"), "reason: {m}"),
+        Query::Events(e) => panic!("non-member REQ was served {} events", e.len()),
+    }
+    let (ok, msg) = c.publish(&event(&stranger, 1, "let me in", &[])).await.unwrap();
+    assert!(!ok);
+    assert!(msg.starts_with("restricted:"), "reason: {msg}");
+    assert_count_refused(c.count(json!({"authors": [pk(&a)]})).await.unwrap(), "restricted:");
+}
+
+#[tokio::test]
+async fn member_reads_and_writes_after_auth() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.authed(&a).await;
+    let note = event(&a, 1, "hello torii", &[]);
+    c.publish_ok(&note).await;
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [1]})).await;
+    assert!(has_id(&got, &note.id.to_hex()), "member can't read back their own note");
+}
+
+#[tokio::test]
+async fn auth_with_wrong_challenge_is_rejected() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.connect().await;
+    let _ = c.challenge().await.unwrap();
+    let url = c.url().to_string();
+    let (ok, _) = c.auth_with(&a, &url, "not-the-challenge").await.unwrap();
+    assert!(!ok, "AUTH with a forged challenge was accepted");
+    match c.req(vec![json!({"kinds": [1]})]).await.unwrap() {
+        Query::Closed(m) => assert!(m.starts_with("auth-required:"), "reason: {m}"),
+        Query::Events(_) => panic!("REQ served after a failed AUTH"),
+    }
+}
+
+#[tokio::test]
+async fn auth_for_another_relay_is_rejected() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.connect().await;
+    let challenge = c.challenge().await.unwrap();
+    let (ok, _) = c.auth_with(&a, "wss://some-other-relay.example", &challenge).await.unwrap();
+    assert!(!ok, "AUTH signed for a different relay URL was accepted");
+}
+
+#[tokio::test]
+async fn auth_is_per_connection() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let _authed = t.authed(&a).await;
+    let mut other = t.connect().await;
+    match other.req(vec![json!({"kinds": [1]})]).await.unwrap() {
+        Query::Closed(m) => assert!(m.starts_with("auth-required:"), "reason: {m}"),
+        Query::Events(_) => panic!("a second connection inherited another connection's AUTH"),
+    }
+}

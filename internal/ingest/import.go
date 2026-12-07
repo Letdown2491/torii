@@ -35,8 +35,13 @@ func sanitizeImportRelays(extra []string) []string {
 
 // isLocalOrPrivateURL is the SSRF guard for outbound relay dials. It delegates to
 // netx.IsPrivateURL, which also resolves hostnames (so a name pointing into private
-// space is rejected, not just a literal private IP).
+// space is rejected, not just a literal private IP). The one exception is the
+// test-only loopback escape (netx.LoopbackRelaysEnv), which admits literal
+// loopback IPs so the black-box suite can run fake upstream relays.
 func isLocalOrPrivateURL(raw string) bool {
+	if netx.LoopbackRelaysAllowed() && netx.IsLoopbackIPURL(raw) {
+		return false
+	}
 	return netx.IsPrivateURL(raw)
 }
 
