@@ -272,12 +272,19 @@ async fn trust_overrides_change_what_clients_get() {
     let (fid, sid, xid) = (from_f.id.to_hex(), from_s.id.to_hex(), from_x.id.to_hex());
     let inbox = json!({"#p": [a_hex.clone()], "kinds": [1]});
     let mut ca = t.authed(&a).await;
-    ca.query_until(inbox.clone(), Duration::from_secs(90), "the filter to hide the strangers", |got| {
-        has_id(got, &fid) && !has_id(got, &sid) && !has_id(got, &xid)
+    ca.query_until(inbox.clone(), Duration::from_secs(90), "the follow's mention", |got| has_id(got, &fid)).await;
+    // Both strangers' mentions are in and held back: "hidden" can't mean
+    // "not ingested yet".
+    let d = Dash::signed_in(&t, &a).await;
+    let (s_hex, x_hex) = (pk(&s), pk(&x));
+    eventually(Duration::from_secs(90), "both strangers held back", || async {
+        let tr = d.get("/api/trust").await.json();
+        let held = tr["senders"].as_array()?.iter().filter(|e| e["pubkey"] == s_hex.as_str() || e["pubkey"] == x_hex.as_str()).count();
+        (held == 2).then_some(())
     })
     .await;
-
-    let d = Dash::signed_in(&t, &a).await;
+    let got = ca.query(inbox.clone()).await;
+    assert!(!has_id(&got, &sid) && !has_id(&got, &xid), "a stranger's mention got through the filter");
     for (body, status) in [
         (json!({"pubkey": pk(&s), "mode": "maybe"}), 400),
         (json!({"pubkey": "nope", "mode": "allow"}), 400),
@@ -409,6 +416,13 @@ async fn history_import_pulls_a_members_past() {
     let before = d.get("/api/import").await.json();
     assert_eq!((before["running"].as_bool(), before["percent"].as_i64()), (Some(false), Some(-1)), "{before}");
 
+    // Settings that don't parse are refused, not read as "everything".
+    for bad in ["{not json", r#"{"since": "yesterday"}"#, r#"{"relays": "wss://x"}"#] {
+        let r = d.post_raw("/api/import", bad.to_string()).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.text);
+    }
+    let idle = d.get("/api/import").await.json();
+    assert_eq!(idle["percent"], -1, "a refused import started a job: {idle}");
     let started = d.post("/api/import", &json!({"since": 0})).await;
     assert_eq!(started.status, 200, "{}", started.text);
     let done = eventually(ROUTE, "the import to finish", || async {

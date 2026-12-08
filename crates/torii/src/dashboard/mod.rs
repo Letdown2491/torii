@@ -447,6 +447,24 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
+/// A picture URL torii may fetch: http(s), and not a literal private
+/// address. Names are checked by [`PublicOnly`] as they resolve.
+fn avatar_url(picture: &str) -> Option<url::Url> {
+    let url = url::Url::parse(picture).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let ip: Option<std::net::IpAddr> = match url.host()? {
+        url::Host::Ipv4(v4) => Some(v4.into()),
+        url::Host::Ipv6(v6) => Some(v6.into()),
+        url::Host::Domain(_) => None,
+    };
+    if ip.is_some_and(crate::net::is_private_ip) {
+        return None;
+    }
+    Some(url)
+}
+
 /// The signed-in member's picture, fetched by torii, so the browser never
 /// contacts the picture's host and the strict img-src CSP holds.
 async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
@@ -459,24 +477,9 @@ async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
             .await
             .and_then(|m| m.picture)
             .unwrap_or_default();
-        let Ok(url) = url::Url::parse(&picture) else {
+        let Some(url) = avatar_url(&picture) else {
             return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
         };
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
-        }
-        // Names go through PublicOnly; literal addresses are checked here.
-        if let Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) = url.host() {
-            let ip = url
-                .host_str()
-                .unwrap_or_default()
-                .trim_matches(['[', ']'])
-                .parse()
-                .ok();
-            if ip.is_none_or(crate::net::is_private_ip) {
-                return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
-            }
-        }
         // Under Tor the picture is fetched through the proxy, which resolves
         // the name, so the picture's host never sees torii's address.
         let client = match crate::net::tor_proxy() {
@@ -1201,8 +1204,44 @@ pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()>
 
 #[cfg(test)]
 mod avatar_tests {
-    use super::avatar_type;
+    use super::{PublicOnly, avatar_type, avatar_url};
     use axum::http::HeaderValue;
+    use reqwest::dns::Resolve as _;
+
+    #[test]
+    fn avatar_urls_must_be_public_http() {
+        for ok in [
+            "https://example.com/a.png",
+            "http://8.8.8.8/a.png",
+            "https://[2606:4700::1111]/a.png",
+        ] {
+            assert!(avatar_url(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "data:image/png;base64,AAAA",
+            "ftp://example.com/a.png",
+            "http://127.0.0.1/a.png",
+            "http://10.0.0.1/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/a.png",
+            "http://[::ffff:192.168.1.1]/a.png",
+            "http://[fd00::1]/a.png",
+            "http://100.100.100.100/a.png",
+            // The URL parser reads these as 127.0.0.1.
+            "http://0x7f000001/a.png",
+            "http://2130706433/a.png",
+        ] {
+            assert!(avatar_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_avatar_resolver_refuses_private_names() {
+        let r = PublicOnly.resolve("localhost".parse().unwrap()).await;
+        assert!(r.is_err(), "localhost resolved for an avatar");
+    }
 
     #[test]
     fn only_raster_images_are_served() {

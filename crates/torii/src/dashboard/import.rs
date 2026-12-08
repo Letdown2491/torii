@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{Dash, json_ok};
+use super::{Dash, json_ok, text_error};
 use crate::net;
 
 const MAX_EXTRA_RELAYS: usize = 20;
@@ -122,7 +122,23 @@ pub async fn import(
     };
     let pk = m.pubkey();
     if method == Method::POST {
-        let b: Body = serde_json::from_slice(&body[..body.len().min(64 << 10)]).unwrap_or_default();
+        // An empty body imports everything; one that doesn't parse is a
+        // mistake, not a request for the defaults.
+        let b: Body = if body.iter().all(u8::is_ascii_whitespace) {
+            Body::default()
+        } else if body.len() > 64 << 10 {
+            return text_error(StatusCode::PAYLOAD_TOO_LARGE, "import settings too large");
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return text_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("bad import settings: {e}"),
+                    );
+                }
+            }
+        };
         let job = {
             let mut jobs = d.imports.lock().unwrap();
             match jobs.get(&pk) {

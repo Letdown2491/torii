@@ -56,16 +56,22 @@ impl Drop for FakeRelay {
 
 impl FakeRelay {
     pub async fn start() -> Self {
-        Self::start_with(false).await
+        Self::start_with(false, "127.0.0.2").await
     }
 
     /// A relay that speaks NIP-77 negentropy.
     pub async fn start_negentropy() -> Self {
-        Self::start_with(true).await
+        Self::start_with(true, "127.0.0.2").await
     }
 
-    async fn start_with(negentropy: bool) -> Self {
-        let listener = TcpListener::bind("127.0.0.2:0").await.expect("bind 127.0.0.2");
+    /// A relay on another loopback address, for telling hosts apart (say, one
+    /// that torii is told is its own).
+    pub async fn start_at(ip: &str) -> Self {
+        Self::start_with(false, ip).await
+    }
+
+    async fn start_with(negentropy: bool, ip: &str) -> Self {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap_or_else(|e| panic!("bind {ip}: {e}"));
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State { negentropy, ..State::default() }));
         let (live, _) = broadcast::channel(1024);

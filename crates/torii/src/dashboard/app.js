@@ -682,10 +682,12 @@ async function pollImport(){
 }
 async function startRelayImport(sinceId,relaysId,btn){
   const d=$(sinceId).value;
-  const since=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
+  const t=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
+  const since=Number.isFinite(t)&&t>0?t:0;
   const relays=($(relaysId).value||'').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);
   IMP.active=true; btn.disabled=true;
-  try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
+  btn.title='';
+  try{ const r=await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); if(!r.ok) btn.title='import failed: '+await errText(r); }catch(e){ btn.title='import failed: '+e.message; }
   btn.disabled=false; pollImport();
 }
 { const b=$('import-btn'); if(b) b.onclick=()=>startRelayImport('import-since','import-relays',b); }

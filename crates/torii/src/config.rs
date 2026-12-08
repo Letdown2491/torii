@@ -692,6 +692,33 @@ mod tests {
         assert_eq!(w.get(&0), None, "profiles are replaceable");
     }
 
+    /// Under Docker the config is a bind-mounted file in a directory torii
+    /// can't write: the temp-and-rename fails, so the file is written in
+    /// place, with a `.bak` of what was there.
+    #[test]
+    fn a_config_in_a_read_only_directory_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("torii-cfg-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.toml");
+        std::fs::write(&p, "old = 1\n").unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root (as in a build container) writes anyway, so there is no
+        // fallback to see.
+        if std::fs::File::create(d.join("probe")).is_ok() {
+            eprintln!("skipped: running with the privilege to write a read-only directory");
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let r = write_file(&p, b"new = 2\n");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new = 2\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn edits_keep_comments_and_order() {
         let dir = std::env::temp_dir().join(format!("torii-config-c-{}", std::process::id()));

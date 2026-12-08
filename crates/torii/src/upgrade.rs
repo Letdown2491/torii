@@ -241,3 +241,41 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
     );
     Ok(p)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Short of disk, the move is put off: torii starts without the old
+    /// events, says why in the log and on the owner's dashboard, and leaves
+    /// 0.38's store untouched for the next start.
+    #[test]
+    fn short_of_disk_puts_the_move_off_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("torii-upgrade-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old = dir.join(OLD_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        // A sparse data.mdb far larger than any disk.
+        let f = std::fs::File::create(old.join("data.mdb")).unwrap();
+        f.set_len(1 << 52).unwrap();
+        let store = Store::open(&dir.join("store"), 1 << 20).unwrap();
+
+        let e = run(&store, &dir).unwrap_err();
+        assert!(e.contains("not enough disk space"), "{e}");
+        let note = status(&dir).expect("no dashboard note");
+        assert!(
+            note["shortOfDisk"]
+                .as_str()
+                .is_some_and(|w| w.contains("MB free")),
+            "{note}"
+        );
+        assert_eq!(note["done"], false);
+        assert_eq!(note["lastError"], serde_json::Value::Null, "{note}");
+        assert_eq!(
+            Legacy::data_bytes(&old),
+            1 << 52,
+            "0.38's store was touched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

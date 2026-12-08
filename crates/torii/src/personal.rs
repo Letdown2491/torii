@@ -361,3 +361,64 @@ mod comment_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod state_file_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("torii-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_set_aside_not_overwritten() {
+        let d = dir("corrupt");
+        let p = d.join("state.json");
+        std::fs::write(&p, b"{ not json").unwrap();
+        let got: BTreeMap<String, u32> = load_json(&p);
+        assert!(got.is_empty());
+        assert!(
+            !p.exists(),
+            "the corrupt file was left where the next save would overwrite it"
+        );
+        let aside: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            aside.iter().any(|n| n.starts_with("state.json.corrupt-")),
+            "{aside:?}"
+        );
+        let kept = std::fs::read(d.join(&aside[0])).unwrap();
+        assert_eq!(kept, b"{ not json");
+        // A missing file is normal, and leaves nothing behind.
+        let none: BTreeMap<String, u32> = load_json(&d.join("missing.json"));
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_save_is_an_error_and_leaves_no_temp_file() {
+        let d = dir("unwritable");
+        let p = d.join("no-such-dir").join("state.json");
+        assert!(
+            save_atomic(&p, b"{}").is_err(),
+            "a save into a missing directory reported success"
+        );
+        let ok = d.join("state.json");
+        save_atomic(&ok, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read(&ok).unwrap(), b"{\"a\":1}");
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "temp files left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
