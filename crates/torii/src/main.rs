@@ -10,6 +10,7 @@ mod hydrate;
 mod ingest;
 mod net;
 mod nip86;
+mod nip98;
 mod outbox;
 mod own;
 mod personal;
@@ -73,6 +74,8 @@ pub struct AppState {
     /// Admits every TCP connection, on the relay's and the dashboard's
     /// listeners alike.
     pub gate: Arc<serve::Gate>,
+    /// NIP-98 auth for the dashboard sign-in and NIP-86.
+    pub nip98: nip98::Nip98,
 }
 
 impl AppState {
@@ -279,12 +282,14 @@ async fn root(
 
 async fn management(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let path = uri.path().to_string();
-    let (status, resp) = nip86::handle(state, headers, path, body.to_vec()).await;
+    let ip = dashboard::auth::client_ip(peer.ip(), &headers, &state.config().trusted_proxies);
+    let (status, resp) = nip86::handle(state, ip, headers, path, body.to_vec()).await;
     (
         status,
         [(header::CONTENT_TYPE, "application/nostr+json+rpc")],
@@ -431,6 +436,7 @@ async fn main() -> anyhow::Result<()> {
         hydrator: Arc::default(),
         threads: Arc::default(),
         gate: gate.clone(),
+        nip98: nip98::Nip98::default(),
         conn_limit: connlimit::ConnLimiter::new(
             cfg.max_conns_per_ip as usize,
             cfg.trusted_proxies.clone(),

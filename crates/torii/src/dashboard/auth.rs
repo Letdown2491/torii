@@ -21,11 +21,6 @@ use crate::config::Config;
 
 pub const SESSION_COOKIE: &str = "torii_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
-const NIP98_KIND: u16 = 27235;
-/// How old (or how far ahead) a sign-in event may be.
-const AUTH_WINDOW: u64 = 60;
-const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
-const LOGIN_RATE_MAX: u32 = 20;
 const LOGIN_BODY_MAX: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,40 +54,12 @@ impl Role {
 #[derive(Default)]
 struct Inner {
     sessions: HashMap<String, (PublicKey, Instant)>,
-    /// Sign-in event ids seen lately, so one can't be replayed.
-    seen: HashMap<EventId, Instant>,
-    /// Sign-in attempts per client IP: window start and count.
-    login: HashMap<IpAddr, (Instant, u32)>,
 }
 
 #[derive(Default)]
 pub struct Sessions(Mutex<Inner>);
 
 impl Sessions {
-    /// Has this client address (IPv6 by /64) failed to sign in too often
-    /// lately? Only failures count, so a stranger's junk can't use up a
-    /// member's attempts; and past the limit a sign-in from a member's key
-    /// is still checked (see [`login`]), so one shared address, like the Tor
-    /// sidecar's, can't be locked out by one visitor.
-    fn too_many_failures(&self, ip: IpAddr) -> bool {
-        let mut s = self.0.lock().unwrap();
-        let now = Instant::now();
-        s.login
-            .retain(|_, (start, _)| now.duration_since(*start) <= LOGIN_RATE_WINDOW);
-        s.login
-            .get(&crate::serve::bucket(ip))
-            .is_some_and(|w| w.1 >= LOGIN_RATE_MAX)
-    }
-
-    fn failed_login(&self, ip: IpAddr) {
-        let mut s = self.0.lock().unwrap();
-        let w = s
-            .login
-            .entry(crate::serve::bucket(ip))
-            .or_insert((Instant::now(), 0));
-        w.1 += 1;
-    }
-
     fn create(&self, pk: PublicKey) -> String {
         let tok = super::random_hex::<32>();
         let mut s = self.0.lock().unwrap();
@@ -114,19 +81,6 @@ impl Sessions {
 
     fn drop_session(&self, tok: &str) {
         self.0.lock().unwrap().sessions.remove(tok);
-    }
-
-    /// Record a sign-in event id; false if it was already used.
-    fn mark_fresh(&self, id: EventId) -> bool {
-        let mut s = self.0.lock().unwrap();
-        let now = Instant::now();
-        s.seen
-            .retain(|_, t| now.duration_since(*t) <= Duration::from_secs(2 * AUTH_WINDOW));
-        if s.seen.contains_key(&id) {
-            return false;
-        }
-        s.seen.insert(id, now);
-        true
     }
 }
 
@@ -202,11 +156,9 @@ pub fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
     }
 }
 
-/// Check a NIP-98 sign-in event for this request: its kind, signature, age,
-/// method, and a `u` tag naming one of torii's addresses and this path,
-/// used once.
-/// Check a sign-in event. With `members_only`, an event from a key that isn't
-/// a member is refused before its signature is checked.
+/// Check a sign-in event (see [`crate::nip98`]). With `members_only`, an
+/// event from a key that isn't a member is refused before its signature is
+/// checked.
 fn verify(
     d: &Dash,
     uri: &Uri,
@@ -217,43 +169,15 @@ fn verify(
         return Err("malformed auth event");
     }
     let ev: Event = serde_json::from_slice(body).map_err(|_| "malformed auth event")?;
-    if ev.kind != Kind::from(NIP98_KIND) {
-        return Err("not a NIP-98 auth event");
-    }
-    if members_only && Role::of(&d.config(), &ev.pubkey) == Role::None {
-        return Err("too many sign-in attempts, wait a minute");
-    }
-    if ev.verify().is_err() {
-        return Err("invalid signature");
-    }
-    let now = Timestamp::now().as_secs();
-    if ev.created_at.as_secs().abs_diff(now) > AUTH_WINDOW {
-        return Err("auth event is stale, check your clock and retry");
-    }
-    let tag = |name: &str| {
-        ev.tags
-            .iter()
-            .find(|t| t.as_slice().first().is_some_and(|k| k == name))
-            .and_then(|t| t.content())
-            .map(str::to_string)
+    let want = crate::nip98::Expect {
+        path: uri.path(),
+        method: "POST",
+        payload: None,
     };
-    if !tag("method").is_some_and(|m| m.eq_ignore_ascii_case("POST")) {
-        return Err("auth event method mismatch");
-    }
-    let Some(u) = tag("u") else {
-        return Err("auth event missing u tag");
-    };
-    // The host must be one of torii's own, never the request's Host header:
-    // a hostile site can ask an owner to sign in to it and replay the event
-    // here with its own Host.
-    match url::Url::parse(&u) {
-        Ok(p) if d.app.own.is_own_url(&u) && p.path() == uri.path() => {}
-        _ => return Err("auth event was signed for a different endpoint"),
-    }
-    if !d.sessions.mark_fresh(ev.id) {
-        return Err("auth event already used");
-    }
-    Ok(ev.pubkey)
+    let cfg = d.config();
+    d.app.nip98.verify(&d.app.own, &ev, &want, |pk| {
+        !members_only || Role::of(&cfg, pk) != Role::None
+    })
 }
 
 pub async fn login(
@@ -269,11 +193,11 @@ pub async fn login(
     }
     let cfg = d.config();
     let ip = client_ip(peer.ip(), &headers, &cfg.trusted_proxies);
-    let throttled = d.sessions.too_many_failures(ip);
+    let throttled = d.app.nip98.throttled(ip);
     let pk = match verify(&d, &uri, &body, throttled) {
         Ok(pk) => pk,
         Err(e) if throttled => {
-            d.sessions.failed_login(ip);
+            d.app.nip98.failed(ip);
             return text_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 &format!("sign-in failed: {e}"),
@@ -283,7 +207,7 @@ pub async fn login(
             // One line per refusal, with the address, for fail2ban. Until
             // the address is throttled; then this would flood the log.
             eprintln!("dashboard: sign-in refused from {ip}: {e}");
-            d.sessions.failed_login(ip);
+            d.app.nip98.failed(ip);
             return text_error(StatusCode::UNAUTHORIZED, &format!("sign-in failed: {e}"));
         }
     };
@@ -293,7 +217,7 @@ pub async fn login(
             "dashboard: sign-in refused from {ip}: {} is not a member",
             pk.to_hex()
         );
-        d.sessions.failed_login(ip);
+        d.app.nip98.failed(ip);
         return text_error(
             StatusCode::FORBIDDEN,
             "your key is not a member of this relay",

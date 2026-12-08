@@ -31,14 +31,27 @@ pub async fn healthz(t: &Torii) -> u16 {
 /// success or `{"error": ".."}` on refusal.
 pub async fn nip86(t: &Torii, keys: Option<&Keys>, method: &str, params: Value) -> Value {
     let body = json!({"method": method, "params": params}).to_string();
-    let mut req =
-        reqwest::Client::new().post(t.http_url()).header("Content-Type", "application/nostr+json+rpc").body(body.clone());
-    if let Some(keys) = keys {
-        let hash = hex::encode(Sha256::digest(body.as_bytes()));
-        let url = t.http_url();
-        let ev = event(keys, 27235, "", &[&["u", &url], &["method", "POST"], &["payload", &hash]]);
-        let token = base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&ev).unwrap());
-        req = req.header("Authorization", format!("Nostr {token}"));
+    let auth = keys.map(|k| nip98_header(t, k, &body));
+    nip86_raw(t, &body, auth.as_deref()).await
+}
+
+/// A NIP-98 Authorization header for POSTing `body` to torii's root.
+pub fn nip98_header(t: &Torii, keys: &Keys, body: &str) -> String {
+    let hash = hex::encode(Sha256::digest(body.as_bytes()));
+    let url = t.http_url();
+    let ev = event(keys, 27235, "", &[&["u", &url], &["method", "POST"], &["payload", &hash]]);
+    let token = base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&ev).unwrap());
+    format!("Nostr {token}")
+}
+
+/// POST `body` to the NIP-86 endpoint with this Authorization header.
+pub async fn nip86_raw(t: &Torii, body: &str, auth: Option<&str>) -> Value {
+    let mut req = reqwest::Client::new()
+        .post(t.http_url())
+        .header("Content-Type", "application/nostr+json+rpc")
+        .body(body.to_string());
+    if let Some(a) = auth {
+        req = req.header("Authorization", a);
     }
     let resp = req.send().await.expect("nip86 request");
     let text = resp.text().await.expect("nip86 body");

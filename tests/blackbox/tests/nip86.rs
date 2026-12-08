@@ -127,3 +127,28 @@ async fn a_member_added_live_gets_their_feed_at_once() {
     let got = c.query(json!({"authors": [pk(&friend)]})).await;
     assert!(has_id(&got, &note.id.to_hex()), "the new member's feed was empty: {got:?}");
 }
+
+/// A captured management request can't be sent again.
+#[tokio::test]
+async fn a_signed_request_works_once() {
+    let (owner, other) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let body = json!({"method": "allowpubkey", "params": [pk(&other)]}).to_string();
+    let auth = torii_blackbox::http::nip98_header(&t, &owner, &body);
+    let first = torii_blackbox::http::nip86_raw(&t, &body, Some(&auth)).await;
+    assert!(!is_error(&first), "{first}");
+    let again = torii_blackbox::http::nip86_raw(&t, &body, Some(&auth)).await;
+    assert!(is_error(&again), "a replayed request was accepted: {again}");
+}
+
+/// Banning the owner (here the implicit one, the first member) would hand
+/// the relay to the next member, so it's refused.
+#[tokio::test]
+async fn the_owner_cant_be_banned() {
+    let (owner, member) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner, &member])).await;
+    let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&owner)])).await;
+    assert!(is_error(&resp), "the owner banned themselves: {resp}");
+    let resp = nip86(&t, Some(&owner), "listallowedpubkeys", json!([])).await;
+    assert!(listed(&resp).contains(&pk(&owner)), "the owner is no longer a member: {resp}");
+}

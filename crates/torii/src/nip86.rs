@@ -1,80 +1,65 @@
 //! NIP-86 management API with NIP-98 HTTP auth, owner-only.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
 use nostr::prelude::*;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::config::{Config, change_members};
-
-const NIP98_WINDOW_SECS: u64 = 60;
+use crate::nip98::Expect;
 
 fn err(msg: impl Into<String>) -> Value {
     json!({"error": msg.into()})
 }
 
-/// Verify a NIP-98 Authorization header for a POST of `body` to `path` on
-/// one of torii's own addresses.
-fn nip98(
-    own: &crate::own::OwnHosts,
-    headers: &HeaderMap,
-    path: &str,
-    body: &[u8],
-) -> Result<PublicKey, String> {
+/// The NIP-98 event in an `Authorization: Nostr <base64>` header.
+fn auth_event(headers: &HeaderMap) -> Result<Event, &'static str> {
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .ok_or("missing auth")?;
     let token = auth.strip_prefix("Nostr ").ok_or("missing auth")?;
+    if token.len() > 64 << 10 {
+        return Err("auth header too large");
+    }
     let raw = base64::engine::general_purpose::STANDARD
         .decode(token.trim())
         .map_err(|_| "invalid base64 auth")?;
-    let ev = Event::from_json(&raw).map_err(|_| "invalid auth event json")?;
-    ev.verify().map_err(|_| "invalid auth event")?;
-    if ev.kind != Kind::HttpAuth {
-        return Err("auth event is not kind 27235".into());
-    }
-    if ev.created_at.as_secs().abs_diff(Timestamp::now().as_secs()) > NIP98_WINDOW_SECS {
-        return Err("auth event is too old".into());
-    }
-    let tag = |name: &str| {
-        ev.tags
-            .iter()
-            .find(|t| t.as_slice().first().map(String::as_str) == Some(name))
-            .and_then(|t| t.content().map(str::to_string))
-    };
-    // The host must be torii's own (never the Host header, which the caller
-    // chooses), and the path this request's.
-    let u = tag("u").unwrap_or_default();
-    let same_path = url::Url::parse(&u)
-        .is_ok_and(|p| p.path().trim_end_matches('/') == path.trim_end_matches('/'));
-    if !own.is_own_url(&u) || !same_path {
-        return Err("invalid \"u\" tag".into());
-    }
-    if !tag("method").is_some_and(|m| m.eq_ignore_ascii_case("POST")) {
-        return Err("invalid \"method\" tag".into());
-    }
-    if tag("payload") != Some(hex::encode(Sha256::digest(body))) {
-        return Err("invalid auth event payload hash".into());
-    }
-    Ok(ev.pubkey)
+    Event::from_json(&raw).map_err(|_| "invalid auth event json")
 }
 
 /// A missing or invalid Authorization header is a 401; everything after
 /// that answers 200, with any error in the body.
 pub async fn handle(
     state: Arc<AppState>,
+    ip: IpAddr,
     headers: HeaderMap,
     path: String,
     body: Vec<u8>,
 ) -> (StatusCode, Value) {
-    match nip98(&state.own, &headers, &path, &body) {
+    // Past the failure limit, only the owner's key is checked at all.
+    let throttled = state.nip98.throttled(ip);
+    let owner = state.config().owner();
+    let want = Expect {
+        path: &path,
+        method: "POST",
+        payload: Some(&body),
+    };
+    let checked = auth_event(&headers).and_then(|ev| {
+        state.nip98.verify(&state.own, &ev, &want, |pk| {
+            !throttled || owner == Some(*pk)
+        })
+    });
+    match checked {
         Ok(caller) => (StatusCode::OK, call(state, caller, body).await),
-        Err(e) => (StatusCode::UNAUTHORIZED, err(e)),
+        Err(e) => {
+            state.nip98.failed(ip);
+            (StatusCode::UNAUTHORIZED, err(e))
+        }
     }
 }
 
@@ -114,6 +99,13 @@ async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
             let Some(pk) = param_key() else {
                 return err("invalid params: expected a pubkey");
             };
+            // Banning the owner would hand the relay to someone else (the
+            // next member, when no owner is set): that takes a config edit.
+            if m == "banpubkey" && cfg.owner() == Some(pk) {
+                return err(
+                    "refused: that key is the relay's owner; set another owner in config.toml first",
+                );
+            }
             let changed = change_members(&state.config_path, |keys| {
                 if m == "allowpubkey" {
                     if !keys.contains(&pk) {
