@@ -115,8 +115,7 @@ only their own data.
   propagated to your write relays).
 - **Sources** *(owner)*: the source-relay fleet, kind breakdown, and manual
   controls (backfill / reconcile / re-resolve / prune).
-- **WoT**: your web of trust. Review the accounts being filtered from your
-  notifications, keep an allow/block list, and follow accounts your circle trusts.
+- **WoT**: your web of trust, in three tabs. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists the accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, with an allow/block list.
 - **Settings** *(owner, in the account menu)*: NIP-65 relay list, aggregation
   config, retention, Tor, and network access; most changes apply live (hot-reload).
 

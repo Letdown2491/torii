@@ -117,6 +117,25 @@ pub enum InboxVerdict {
     Blocked,
 }
 
+/// See [`View::graph`]. Links run from the member to each inner node, and
+/// from an inner node to each node it follows (its key in that node's `via`).
+pub struct CircleGraph {
+    /// How many accounts the member follows.
+    pub follows: usize,
+    /// How many accounts qualify for the outer ring, before the cap.
+    pub extended: usize,
+    pub nodes: Vec<GraphNode>,
+}
+
+pub struct GraphNode {
+    pub pubkey: PublicKey,
+    /// 1 for a follow, 2 for the extended circle.
+    pub ring: u8,
+    /// How many of the member's follows follow this account.
+    pub score: usize,
+    pub via: Vec<PublicKey>,
+}
+
 pub struct MemberStats {
     pub following: usize,
     pub notes: usize,
@@ -176,6 +195,9 @@ const MAX_SUGGEST_SCAN: usize = 300;
 const MAX_FOLLOW_TAGS: usize = 5000;
 const MIN_SUGGEST_VOUCH: usize = 2;
 const MAX_SUGGEST_KEEP: usize = 40;
+/// The map's size, after Satori's: enough to read, few enough to draw at once.
+const GRAPH_INNER: usize = 15;
+const GRAPH_OUTER: usize = 64;
 
 /// Accounts whose inbox events the filter is holding back from a member.
 pub struct Sender {
@@ -468,7 +490,90 @@ impl View {
         Some(out)
     }
 
-    /// Install a member's freshly loaded web of trust, unless it looks like a
+    /// The "Your Circle" map: the member's best-connected follows and the
+    /// accounts most of their follows follow, from stored follow lists. A
+    /// node's score is how many of the member's follows follow it; `via`
+    /// lists those follows. None when the member follows nobody.
+    pub fn graph(&self, m: &Member) -> Option<CircleGraph> {
+        let me = m.pubkey();
+        let mut deg1: Vec<PublicKey> = self
+            .follows
+            .read()
+            .unwrap()
+            .get(&me)
+            .map(|(_, f)| f.iter().copied().filter(|p| *p != me).collect())
+            .unwrap_or_default();
+        if deg1.is_empty() {
+            return None;
+        }
+        deg1.sort_by_key(|p| p.to_hex());
+        let follows = deg1.len();
+        deg1.truncate(MAX_SUGGEST_SCAN);
+        let is_d1: HashSet<PublicKey> = deg1.iter().copied().collect();
+        let f = Filter::new().authors(deg1.clone()).kind(Kind::ContactList);
+        let lists = self
+            .store
+            .query(&f, deg1.len() * 2, |_, _| true)
+            .unwrap_or_default();
+        // Who among the member's follows follows each account.
+        let mut via: HashMap<PublicKey, Vec<PublicKey>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for ev in lists.iter().filter(|e| seen.insert(e.pubkey)) {
+            let mut mine = HashSet::new();
+            for t in ev.tags.iter().take(MAX_FOLLOW_TAGS) {
+                let s = t.as_slice();
+                if s.len() < 2 || s[0] != "p" {
+                    continue;
+                }
+                if let Ok(pk) = PublicKey::from_hex(&s[1])
+                    && pk != me
+                    && pk != ev.pubkey
+                    && mine.insert(pk)
+                {
+                    via.entry(pk).or_default().push(ev.pubkey);
+                }
+            }
+        }
+        let score = |pk: &PublicKey| via.get(pk).map_or(0, Vec::len);
+        let rank = |a: &PublicKey, b: &PublicKey| {
+            score(b)
+                .cmp(&score(a))
+                .then_with(|| a.to_hex().cmp(&b.to_hex()))
+        };
+        let mut inner = deg1.clone();
+        inner.sort_by(rank);
+        inner.truncate(GRAPH_INNER);
+        let mut outer: Vec<PublicKey> = via
+            .keys()
+            .filter(|pk| {
+                !is_d1.contains(pk) && score(pk) >= MIN_SUGGEST_VOUCH && !self.blocked(&me, pk)
+            })
+            .copied()
+            .collect();
+        let extended = outer.len();
+        outer.sort_by(rank);
+        outer.truncate(GRAPH_OUTER);
+        let on_inner: HashSet<PublicKey> = inner.iter().copied().collect();
+        let node = |pk: PublicKey, ring: u8| {
+            let mut v = via.get(&pk).cloned().unwrap_or_default();
+            // The follows on the map first, then the rest, each by key.
+            v.sort_by_key(|p| (!on_inner.contains(p), p.to_hex()));
+            GraphNode {
+                pubkey: pk,
+                ring,
+                score: v.len(),
+                via: v,
+            }
+        };
+        let mut nodes: Vec<GraphNode> = inner.iter().map(|pk| node(*pk, 1)).collect();
+        nodes.extend(outer.iter().map(|pk| node(*pk, 2)));
+        Some(CircleGraph {
+            follows,
+            extended,
+            nodes,
+        })
+    }
+
     /// failed load: empty, or under half the size of the one it would replace
     /// (most likely follow lists that timed out, not real unfollowing). Hiding
     /// someone real is worse than letting a stranger through for an hour.

@@ -649,22 +649,7 @@ pub async fn suggest(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response
         return json_ok(Value::Null);
     };
     let keys: Vec<PublicKey> = list.iter().map(|(k, _)| *k).collect();
-    let mut cards = tokio::task::block_in_place(|| view.profile_cards(&keys));
-    let missing: Vec<PublicKey> = keys
-        .iter()
-        .filter(|k| display_name(cards.get(k)).is_empty())
-        .copied()
-        .collect();
-    if !missing.is_empty() {
-        let f = Filter::new().authors(missing).kind(Kind::Metadata);
-        let wait = std::time::Duration::from_secs(12);
-        for ev in crate::pool::fetch_many(&super::discovery(&cfg), &f, wait).await {
-            tokio::task::block_in_place(|| view.ingest(&ev));
-            if let Ok(md) = Metadata::from_json(&ev.content) {
-                cards.entry(ev.pubkey).or_insert(md);
-            }
-        }
-    }
+    let cards = profile_cards_fetching(&d, &cfg, &keys).await;
     let out: Vec<Value> = list
         .into_iter()
         .map(|(k, v)| {
@@ -673,3 +658,100 @@ pub async fn suggest(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response
         .collect();
     json_ok(out)
 }
+
+/// Profiles for `keys` from the store, fetching any without a name from the
+/// discovery relays (and keeping what comes back).
+async fn profile_cards_fetching(
+    d: &Dash,
+    cfg: &Config,
+    keys: &[PublicKey],
+) -> std::collections::HashMap<PublicKey, Metadata> {
+    let view = d.app.view.clone();
+    let mut cards = tokio::task::block_in_place(|| view.profile_cards(keys));
+    let missing: Vec<PublicKey> = keys
+        .iter()
+        .filter(|k| display_name(cards.get(k)).is_empty())
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        let f = Filter::new().authors(missing).kind(Kind::Metadata);
+        let wait = std::time::Duration::from_secs(12);
+        for ev in crate::pool::fetch_many(&super::discovery(cfg), &f, wait).await {
+            tokio::task::block_in_place(|| view.ingest(&ev));
+            if let Ok(md) = Metadata::from_json(&ev.content) {
+                cards.entry(ev.pubkey).or_insert(md);
+            }
+        }
+    }
+    cards
+}
+
+/// The "Your Circle" map: the member, their best-connected follows and the
+/// accounts most of those follow. Links are pairs of indexes into `nodes`,
+/// where 0 is the member.
+pub async fn graph(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (cfg, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let view = d.app.view.clone();
+    let Some(g) = tokio::task::block_in_place(|| view.graph(&m)) else {
+        return json_ok(Value::Null);
+    };
+    let me = m.pubkey();
+    let mut keys: Vec<PublicKey> = vec![me];
+    keys.extend(g.nodes.iter().map(|n| n.pubkey));
+    let mut named: HashSet<PublicKey> = keys.iter().copied().collect();
+    for n in &g.nodes {
+        for v in n.via.iter().take(GRAPH_VIA) {
+            if named.insert(*v) {
+                keys.push(*v);
+            }
+        }
+    }
+    let cards = profile_cards_fetching(&d, &cfg, &keys).await;
+    let index: std::collections::HashMap<PublicKey, usize> = std::iter::once(me)
+        .chain(g.nodes.iter().map(|n| n.pubkey))
+        .enumerate()
+        .map(|(i, k)| (k, i))
+        .collect();
+    let mut links: Vec<[usize; 2]> = Vec::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.ring == 1 {
+            links.push([0, i + 1]);
+        } else {
+            for v in &n.via {
+                if let Some(&j) = index.get(v)
+                    && j != 0
+                {
+                    links.push([j, i + 1]);
+                }
+            }
+        }
+    }
+    let person = |k: &PublicKey| json!({"pubkey": k.to_hex(), "npub": k.to_bech32().unwrap_or_default(), "name": display_name(cards.get(k))});
+    let mut nodes = vec![{
+        let mut v = person(&me);
+        v["ring"] = json!(0);
+        v["score"] = json!(0);
+        v["via"] = json!([]);
+        v
+    }];
+    for n in &g.nodes {
+        let mut v = person(&n.pubkey);
+        v["ring"] = json!(n.ring);
+        v["score"] = json!(n.score);
+        v["via"] = Value::Array(
+            n.via
+                .iter()
+                .take(GRAPH_VIA)
+                .map(|k| json!({"pubkey": k.to_hex(), "name": display_name(cards.get(k))}))
+                .collect(),
+        );
+        nodes.push(v);
+    }
+    json_ok(json!({"follows": g.follows, "extended": g.extended, "nodes": nodes, "links": links}))
+}
+
+/// How many of the follows connecting a node the map names.
+const GRAPH_VIA: usize = 24;

@@ -116,10 +116,21 @@
       <h3 class="paneh">Web of trust <span class="sub">tune your notification filter</span></h3>
       <p class="cap">Notifications are filtered to your web of trust (people you follow, plus their follows). <span id="trust-status"></span> Rescue anyone the filter missed with <b>allow</b>, or silence someone with <b>block</b>. Allow and block take effect only while the web-of-trust filter is on.</p>
       <nav class="wtabs">
-        <button class="wtab active" data-wtab="filtered">Outside Your Circle</button>
+        <button class="wtab active" data-wtab="map">Your Circle</button>
         <button class="wtab" data-wtab="circle">Extended Circle</button>
+        <button class="wtab" data-wtab="filtered">Outside Your Circle</button>
       </nav>
-      <div class="wtabpane" id="wtab-filtered">
+      <div class="wtabpane" id="wtab-map">
+        <div class="gbar"><span class="sub">you, your best-connected follows, and the accounts most of them follow</span><button class="btn" id="glist">List view</button></div>
+        <div class="gwrap gidle" id="gwrap">
+          <canvas id="gcanvas" aria-label="A map of your web of trust. Use List view for the same people as a list."></canvas>
+          <p class="hint gstate" id="gstate">Drawing your circle…</p>
+          <div class="gzoom"><button class="btn" id="gzoomin" aria-label="zoom in">+</button><button class="btn" id="gzoomout" aria-label="zoom out">−</button><button class="btn" id="gzoomfit" aria-label="fit the map">fit</button></div>
+        </div>
+        <div id="glistview" class="glist" hidden></div>
+        <div id="gpanel" class="gpanel" aria-live="polite"></div>
+      </div>
+      <div class="wtabpane" id="wtab-filtered" hidden>
         <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Outside your circle <span class="sub" style="text-transform:none;letter-spacing:0">notifications held back, busiest first</span></h4>
         <div id="trust-senders"><p class="hint">loading…</p></div>
         <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .5rem">Always show</h4>
@@ -308,5 +319,6 @@
 
 <script nonce="{{NONCE}}" src="/assets/signer.js"></script>
 <script nonce="{{NONCE}}" src="/assets/app.js"></script>
+<script nonce="{{NONCE}}" src="/assets/circle.js"></script>
 </body>
 </html>

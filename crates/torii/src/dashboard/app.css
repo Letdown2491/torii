@@ -287,3 +287,34 @@ footer .sep{opacity:.5}
 .stat:last-child [data-tip]::after,.act:last-child[data-tip]::after{left:auto;right:0}
 .lbl[data-tip]{cursor:help;text-decoration:underline dotted;text-underline-offset:3px;display:inline-block}
 .lbl[data-tip]:focus-visible{outline:none;color:var(--ink)}
+
+/* The "Your Circle" map */
+.gbar{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin:1.1rem 0 .6rem}
+.gwrap{position:relative;height:clamp(320px,58vh,520px);border:1px solid var(--hair);border-radius:var(--radius);background:var(--panel);overflow:hidden}
+.gwrap canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+.gwrap.gidle canvas,.gwrap.gidle .gzoom{visibility:hidden}
+.gstate{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;margin:0;text-align:center;padding:1rem}
+.gzoom{position:absolute;right:.6rem;bottom:.6rem;display:flex;gap:.3rem}
+.gzoom .btn{min-width:2rem;padding:.25rem .5rem}
+.glist{display:flex;flex-direction:column;max-height:clamp(320px,58vh,520px);overflow-y:auto}
+.glrow{width:100%;text-align:left;background:none;color:inherit;font:inherit;cursor:pointer}
+.glrow:hover,.glrow.on{border-color:var(--shu)}
+.gpanel{margin-top:.9rem;min-height:4.5rem}
+.gstats{color:var(--dim);font-size:12.5px;margin:.3rem 0 0}
+.gstats b{color:var(--ink);font-weight:500}
+.gsel{border:1px solid var(--hair);border-radius:var(--radius);padding:.9rem 1rem}
+.ghead{display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}
+.iav.big{width:42px;height:42px;font-size:15px}
+.gwho{display:flex;flex-direction:column;gap:.15rem;min-width:0;flex:1}
+.gwho b{font-family:var(--sans);font-size:14px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gnpub{font-size:11px;color:var(--dim);display:flex;align-items:center;gap:.4rem}
+.gnpub .btn{padding:.1rem .45rem;font-size:10.5px}
+.gacts{display:flex;gap:.4rem;align-items:center}
+.gacts a.rbtn{text-decoration:none}
+.gwhere{margin:.8rem 0 .5rem;font-family:var(--sans);font-size:13px;color:var(--ink-2)}
+.gchips{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}
+.gchip{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem .2rem .25rem;border:1px solid var(--line);border-radius:99px;background:none;color:var(--ink-2);font-family:var(--sans);font-size:12px;cursor:pointer}
+.gchip .iav{width:20px;height:20px;font-size:9px}
+button.gchip:hover{border-color:var(--shu);color:var(--ink)}
+.gchip.off{cursor:default;opacity:.75}
+.gmore{font-size:12px;color:var(--dim);margin-left:.2rem}

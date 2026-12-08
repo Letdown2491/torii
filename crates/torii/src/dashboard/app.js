@@ -556,15 +556,19 @@ async function refreshTrustLists(){
   parts.push((ov.block||[]).length+' blocked');
   $('trust-status').textContent='Web of trust: '+parts.join(' · ')+'.';
 }
-let circleLoaded=false;
+let circleLoaded=false, mapLoaded=false;
 function showWtab(name){
   document.querySelectorAll('#pane-trust .wtab').forEach(t=>t.classList.toggle('active',t.dataset.wtab===name));
+  $('wtab-map').hidden=name!=='map';
   $('wtab-filtered').hidden=name!=='filtered';
   $('wtab-circle').hidden=name!=='circle';
   if(name==='circle'&&!circleLoaded){ circleLoaded=true; loadSuggestions(); } // lazy: the tally + name fetch only run if you look
+  if(name==='map'&&!mapLoaded&&window.toriiCircle){ mapLoaded=true; toriiCircle.load(); }
 }
+// A follow from the map changes the Extended Circle list, and the reverse.
+window.toriiCircleChanged=()=>{ circleLoaded=false; };
 document.querySelectorAll('#pane-trust .wtab').forEach(t=>t.onclick=()=>showWtab(t.dataset.wtab));
-TABLOADERS.trust=async function(){ circleLoaded=false; showWtab('filtered'); await refreshTrustLists(); };
+TABLOADERS.trust=async function(){ circleLoaded=false; mapLoaded=false; showWtab('map'); await refreshTrustLists(); };
 async function setTrust(pk,mode){
   $('trust-note').textContent='';
   try{ const r=await fetch('/api/trust',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pubkey:pk,mode})}); if(!r.ok){ $('trust-note').textContent=(await r.text())||'failed'; return; } }catch(e){ return; }
@@ -580,19 +584,21 @@ async function loadSuggestions(){
 }
 // Keyless follow: append the account to your kind:3, sign with your NIP-07 signer,
 // and let torii publish it to your write relays. torii never holds your key.
-async function followAccount(pk,btn){
-  if(!signer()||!signer().signEvent){ $('trust-note').textContent='a signer is needed to follow'; return; }
+// Returns whether it worked; `note` names the element for a failure message.
+async function followAccount(pk,btn,note='trust-note'){
+  if(!signer()||!signer().signEvent){ $(note).textContent='a signer is needed to follow'; return false; }
   btn.disabled=true;
   let cur; try{ cur=await (await fetch('/api/follows')).json(); }catch(e){ cur={tags:[],content:''}; }
   const tags=Array.isArray(cur.tags)?cur.tags.slice():[];
   if(!tags.some(t=>t[0]==='p'&&t[1]===pk)) tags.push(['p',pk]);
   const ev={kind:3,created_at:Math.floor(Date.now()/1000),tags,content:cur.content||'',pubkey:myPub};
-  let signed; try{ signed=await signer().signEvent(ev); }catch(e){ btn.disabled=false; return; }
-  try{ const r=await fetch('/api/follows',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ $('trust-note').textContent='follow failed'; btn.disabled=false; return; } }catch(e){ btn.disabled=false; return; }
-  const row=btn.closest('.srow'); if(row) row.remove();
+  let signed; try{ signed=await signer().signEvent(ev); }catch(e){ btn.disabled=false; return false; }
+  try{ const r=await fetch('/api/follows',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ $(note).textContent='follow failed'; btn.disabled=false; return false; } }catch(e){ btn.disabled=false; return false; }
+  return true;
 }
-$('trust-suggest').onclick=(e)=>{
-  const f=e.target.closest('[data-follow]'); if(f){ followAccount(f.dataset.follow,f); return; }
+$('trust-suggest').onclick=async(e)=>{
+  const f=e.target.closest('[data-follow]');
+  if(f){ if(await followAccount(f.dataset.follow,f)){ const row=f.closest('.srow'); if(row) row.remove(); mapLoaded=false; } return; }
   const b=e.target.closest('[data-sug]'); if(b){ setTrust(b.dataset.sug,'block'); const row=b.closest('.srow'); if(row) row.remove(); }
 };
 $('pane-trust').onclick=(e)=>{ const b=e.target.closest('[data-trust]'); if(b) setTrust(b.dataset.pk,b.dataset.trust); };

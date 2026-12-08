@@ -345,6 +345,55 @@ async fn suggestions_come_from_the_circle() {
 }
 
 #[tokio::test]
+async fn the_circle_map_links_you_to_your_follows_and_theirs() {
+    // A follows F1 and F2, who follow each other. Both follow C and D; only
+    // F2 follows E, so E isn't in A's extended circle. D is blocked.
+    let (a, f1, f2) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (c, dd, e) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let disc = FakeRelay::start().await;
+    disc.seed(&follow_list(&a, &[&f1, &f2]));
+    let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc.url])).await;
+    let mut ca = t.authed(&a).await;
+    for ev in [
+        follow_list(&a, &[&f1, &f2]),
+        follow_list(&f1, &[&c, &dd, &a, &f2]),
+        follow_list(&f2, &[&c, &dd, &e, &f1]),
+        event(&c, 0, r#"{"name":"carol"}"#, &[]),
+    ] {
+        ca.publish_ok(&ev).await;
+    }
+    let d = Dash::signed_in(&t, &a).await;
+    assert_eq!(d.post("/api/trust", &json!({"pubkey": pk(&dd), "mode": "block"})).await.status, 204);
+    let g = eventually(Duration::from_secs(90), "A's circle map", || async {
+        let g = d.get("/api/wot/graph").await.json();
+        (g["nodes"].as_array().map_or(0, Vec::len) == 4).then_some(g)
+    })
+    .await;
+    assert_eq!((g["follows"].as_u64(), g["extended"].as_u64()), (Some(2), Some(1)), "counts: {g}");
+    let nodes = g["nodes"].as_array().unwrap();
+    let at = |k: &Keys| nodes.iter().position(|n| n["pubkey"] == pk(k)).unwrap_or_else(|| panic!("{} missing: {g}", pk(k)));
+    let (ia, i1, i2, ic) = (at(&a), at(&f1), at(&f2), at(&c));
+    assert_eq!(ia, 0, "the member comes first");
+    let ring = |i: usize| nodes[i]["ring"].as_u64().unwrap();
+    assert_eq!((ring(ia), ring(i1), ring(i2), ring(ic)), (0, 1, 1, 2), "rings: {g}");
+    assert_eq!(nodes[ic]["name"], "carol");
+    assert_eq!(nodes[ic]["score"], 2);
+    assert!(nodes[ic]["npub"].as_str().unwrap().starts_with("npub1"), "npub: {g}");
+    let mut via: Vec<&str> = nodes[ic]["via"].as_array().unwrap().iter().map(|v| v["pubkey"].as_str().unwrap()).collect();
+    via.sort();
+    let mut want = vec![pk(&f1), pk(&f2)];
+    want.sort();
+    assert_eq!(via, want, "who connects A to C");
+    // F1 and F2 each count the other.
+    assert_eq!((nodes[i1]["score"].as_u64(), nodes[i2]["score"].as_u64()), (Some(1), Some(1)));
+    let mut links: Vec<(u64, u64)> = g["links"].as_array().unwrap().iter().map(|l| (l[0].as_u64().unwrap(), l[1].as_u64().unwrap())).collect();
+    links.sort();
+    let mut want = vec![(0, i1 as u64), (0, i2 as u64), (i1 as u64, ic as u64), (i2 as u64, ic as u64)];
+    want.sort();
+    assert_eq!(links, want, "links: {g}");
+}
+
+#[tokio::test]
 async fn history_import_pulls_a_members_past() {
     let a = Keys::generate();
     let (w, dm) = (FakeRelay::start().await, FakeRelay::start().await);

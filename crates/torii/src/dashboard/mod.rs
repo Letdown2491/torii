@@ -1,4 +1,4 @@
-//! The dashboard: its web page (`index.html`, with `app.css` and `app.js`,
+//! The dashboard: its web page (`index.html`, with `app.css`, `app.js` and `circle.js`,
 //! carried over from Go torii)
 //! and the JSON API behind it, with Go torii's routes, roles and response
 //! shapes. The page shell is open to everyone and carries no data;
@@ -71,6 +71,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/assets/signer.js", get(signer_js))
         .route("/assets/app.js", get(app_js))
         .route("/assets/app.css", get(app_css))
+        .route("/assets/circle.js", get(circle_js))
         .route("/api/qr", any(qr))
         .route("/api/login", any(auth::login))
         .route("/api/logout", any(auth::logout))
@@ -96,6 +97,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/import", any(import::import))
         .route("/api/trust", any(member::trust))
         .route("/api/wot/suggest", any(member::suggest))
+        .route("/api/wot/graph", any(member::graph))
         .route(
             "/api/import/file",
             any(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
@@ -148,6 +150,10 @@ async fn signer_js() -> Response {
 
 async fn app_js() -> Response {
     asset("text/javascript; charset=utf-8", include_str!("app.js"))
+}
+
+async fn circle_js() -> Response {
+    asset("text/javascript; charset=utf-8", include_str!("circle.js"))
 }
 
 async fn app_css() -> Response {
