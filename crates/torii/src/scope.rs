@@ -362,8 +362,9 @@ impl View {
             return;
         }
         let mut all = self.threads.write().unwrap();
-        let old = all.get(&member).cloned().unwrap_or_default();
-        let mut set: HashSet<EventId> = (*old).clone();
+        // Copied only if a reader still holds the old snapshot.
+        let set = std::sync::Arc::make_mut(all.entry(member).or_default());
+        let before = set.len();
         let mut capped = false;
         for id in ids {
             if set.len() >= MAX_THREAD_IDS_PER_MEMBER && !set.contains(id) {
@@ -372,8 +373,7 @@ impl View {
             }
             set.insert(*id);
         }
-        if set.len() != old.len() {
-            all.insert(member, std::sync::Arc::new(set));
+        if set.len() != before {
             self.threads_dirty
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -383,6 +383,41 @@ impl View {
                 &member.to_hex()[..8]
             );
         }
+    }
+
+    /// Drop thread-context ids whose events are gone (pruned or deleted), so
+    /// the per-member cap holds live conversations, not history. Returns how
+    /// many went.
+    pub fn prune_threads(&self) -> usize {
+        let snapshot: Vec<(PublicKey, Vec<EventId>)> = self
+            .threads
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(pk, s)| (*pk, s.iter().copied().collect()))
+            .collect();
+        let mut dropped = 0;
+        for (pk, mut ids) in snapshot {
+            let had = ids.len();
+            if self.store.retain_stored(&mut ids).is_err() || ids.len() == had {
+                continue;
+            }
+            let keep: HashSet<EventId> = ids.into_iter().collect();
+            let mut all = self.threads.write().unwrap();
+            if let Some(s) = all.get_mut(&pk) {
+                // Ids granted meanwhile are kept: only those checked and gone
+                // are dropped.
+                let set = std::sync::Arc::make_mut(s);
+                let n = set.len();
+                set.retain(|id| keep.contains(id) || self.store.get(id).ok().flatten().is_some());
+                dropped += n - set.len();
+            }
+        }
+        if dropped > 0 {
+            self.threads_dirty
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        dropped
     }
 
     fn in_thread(&self, m: &Member, id: &EventId) -> bool {
@@ -666,8 +701,10 @@ impl View {
             return !self.suppressed(m, ev, lookup);
         }
         // Context of a conversation the member is in. They asked for this
-        // thread, so the WoT filter doesn't apply to it.
-        !is_private(ev.kind.as_u16()) && self.in_thread(m, &ev.id)
+        // thread, so the WoT filter doesn't apply to it; their blocks do.
+        !is_private(ev.kind.as_u16())
+            && self.in_thread(m, &ev.id)
+            && !(self.wot_inbox() && self.blocked(&m.pubkey(), &ev.pubkey))
     }
 
     /// Whether any of a connection's members may see `ev`.

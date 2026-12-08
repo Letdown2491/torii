@@ -52,7 +52,18 @@ pub async fn run(state: Arc<AppState>) {
         let every = Duration::from_secs(cfg.retention.gc_interval_minutes * 60);
         let limit = cfg.prune_above_bytes(state.view.map_bytes());
         let protected = s.personal.protected_ids();
-        match tokio::task::spawn_blocking(move || pass(&s.view, &cfg, &protected)).await {
+        match tokio::task::spawn_blocking(move || {
+            let r = pass(&s.view, &cfg, &protected);
+            // Thread context pointing at events that are gone only uses up
+            // the per-member cap.
+            let gone = s.view.prune_threads();
+            if gone > 0 {
+                eprintln!("gc: dropped {gone} thread-context ids whose events are gone");
+            }
+            r
+        })
+        .await
+        {
             Ok(Ok(n)) if n > 0 => eprintln!("gc: pruned {n} aged-out events"),
             Ok(Err(e)) => eprintln!("gc: pass failed: {e}"),
             _ => {}
@@ -343,6 +354,33 @@ mod tests {
         assert!(
             !view.ingest(&note(i + 1)),
             "a fetched event was stored past the stop"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn thread_context_for_events_that_are_gone_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let member = Keys::generate();
+        let store = torii_store::Store::open(&dir.join("store"), 1 << 26).unwrap();
+        let view = View::new(store, Access::new([member.public_key()]), 500, false);
+        let stranger = Keys::generate();
+        let kept = EventBuilder::new(Kind::TextNote, "kept")
+            .finalize(&stranger)
+            .unwrap();
+        let gone = EventBuilder::new(Kind::TextNote, "gone")
+            .finalize(&stranger)
+            .unwrap();
+        assert!(view.ingest(&kept) && view.ingest(&gone));
+        view.allow_thread(member.public_key(), &[kept.id, gone.id]);
+        assert_eq!(view.prune_threads(), 0);
+        view.delete_ids(&[gone.id]).unwrap();
+        assert_eq!(view.prune_threads(), 1);
+        let json = String::from_utf8(view.threads_json_if_changed().unwrap()).unwrap();
+        assert!(
+            json.contains(&kept.id.to_hex()) && !json.contains(&gone.id.to_hex()),
+            "{json}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

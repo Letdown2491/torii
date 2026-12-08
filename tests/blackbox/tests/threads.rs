@@ -163,3 +163,27 @@ async fn a_relay_that_never_finishes_still_yields_the_thread() {
     })
     .await;
 }
+
+/// A block holds inside a member's threads too: a blocked author's reply in
+/// a conversation the member is in stays hidden, while the rest shows.
+#[tokio::test]
+async fn a_blocked_authors_reply_stays_hidden_in_a_thread() {
+    let w = world().await;
+    let (pest, guest) = (Keys::generate(), Keys::generate());
+    let note = event(&w.a, 1, "thoughts?", &[]);
+    let rude = reply(&pest, &note, None, "rude");
+    let kind = reply(&guest, &note, None, "kind");
+    w.aw.seed(&note);
+    w.ar.seed(&rude);
+    w.ar.seed(&kind);
+
+    let cfg = ToriiConfig::members(&[&w.a, &w.b]).discovery(&[&w.disc.url]).thread_completion(true).wot_inbox(true);
+    let torii = Torii::start(cfg).await;
+    let d = Dash::signed_in(&torii, &w.a).await;
+    assert_eq!(d.post("/api/trust", &json!({"pubkey": pk(&pest), "mode": "block"})).await.status, 204);
+
+    let thread = json!({"kinds": [1], "#e": [note.id.to_hex()]});
+    let mut ca = torii.authed(&w.a).await;
+    let got = ca.query_until(thread, ROUTE, "the guest's reply", |got| has_id(got, &kind.id.to_hex())).await;
+    assert!(!has_id(&got, &rude.id.to_hex()), "a blocked author's reply showed in the thread");
+}

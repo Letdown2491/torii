@@ -301,6 +301,23 @@ impl Inner {
         self.get_in(&r, id.as_bytes())
     }
 
+    /// Which of `ids` are stored, in one read transaction, without decoding.
+    fn retain_stored(&self, ids: &mut Vec<EventId>) -> Result<()> {
+        let r = self.env.read_txn()?;
+        let mut err = None;
+        ids.retain(|id| match self.events.get(&r, id.as_bytes()) {
+            Ok(v) => v.is_some(),
+            Err(e) => {
+                err.get_or_insert(e);
+                true
+            }
+        });
+        match err {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
+    }
+
     fn get_in(&self, txn: &RoTxn, id: &[u8]) -> Result<Option<Event>> {
         match self.events.get(txn, id)? {
             None => Ok(None),
@@ -683,6 +700,11 @@ impl Store {
     /// One event by id, expired or not.
     pub fn get(&self, id: &EventId) -> Result<Option<Event>> {
         self.with(|i| i.get(id))
+    }
+
+    /// Keep only the ids that are stored.
+    pub fn retain_stored(&self, ids: &mut Vec<EventId>) -> Result<()> {
+        self.with(|i| i.retain_stored(ids))
     }
 
     /// Up to `limit` events matching `filter` that `keep` accepts, newest
