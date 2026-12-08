@@ -358,3 +358,24 @@ async fn saving_settings_keeps_comments_and_hand_made_tiers() {
     assert!(after.contains("1984"), "the hand-made tier was lost:\n{after}");
     assert!(after.contains("45"), "the change wasn't saved:\n{after}");
 }
+
+/// Every default kind is offered even when switched off, and switching all
+/// of them off is refused (no kinds would load as the defaults).
+#[tokio::test]
+async fn kinds_can_be_switched_back_on_and_not_all_off() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let mut c = o.get("/api/config").await.json();
+    assert!(c["defaultKinds"].as_array().is_some_and(|k| k.contains(&json!(20))), "{c}");
+    c["kinds"] = json!([1]);
+    assert_eq!(o.post("/api/config", &c).await.status, 200);
+    let c = o.get("/api/config").await.json();
+    assert_eq!(c["kinds"], json!([1]));
+    assert!(c["defaultKinds"].as_array().is_some_and(|k| k.contains(&json!(20))), "pictures lost their toggle");
+    let mut c = c;
+    c["kinds"] = json!([]);
+    let r = o.post("/api/config", &c).await;
+    assert_eq!(r.status, 400, "{}", r.text);
+    assert!(r.text.contains("at least one kind"), "{}", r.text);
+}

@@ -150,7 +150,7 @@ const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9
 const KNAME={0:'profiles',1:'notes',3:'follows',4:'legacy DMs',6:'reposts',7:'reactions',16:'reposts',20:'pictures',21:'videos',22:'videos',34235:'videos',34236:'videos',1063:'files',1111:'comments',1337:'code',1984:'reports',9802:'highlights',9735:'zaps',1059:'DMs',10000:'mute list',10001:'pinned notes',10002:'relay lists',10003:'bookmarks',10004:'communities',10005:'public chats',10006:'blocked relays',10007:'search relays',10015:'interests',10030:'emojis',10050:'DM relays',30000:'follow sets',30002:'relay sets',30003:'bookmark sets',30015:'interest sets',30023:'articles',30030:'emoji sets',30402:'classifieds',30818:'wiki',1617:'git repo',1621:'git repo',1630:'git repo',1631:'git repo',1632:'git repo',1633:'git repo',30617:'git repo',30618:'git repo',31922:'calendar',31923:'calendar',31924:'calendar',31925:'calendar'};
 // Grouped ingest toggles for multi-kind families (NIP-34 git, NIP-52 calendar):
 // one toggle enables/disables the whole set, so the settings list stays readable.
-const KGROUPS=[{label:'git repo',kinds:[1617,1621,1630,1631,1632,1633,30617,30618]},{label:'calendar',kinds:[31922,31923,31924,31925]}];
+const KGROUPS=[{label:'reposts',kinds:[6,16]},{label:'videos',kinds:[21,22,34235,34236]},{label:'git repo',kinds:[1617,1621,1630,1631,1632,1633,30617,30618]},{label:'calendar',kinds:[31922,31923,31924,31925]}];
 function renderKinds(d){
   const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
   $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;
@@ -409,7 +409,8 @@ TABLOADERS.aggregator=async function(){
   $('members').innerHTML=(c.members||[]).map(memRow).join('');
   const on=new Set(c.kinds||[]);
   const grouped=new Set(KGROUPS.flatMap(g=>g.kinds)); // shown as one group toggle, never individually
-  const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i).filter(k=>!grouped.has(k));
+  // Every default kind keeps its toggle when switched off.
+  const all=[...(c.defaultKinds||[]),...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i).filter(k=>!grouped.has(k));
   $('kindtoggles').innerHTML=all.map(k=>`<span class="kt${on.has(k)?' on':''}" data-k="${k}" role="checkbox" tabindex="0" aria-checked="${on.has(k)?'true':'false'}" title="kind ${k}">${KNAME[k]||('kind '+k)}</span>`).join('')
     +KGROUPS.map(g=>{const en=g.kinds.every(k=>on.has(k));return `<span class="kt${en?' on':''}" data-kinds="${g.kinds.join(',')}" role="checkbox" tabindex="0" aria-checked="${en}" title="${g.label}: kinds ${g.kinds.join(', ')}">${g.label}</span>`;}).join('');
   const rt=c.retention||{};

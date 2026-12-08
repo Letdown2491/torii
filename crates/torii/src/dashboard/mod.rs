@@ -724,7 +724,8 @@ async fn control(
     }
     let wake = &d.app.wake;
     match q.action.as_str() {
-        // A resolve restarts the feed with a backfill, which covers both.
+        // A resolve restarts the feed with a backfill: one action. "backfill"
+        // is still accepted for scripts written against older pages.
         "backfill" | "resolve" => wake.resolve.notify_one(),
         "reconcile" => wake.reconcile.notify_one(),
         "prune" => wake.gc.notify_one(),
@@ -806,6 +807,9 @@ struct Settings {
     owner: String,
     advanced: Option<SettingsAdvanced>,
     wot_size: usize,
+    /// What torii ingests when no kinds are set, so the page can offer a
+    /// toggle for each even when it's off. Sent, never read.
+    default_kinds: Vec<u16>,
 }
 
 fn tier_days(cfg: &Config, kind: u16) -> u64 {
@@ -880,6 +884,7 @@ async fn settings(
             comment_backfill: i.comment_backfill != Some(false),
         }),
         wot_size: d.app.view.wot_size(&pk),
+        default_kinds: crate::config::DEFAULT_INGEST_KINDS.to_vec(),
     };
     json_ok(p)
 }
@@ -895,6 +900,14 @@ fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
     // A malformed key would write a config that fails to load on restart.
     // No members in the body leaves them as they are; only a list replaces
     // them.
+    // No kinds in the file means the defaults, so an empty list can't be
+    // saved: it would switch everything back on at the next load.
+    if p.kinds.as_ref().is_some_and(Vec::is_empty) {
+        return text_error(
+            StatusCode::BAD_REQUEST,
+            "switch on at least one kind; with none, torii would ingest the defaults",
+        );
+    }
     let members = p.members;
     for m in members.iter().flatten() {
         if let Err(e) = PublicKey::parse(&m.pubkey) {
@@ -1034,7 +1047,7 @@ fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
     match d.app.apply_config() {
         Ok(()) => json_ok(json!({
             "status": "applied",
-            "note": "applied live · disabling Tor, changing the bind address, or changing discovery relays still needs a restart",
+            "note": "applied live · switching Tor off or changing the bind address needs a restart",
         })),
         Err(e) => json_ok(json!({
             "status": "saved",

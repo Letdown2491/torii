@@ -89,6 +89,7 @@ impl AppState {
         let cfg = Config::load(&self.config_path)?;
         self.view.set_members(cfg.member_keys());
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
+        self.outbox.set_discovery(cfg.discovery_relays());
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();
         // Tor can be switched on live; switching it off needs a restart.

@@ -58,9 +58,8 @@
   <div id="ownerctl" hidden>
   <h3 class="paneh">Controls <span class="sub">manual ingestion &amp; maintenance</span></h3>
   <div class="controls">
-    <button class="act" data-act="backfill" data-tip="Fetch older posts from your follows' relays, further back than the live feed reaches. torii also does this on its own."><span class="g">↻</span> Backfill now</button>
     <button class="act" data-act="reconcile" data-tip="Ask the relays that support NIP-77 which of your follows' events torii is missing, and fetch just those. torii also does this every few hours."><span class="g">⇄</span> Negentropy reconcile</button>
-    <button class="act" data-act="resolve" data-tip="Reload who members follow and which relays each of them posts to, then reconnect. Useful right after following someone new. torii also does this on its own every few minutes."><span class="g">⟳</span> Re-resolve follow graph</button>
+    <button class="act" data-act="resolve" data-tip="Reload who members follow and which relays each of them posts to, reconnect, and fetch older posts the feed is missing. Useful right after following someone new. torii also does this on its own every few minutes."><span class="g">⟳</span> Refresh follows and backfill</button>
     <button class="act" data-act="prune" data-tip="Delete events older than their retention window, and enforce the size cap. Members' own events and bookmarks are never pruned. torii also does this on its own."><span class="g">⌫</span> Prune now</button>
   </div>
   </div>
@@ -222,7 +221,7 @@
       </section>
       <section class="setpane" data-pane="retention" hidden>
         <h3 class="paneh">Retention <span class="sub">how long torii keeps things</span></h3>
-        <p class="cap">Your own events are never pruned. Everything else ages out on the windows below (replaceable and addressable kinds are one-per-coordinate and always kept; events on your lists and comments on your own articles are also kept). Tick <b>keep forever</b> to pin a whole tier. Windows and the cap apply live; the GC interval applies on restart.</p>
+        <p class="cap">Your own events are never pruned. Everything else ages out on the windows below (replaceable and addressable kinds are one-per-coordinate and always kept; events on your lists and comments on your own articles are also kept). Tick <b>keep forever</b> to pin a whole tier. Windows, the cap and the GC interval apply live.</p>
         <div class="sect"><div class="st">windows <span class="hint">days before pruning</span></div>
           <div class="row2">
             <div><span class="lab">notes / reposts / comments (days)</span><input class="field" type="number" min="1" id="r_notes" title="days to keep notes, reposts, and comments before pruning"><label class="kf"><input type="checkbox" id="r_notes_f"> keep forever</label></div>
@@ -234,7 +233,7 @@
         <div class="sect"><div class="st">limits</div>
           <div class="row2">
             <div><span class="lab">global cap (GB)</span><input class="field" type="number" min="0" id="r_gb" title="best-effort disk high-water cap; your own events are never pruned"></div>
-            <div><span class="lab">GC interval (min)</span><input class="field" type="number" min="1" id="r_gc" title="how often the prune job runs; restart to apply"></div>
+            <div><span class="lab">GC interval (min)</span><input class="field" type="number" min="1" id="r_gc" title="how often the prune job runs"></div>
           </div>
         </div>
         <div class="panefoot"><span class="savenote" id="retnote"></span><button class="btn p" id="retsave">Save &amp; apply</button></div>
@@ -260,18 +259,18 @@
       </section>
       <section class="setpane" data-pane="advanced" hidden>
         <h3 class="paneh">Advanced <span class="sub">ingestion tuning</span></h3>
-        <p class="cap">Most apply live; interval changes (refresh / reconcile) apply on restart. Leave a field blank to reset it to the default.</p>
+        <p class="cap">These apply live; a new interval takes effect after the current wait. Leave a field blank to reset it to the default.</p>
         <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_thread" role="switch" tabindex="0" aria-checked="false" title="backfill the full reply subtree of conversations you're in, so a torii-only client renders whole threads"></span> thread completion</div>
         <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_comments" role="switch" tabindex="0" aria-checked="false" title="backfill and keep comments on your own articles and other addressable content"></span> comment backfill</div>
         <div class="row2">
-          <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="follow-graph re-resolve interval, restart to apply"></div>
+          <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="how often the follow graph is re-resolved"></div>
           <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
           <div><span class="lab">backfill page size</span><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
           <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
-          <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="negentropy interval, restart to apply"></div>
+          <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="how often negentropy reconciles with each relay"></div>
           <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
         </div>
         <div class="panefoot"><span class="savenote" id="savenote2"></span><button class="btn p" id="advsave">Save &amp; apply</button></div>

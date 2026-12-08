@@ -119,7 +119,8 @@ struct State {
 pub struct Outbox {
     view: Arc<View>,
     personal: Arc<crate::personal::Personal>,
-    discovery: Vec<String>,
+    /// The discovery relays; a settings save changes them live.
+    discovery: std::sync::RwLock<Vec<String>>,
     /// torii's own addresses, never a target.
     own: Arc<crate::own::OwnHosts>,
     sem: Semaphore,
@@ -157,7 +158,7 @@ impl Outbox {
         Self {
             view,
             personal,
-            discovery,
+            discovery: std::sync::RwLock::new(discovery),
             own,
             sem: Semaphore::new(MAX_CONCURRENT_BLASTS),
             state: Mutex::default(),
@@ -328,10 +329,19 @@ impl Outbox {
         );
     }
 
+    /// Use these discovery relays from now on.
+    pub fn set_discovery(&self, relays: Vec<String>) {
+        *self.discovery.write().unwrap() = relays;
+    }
+
+    fn discovery(&self) -> Vec<String> {
+        self.discovery.read().unwrap().clone()
+    }
+
     /// (read, write) relays from someone's kind:10002: torii's copy, else one
     /// fetched from the discovery relays (and kept).
     async fn relay_list(&self, pk: PublicKey) -> (Vec<String>, Vec<String>) {
-        let ev = self.list(pk, Kind::RelayList, &self.discovery).await;
+        let ev = self.list(pk, Kind::RelayList, &self.discovery()).await;
         ev.map(|ev| parse_relay_list(&ev)).unwrap_or_default()
     }
 
@@ -372,7 +382,7 @@ impl Outbox {
         };
         set.add(relays);
         if announce {
-            set.add(self.discovery.clone());
+            set.add(self.discovery());
         }
         let wait = Duration::from_secs(45);
         match tokio::time::timeout(wait, pool::publish_many(&set.out, ev)).await {
