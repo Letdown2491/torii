@@ -18,7 +18,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::routing::{any, get};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,6 +67,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         imports: Mutex::default(),
     });
     Router::new()
+        .route("/assets/signer.js", get(signer_js))
+        .route("/api/qr", any(qr))
         .route("/api/login", any(auth::login))
         .route("/api/logout", any(auth::logout))
         .route("/api/session", any(session))
@@ -103,7 +105,7 @@ pub fn router(app: Arc<AppState>) -> Router {
 pub fn index() -> Response {
     let nonce = random_hex::<16>();
     let csp = format!(
-        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     let html = INDEX_HTML
         .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
@@ -115,6 +117,64 @@ pub fn index() -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8".into()),
         ],
         html,
+    )
+        .into_response()
+}
+
+/// The NIP-46 signer client: noble-secp256k1, then torii's signer.js, in
+/// one function so the library's names stay out of the page's globals. The
+/// library is an ES module; its two export statements are the only change.
+static SIGNER_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let noble = include_str!("vendor/noble-secp256k1.js")
+        .replace("export const __TEST", "const __TEST")
+        .replace("export { etc,", "void { etc,");
+    format!(
+        "(function () {{
+'use strict';
+{noble}
+{}
+}})();
+",
+        include_str!("signer.js")
+    )
+});
+
+async fn signer_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        SIGNER_JS.as_str(),
+    )
+        .into_response()
+}
+
+/// A QR code, as SVG, for the nostrconnect:// URI the sign-in page shows,
+/// so a phone signer can scan it. Open before sign-in, so it takes only a
+/// short text and does nothing else.
+async fn qr(method: Method, body: Bytes) -> Response {
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    if body.is_empty() || body.len() > 2048 {
+        return text_error(StatusCode::BAD_REQUEST, "text too long");
+    }
+    let Ok(code) = qrcode::QrCode::new(&body) else {
+        return text_error(StatusCode::BAD_REQUEST, "text too long");
+    };
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(240, 240)
+        .quiet_zone(true)
+        .build();
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        svg,
     )
         .into_response()
 }

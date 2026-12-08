@@ -12,7 +12,9 @@
 //! - [`http`] covers NIP-11, `/healthz` and the NIP-86 management API.
 //! - [`socks::FakeSocks`] is a SOCKS5 proxy standing in for Tor.
 //! - [`dashboard::Dash`] is a browser session on the dashboard's `/api/` routes.
+//! - [`bunker::FakeBunker`] is a NIP-46 remote signer holding a member's key.
 
+pub mod bunker;
 pub mod client;
 pub mod dashboard;
 pub mod fake;

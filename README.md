@@ -71,7 +71,7 @@ cp config.example.toml config.toml   # then edit (add your npub as a member)
 Building needs a Rust toolchain and a C compiler (LMDB and the TLS library are C).
 
 Then open the dashboard at `http://127.0.0.1:3334/` in a browser and sign in with
-your nostr extension (NIP-07) to configure and monitor the relay, and point your
+your nostr extension (NIP-07) or a remote signer (NIP-46) to configure and monitor the relay, and point your
 nostr client (e.g. Satori) at the same URL. If you leave `owner` blank, the first
 member to sign in becomes owner.
 
@@ -102,7 +102,7 @@ Once everything is there, you can delete `data_dir/events`.
 
 Served at the relay URL in a browser (`http://127.0.0.1:3334/`); nostr clients
 get NIP-11 + websockets there, browsers get the dashboard. Sign in with your
-nostr key (NIP-07); the owner sees everything, other members get a view scoped to
+nostr key, through a NIP-07 browser extension or a NIP-46 remote signer: paste a `bunker://` URI, or scan the page's QR code with a phone signer such as Amber. Your key never reaches torii. The owner sees everything; other members get a view scoped to
 only their own data.
 
 - **Overview**: relay identity, addresses, and at-a-glance stats (yours, or the

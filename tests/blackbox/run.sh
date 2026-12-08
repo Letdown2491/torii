@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build torii and run the black-box suite against it, inside a container with
-# the C toolchain that LMDB, aws-lc and secp256k1 need. Uses the host's rustup
-# toolchain and cargo cache, mounted at the same paths.
+# the C toolchain that LMDB, aws-lc and secp256k1 need, and the Node the
+# dashboard signer's tests run in. Uses the host's rustup toolchain and cargo
+# cache, mounted at the same paths.
 #
 #   tests/blackbox/run.sh                                  # whole suite
 #   tests/blackbox/run.sh --test auth                      # one test file
@@ -9,7 +10,7 @@
 #   TORII_BIN=/src/path/to/torii tests/blackbox/run.sh     # skip the build
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-image="${TORII_BLACKBOX_IMAGE:-docker.io/library/golang:1.26}"
+image="${TORII_BLACKBOX_IMAGE:-docker.io/library/node:24-trixie}"
 bin="${TORII_BIN:-}"
 build='cargo build --release -p torii'
 if [ -n "$bin" ]; then build=true; else bin=/src/target/release/torii; fi

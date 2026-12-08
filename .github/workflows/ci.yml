@@ -36,6 +36,13 @@ jobs:
       - name: Build torii
         run: cargo build --release -p torii
 
+      # The dashboard signer's tests run the page's script in Node, which
+      # needs a built-in WebSocket (Node 22 or later).
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       # The black-box suite (tests/blackbox) drives the built binary over
       # websockets and HTTP only. Fake upstream relays run on 127.0.0.2, which
       # torii only dials with TORII_TEST_ALLOW_LOOPBACK_RELAYS=1 (the harness

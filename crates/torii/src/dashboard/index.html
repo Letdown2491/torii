@@ -63,6 +63,14 @@
   .btn.big{padding:.7rem 1.3rem;font-size:.95rem;margin-top:.2rem}
   .loginmsg{font-size:.82rem;min-height:1.1em;color:var(--shu-ink)}
   .login-card .fine{color:var(--faint);font-size:.72rem;line-height:1.5;margin-top:.8rem}
+  .n46{width:100%;display:flex;flex-direction:column;align-items:center;gap:.5rem;margin-top:.4rem}
+  .n46or{color:var(--faint);font-size:.75rem;margin:.3rem 0 .1rem}
+  .n46btns{display:flex;gap:.5rem;flex-wrap:wrap;justify-content:center}
+  .n46pane{width:100%;display:flex;flex-direction:column;align-items:center;gap:.5rem}
+  .n46pane .addrow{display:flex;gap:.4rem;width:100%}
+  .n46qr{width:240px;height:240px;background:#fff;border-radius:10px;padding:6px;display:block;cursor:pointer}
+  .n46relay{display:flex;gap:.4rem;align-items:center;width:100%;font-size:.72rem;color:var(--faint)}
+  .loginmsg a{color:var(--shu-ink)}
   .empty{background:var(--panel);border:1px solid var(--shu);border-radius:12px;padding:1rem 1.15rem;margin:0 0 1.6rem;display:flex;align-items:center;gap:.8rem;font-size:13px}
   .empty b{color:var(--shu-ink)}
   .empty .btn{margin-left:auto;flex:none}
@@ -349,10 +357,26 @@
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
     <h1>torii</h1>
     <p class="sub" id="loginsub">This relay is private. Sign in with your nostr key to continue.</p>
-    <button class="btn p big" id="signin">Sign in with Nostr</button>
+    <button class="btn p big" id="signin">Sign in with extension</button>
+    <button class="btn big" id="n46again" hidden>Continue with your remote signer</button>
+    <div class="n46" id="n46">
+      <div class="n46or">or use a remote signer (NIP-46)</div>
+      <div class="n46btns">
+        <button class="btn" id="n46scan">Connect a phone signer</button>
+        <button class="btn" id="n46paste">Paste a bunker URI</button>
+      </div>
+      <div class="n46pane" id="n46scanpane" hidden>
+        <a id="n46qrlink" href="#" title="Scan with your phone, or click to open your signer"><img class="n46qr" id="n46qr" alt="QR code to scan with your signer, or click to open it"></a>
+        <div class="n46btns"><a class="btn" id="n46link" href="#">Open in signer app</a><button class="btn" id="n46copy">Copy link</button></div>
+        <label class="n46relay">relay <input class="field" id="n46relay" value="wss://relay.nip46.com" autocomplete="off"></label>
+      </div>
+      <div class="n46pane" id="n46pastepane" hidden>
+        <div class="addrow"><input class="field" id="n46uri" placeholder="bunker://…" autocomplete="off"><button class="btn p" id="n46go">Connect</button></div>
+      </div>
+    </div>
     <p class="loginmsg" id="loginmsg"></p>
     <p class="fine" id="setupmsg" hidden>Add your npub under <code>[[members]]</code> in <code>config.toml</code> and restart to claim this relay. The first member becomes the owner.</p>
-    <p class="fine" id="signinfine">Uses your NIP-07 browser extension (nos2x, Alby, …). Only members of this relay can sign in.</p>
+    <p class="fine" id="signinfine">Sign in with a NIP-07 browser extension (nos2x, Alby, …) or a NIP-46 remote signer (Amber, a bunker). Your key never reaches torii. Only members of this relay can sign in.</p>
   </div>
 </div>
 
@@ -564,6 +588,7 @@
   </footer>
 </div>
 
+<script nonce="{{NONCE}}" src="/assets/signer.js"></script>
 <script nonce="{{NONCE}}">
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
@@ -691,7 +716,8 @@ function showLogin(setup){
   if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
   $('login').hidden=false;
   const s=!!setup;
-  $('signin').hidden=s; $('signinfine').hidden=s; $('setupmsg').hidden=!s;
+  $('signin').hidden=s; $('signinfine').hidden=s; $('setupmsg').hidden=!s; $('n46').hidden=s;
+  $('n46again').hidden=s||!(window.toriiNip46&&toriiNip46.savedUser());
   $('loginsub').textContent=s?'No members are configured yet.':'This relay is private. Sign in with your nostr key to continue.';
 }
 function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); pollImport(); }
@@ -725,8 +751,9 @@ async function loadProfile(){
 // from retention. Replace-on-sync: torii overwrites the member's set each time, so
 // removing a private bookmark drops it on the next login.
 async function syncPrivateLists(){
-  if(!window.nostr||!myPub) return;
-  const n44=window.nostr.nip44, n04=window.nostr.nip04;
+  const S=signer();
+  if(!S||!myPub) return;
+  const n44=S.nip44, n04=S.nip04;
   if(!(n44&&n44.decrypt)&&!(n04&&n04.decrypt)) return; // signer can't decrypt; leave the set untouched
   let lists; try{ lists=await (await fetch('/api/lists')).json(); }catch(e){ return; }
   if(!Array.isArray(lists)) return;
@@ -764,28 +791,102 @@ function applyWotVisibility(on){
 }
 async function boot(){
   let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
+  // A remote signer this browser connected for this account comes back on
+  // reload; one saved for another account is dropped.
+  if(window.toriiNip46 && s.role!=='none'){
+    const saved=toriiNip46.savedUser();
+    if(saved&&saved===s.pubkey) window.toriiSigner=toriiNip46.restore();
+    else if(saved) toriiNip46.forget();
+  }
   applyIdentity(s.role, s.pubkey);
   if(s.role==='none'){ showLogin(s.setup); return; }
   applyWotVisibility(s.wot);
   if(s.wot) $('trust-status').textContent='Your web of trust: '+(s.wotSize?fmt(s.wotSize)+' accounts.':'loading…');
   startDashboard(); loadProfile(); syncPrivateLists();
 }
+// The signer the dashboard signs and decrypts with: the remote signer if one
+// is connected, else the NIP-07 extension.
+function signer(){ return window.toriiSigner||window.nostr||null; }
+// Sign the NIP-98 login request with S and start the dashboard. Throws with
+// the server's reason when it refuses.
+async function loginWith(S){
+  const url=location.origin+'/api/login';
+  const evt={kind:27235,created_at:Math.floor(Date.now()/1000),tags:[['u',url],['method','POST']],content:''};
+  const signed=await S.signEvent(evt);
+  const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+  if(!r.ok){ const e=new Error((await r.text())||'sign-in rejected'); e.server=true; throw e; }
+  const j=await r.json();
+  applyIdentity(j.role, j.pubkey); applyWotVisibility(j.wot); startDashboard(); loadProfile(); syncPrivateLists();
+}
 async function signIn(){
   const msg=$('loginmsg'); msg.textContent='';
-  if(!window.nostr){ msg.textContent='No NIP-07 extension found. Install nos2x or Alby, or open this on the host with your extension.'; return; }
+  if(!window.nostr){ msg.textContent='No NIP-07 extension found. Install nos2x or Alby, or use a remote signer below.'; return; }
   $('signin').disabled=true;
-  try{
-    const url=location.origin+'/api/login';
-    const evt={kind:27235,created_at:Math.floor(Date.now()/1000),tags:[['u',url],['method','POST']],content:''};
-    const signed=await window.nostr.signEvent(evt);
-    const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
-    if(!r.ok){ msg.textContent=(await r.text())||'sign-in rejected'; $('signin').disabled=false; return; }
-    const j=await r.json();
-    applyIdentity(j.role, j.pubkey); applyWotVisibility(j.wot); startDashboard(); loadProfile(); syncPrivateLists();
-  }catch(e){ msg.textContent='Sign-in cancelled or failed.'; }
+  n46Stop(); n46Drop();
+  try{ await loginWith(window.nostr); }
+  catch(e){ msg.textContent=e.server?e.message:'Sign-in cancelled or failed.'; }
   $('signin').disabled=false;
 }
-async function signOut(){ try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+// ---- NIP-46 remote signers ----
+let n46conn=null; // a nostrconnect:// handshake waiting for a signer
+function n46Msg(t){ $('loginmsg').textContent=t; }
+function n46Stop(){ if(n46conn){ const c=n46conn; n46conn=null; c.cancel(); } }
+function n46Drop(){
+  if(window.toriiSigner){ window.toriiSigner.close(); window.toriiSigner=null; }
+  if(window.toriiNip46) toriiNip46.forget();
+}
+// A signer that wants approval on its own web page sends a URL for it.
+function n46Auth(url){
+  const msg=$('loginmsg'); msg.textContent='';
+  if(!/^https:\/\//i.test(url)){ msg.textContent='Approve the sign-in in your signer.'; return; }
+  const a=document.createElement('a'); a.href=url; a.target='_blank'; a.rel='noopener noreferrer';
+  a.textContent='Approve this sign-in with your signer';
+  msg.appendChild(a);
+  try{ window.open(url,'_blank','noopener,noreferrer'); }catch(e){}
+}
+async function n46Done(S){
+  n46Msg('Signer connected. Signing in…');
+  window.toriiSigner=S;
+  try{ await loginWith(S); n46Msg(''); }
+  catch(e){ n46Drop(); n46Msg(e.message||'Sign-in failed.'); }
+}
+async function n46Scan(){
+  n46Stop(); n46Msg('');
+  $('n46pastepane').hidden=true; $('n46scanpane').hidden=false;
+  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], url:location.origin, onAuthUrl:n46Auth}); }catch(e){ n46Msg(e.message); return; }
+  n46conn=c;
+  $('n46link').href=c.uri; $('n46qrlink').href=c.uri; $('n46qr').removeAttribute('src');
+  try{ const svg=await (await fetch('/api/qr',{method:'POST',body:c.uri})).text(); $('n46qr').src='data:image/svg+xml;base64,'+btoa(svg); }catch(e){}
+  n46Msg('Scan the code with your signer and approve. Waiting…');
+  let S; try{ S=await c.ready; }catch(e){ if(n46conn===c){ n46conn=null; n46Msg(e.message); } return; }
+  if(n46conn!==c){ S.close(); return; }
+  n46conn=null; $('n46scanpane').hidden=true;
+  await n46Done(S);
+}
+async function n46Connect(){
+  n46Stop();
+  const uri=$('n46uri').value.trim(); if(!uri) return;
+  $('n46go').disabled=true; n46Msg('Connecting to your signer. Approve it there if it asks…');
+  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth})); }
+  catch(e){ n46Msg(e.message||'Could not connect to the signer.'); }
+  $('n46go').disabled=false;
+}
+async function n46Again(){
+  const S=toriiNip46.restore(); if(!S){ $('n46again').hidden=true; return; }
+  $('n46again').disabled=true;
+  await n46Done(S);
+  $('n46again').disabled=false;
+}
+if(window.toriiNip46){
+  $('n46scan').onclick=n46Scan;
+  $('n46paste').onclick=()=>{ n46Stop(); n46Msg(''); $('n46scanpane').hidden=true; $('n46pastepane').hidden=false; $('n46uri').focus(); };
+  $('n46go').onclick=n46Connect;
+  $('n46uri').onkeydown=e=>{ if(e.key==='Enter') n46Connect(); };
+  $('n46relay').onchange=n46Scan;
+  $('n46copy').onclick=async()=>{ if(!n46conn) return; try{ await navigator.clipboard.writeText(n46conn.uri); n46Msg('Link copied. Paste it into your signer.'); }catch(e){ n46Msg('Copy failed; use the button to open it instead.'); } };
+  $('n46again').onclick=n46Again;
+} else { $('n46').hidden=true; }
+async function signOut(){ n46Stop(); n46Drop(); try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
 $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
@@ -891,14 +992,14 @@ $('addrelaybtn').onclick=()=>{
 $('relaylist').addEventListener('click',e=>{ const rm=e.target.closest('.rrm'); if(rm)rm.closest('.relayrow').remove(); });
 $('relaysave').onclick=async()=>{
   const note=$('relaynote');
-  if(!window.nostr){ note.textContent='Need a NIP-07 extension to sign.'; note.style.color='var(--shu-ink)'; return; }
+  if(!signer()){ note.textContent='Sign in with an extension or remote signer to sign this.'; note.style.color='var(--shu-ink)'; return; }
   const tags=[...document.querySelectorAll('#relaylist .relayrow')].map(row=>{
     const url=row.dataset.url, read=row.querySelector('.rread').checked, write=row.querySelector('.rwrite').checked;
     if(read&&write)return['r',url]; if(read)return['r',url,'read']; if(write)return['r',url,'write']; return null;
   }).filter(Boolean);
   note.textContent='Signing…'; note.style.color='var(--dim)';
   try{
-    const signed=await window.nostr.signEvent({kind:10002,created_at:Math.floor(Date.now()/1000),tags,content:''});
+    const signed=await signer().signEvent({kind:10002,created_at:Math.floor(Date.now()/1000),tags,content:''});
     const r=await fetch('/api/relays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
     if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''}`; note.style.color='var(--jade)'; }
     else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
@@ -913,11 +1014,11 @@ $('adddmrelaybtn').onclick=()=>{
 $('dmrelaylist').addEventListener('click',e=>{ const rm=e.target.closest('.rrm'); if(rm)rm.closest('.relayrow').remove(); });
 $('dmrelaysave').onclick=async()=>{
   const note=$('dmrelaynote');
-  if(!window.nostr){ note.textContent='Need a NIP-07 extension to sign.'; note.style.color='var(--shu-ink)'; return; }
+  if(!signer()){ note.textContent='Sign in with an extension or remote signer to sign this.'; note.style.color='var(--shu-ink)'; return; }
   const tags=[...document.querySelectorAll('#dmrelaylist .relayrow')].map(row=>['relay',row.dataset.url]);
   note.textContent='Signing…'; note.style.color='var(--dim)';
   try{
-    const signed=await window.nostr.signEvent({kind:10050,created_at:Math.floor(Date.now()/1000),tags,content:''});
+    const signed=await signer().signEvent({kind:10050,created_at:Math.floor(Date.now()/1000),tags,content:''});
     const r=await fetch('/api/dmrelays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
     if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''} · applied now`; note.style.color='var(--jade)'; }
     else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
@@ -977,9 +1078,9 @@ function evCard(m,view){
 }
 function evNote(view,msg){ const el=$(view+'-count'); if(el){ el.textContent=msg; el.style.color='var(--shu-ink)'; setTimeout(()=>{el.style.color='';},3500); } }
 async function deleteEvent(id){
-  if(!window.nostr){ evNote('outbox','a NIP-07 signer is required to delete'); return; }
+  if(!signer()){ evNote('outbox','a signer is required to delete'); return; }
   if(!confirm('Delete this event? A signed NIP-09 deletion will be published to your write relays.')) return;
-  let signed; try{ signed=await window.nostr.signEvent({kind:5,created_at:Math.floor(Date.now()/1000),tags:[['e',id]],content:''}); }catch(e){ return; }
+  let signed; try{ signed=await signer().signEvent({kind:5,created_at:Math.floor(Date.now()/1000),tags:[['e',id]],content:''}); }catch(e){ return; }
   try{ const r=await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ evNote('outbox','delete failed'); return; } }catch(e){ evNote('outbox','delete failed'); return; }
   evFetch('outbox',false);
 }
@@ -1056,13 +1157,13 @@ async function loadSuggestions(){
 // Keyless follow: append the account to your kind:3, sign with your NIP-07 signer,
 // and let torii publish it to your write relays. torii never holds your key.
 async function followAccount(pk,btn){
-  if(!window.nostr||!window.nostr.signEvent){ $('trust-note').textContent='a NIP-07 signer is needed to follow'; return; }
+  if(!signer()||!signer().signEvent){ $('trust-note').textContent='a signer is needed to follow'; return; }
   btn.disabled=true;
   let cur; try{ cur=await (await fetch('/api/follows')).json(); }catch(e){ cur={tags:[],content:''}; }
   const tags=Array.isArray(cur.tags)?cur.tags.slice():[];
   if(!tags.some(t=>t[0]==='p'&&t[1]===pk)) tags.push(['p',pk]);
   const ev={kind:3,created_at:Math.floor(Date.now()/1000),tags,content:cur.content||'',pubkey:myPub};
-  let signed; try{ signed=await window.nostr.signEvent(ev); }catch(e){ btn.disabled=false; return; }
+  let signed; try{ signed=await signer().signEvent(ev); }catch(e){ btn.disabled=false; return; }
   try{ const r=await fetch('/api/follows',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ $('trust-note').textContent='follow failed'; btn.disabled=false; return; } }catch(e){ btn.disabled=false; return; }
   const row=btn.closest('.srow'); if(row) row.remove();
 }

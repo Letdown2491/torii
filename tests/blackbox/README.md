@@ -12,7 +12,7 @@ TORII_BIN=/path/to/torii cargo test
 cargo test --test isolation        # one area
 ```
 
-Building torii and the suite both need a C compiler (LMDB, aws-lc and secp256k1). On a host without one, `run.sh` builds torii and runs the suite inside a container that has one, using your own rustup toolchain and cargo cache:
+Building torii and the suite both need a C compiler (LMDB, aws-lc and secp256k1), and the dashboard signer's tests need Node 22 or later. On a host without them, `run.sh` builds torii and runs the suite inside the `node` image, which has both, using your own rustup toolchain and cargo cache:
 
 ```sh
 tests/blackbox/run.sh                      # build torii, run everything
@@ -50,6 +50,7 @@ CI runs the whole suite on every push and pull request.
 | `negentropy.rs` | A NIP-77 reconcile fetches an event the live feed missed, the relay table shows which relays can do NIP-77, and one that can't is asked once and then left alone |
 | `hydrate.rs` | Notes a follow's reply, quote, repost or `nostr:` link points at, and notes a member bookmarks publicly or privately, are fetched from their hints and readable by id; saved private bookmarks are fetched at startup. The author's profile too |
 | `threads.rs` | Replies under a member's note become readable to that member alone and survive a restart; a mention brings its own replies but not a thread it merely claims; comments on a member's article are fetched by address, readable to the author only, and kept past retention |
+| `signer.rs` | Signing in to the dashboard through a NIP-46 remote signer, with a pasted `bunker://` URI or a scanned `nostrconnect://` one: the page's served signer script runs in Node against a fake bunker, signs in as the member, decrypts through it, survives a reload, refuses a wrong secret and ignores an impostor's answer. Also the QR endpoint. Needs Node 22 or later; `js/` holds the Node side and NIP-44's test vectors, which run too |
 
 ## Writing tests
 

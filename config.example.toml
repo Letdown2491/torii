@@ -100,9 +100,9 @@ socks5 = "127.0.0.1:9050"
 [discovery]
 # "Phone book" relays consulted only to look up each author's kind:0/3/10002
 # (profile, follows, write relays). Feed events are then ingested from each
-# author's own write relays, not from these. Empty = use the SDK's defaults
-# (purplepag.es, relay.damus.io, relay.primal.net, ...).
-# relays = ["wss://purplepag.es", "wss://relay.damus.io"]
+# author's own write relays, not from these. Empty = use torii's defaults
+# (purplepag.es, nos.lol, relay.primal.net).
+# relays = ["wss://purplepag.es", "wss://nos.lol"]
 
 [ingest]
 # Event kinds to aggregate. Empty = the "content feed" default set (profiles,

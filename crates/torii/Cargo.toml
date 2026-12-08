@@ -12,6 +12,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 futures-util = "0.3"
 hex = "0.4"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 negentropy = "0.5"
 nostr.workspace = true
 rand.workspace = true
