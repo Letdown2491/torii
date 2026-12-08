@@ -34,7 +34,11 @@ const MAX_RELAYS: usize = 8;
 const E_CHUNK: usize = 50;
 const WORKERS: usize = 2;
 const QUEUE: usize = 256;
+/// One fetch from the member's relays.
 const TIMEOUT: Duration = Duration::from_secs(25);
+/// One whole job: the relay lookup and every round's fetches. What a job
+/// finds is granted as it goes, so running out of time loses nothing found.
+const JOB_TIMEOUT: Duration = Duration::from_secs(180);
 const FLUSH: Duration = Duration::from_secs(10);
 /// Addressable kinds that carry comment threads: articles, wiki pages,
 /// classifieds, videos.
@@ -91,10 +95,7 @@ impl Threads {
             }
             ancestors.extend(parent(ev));
         }
-        if !state
-            .hydrator
-            .first_time(&format!("thread:{member}:{root}"))
-        {
+        if !state.hydrator.first_time(&thread_key(member, root)) {
             return;
         }
         let _ = self.tx.try_send(Job::Thread {
@@ -116,6 +117,11 @@ impl Threads {
             }
         }
     }
+}
+
+/// The key that marks a thread as fetched for a member.
+fn thread_key(member: PublicKey, root: EventId) -> String {
+    format!("thread:{member}:{root}")
 }
 
 /// Event-id tags named `name`, as slices.
@@ -166,7 +172,18 @@ pub fn start(state: Arc<AppState>) {
                 let Some(job) = rx.lock().await.recv().await else {
                     return;
                 };
-                let _ = tokio::time::timeout(TIMEOUT, run(&state, job)).await;
+                let retry = match &job {
+                    Job::Thread { member, root, .. } => Some(thread_key(*member, *root)),
+                    Job::Comments { .. } => None,
+                };
+                if tokio::time::timeout(JOB_TIMEOUT, run(&state, job))
+                    .await
+                    .is_err()
+                    && let Some(key) = retry
+                {
+                    // Unfinished: the next note in this thread tries again.
+                    state.hydrator.forget(&key);
+                }
             }
         });
     }
@@ -223,8 +240,8 @@ async fn fetch_thread(
 ) {
     let mut known: HashSet<EventId> = HashSet::from([root]);
     let mut frontier = vec![root];
-    let mut allow = ancestors;
     let view = state.view.clone();
+    view.allow_thread(member, &ancestors);
     for _ in 0..MAX_ROUNDS {
         if frontier.is_empty() || known.len() >= MAX_EVENTS {
             break;
@@ -234,21 +251,26 @@ async fn fetch_thread(
             let f = Filter::new()
                 .kinds([Kind::TextNote, Kind::Comment])
                 .events(chunk.to_vec());
+            let mut found = Vec::new();
             for ev in pool::fetch_many(relays, &f, TIMEOUT).await {
                 if !known.insert(ev.id) {
                     continue;
                 }
                 tokio::task::block_in_place(|| view.ingest(&ev));
-                allow.push(ev.id);
-                next.push(ev.id);
+                found.push(ev.id);
                 if known.len() >= MAX_EVENTS {
-                    break 'chunks;
+                    break;
                 }
+            }
+            // Granted chunk by chunk, so a job cut short keeps what it found.
+            view.allow_thread(member, &found);
+            next.extend(found);
+            if known.len() >= MAX_EVENTS {
+                break 'chunks;
             }
         }
         frontier = next;
     }
-    view.allow_thread(member, &allow);
 }
 
 /// The comments on one of a member's articles, under either tag spelling.
@@ -281,9 +303,11 @@ async fn fetch_comments(state: &AppState, member: PublicKey, coord: &str, relays
             tokio::task::block_in_place(|| view.ingest(&ev));
             ids.push(ev.id);
         }
+        // Granted after each query, so a job cut short keeps what it found.
+        view.allow_thread(member, &ids);
+        state.personal.protect_comments(coord, &ids);
+        ids.clear();
     }
-    view.allow_thread(member, &ids);
-    state.personal.protect_comments(coord, &ids);
 }
 
 fn cites(ev: &Event, coord: &str) -> bool {

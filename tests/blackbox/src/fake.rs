@@ -35,6 +35,8 @@ struct State {
     negentropy: bool,
     /// NEG-OPEN requests received.
     neg_opens: usize,
+    /// Send stored matches but never EOSE, like a relay that hangs.
+    no_eose: bool,
 }
 
 pub struct FakeRelay {
@@ -119,6 +121,12 @@ impl FakeRelay {
         self.state.lock().unwrap().neg_opens
     }
 
+    /// Stop (or resume) sending EOSE: matches still arrive, but the relay
+    /// never says it's done, so a client waits out its timeout.
+    pub fn withhold_eose(&self, on: bool) {
+        self.state.lock().unwrap().no_eose = on;
+    }
+
     pub fn reqs(&self) -> Vec<Value> {
         self.state.lock().unwrap().reqs.clone()
     }
@@ -160,10 +168,10 @@ where
                     Some("REQ") => {
                         let sub = v[1].as_str().unwrap_or("").to_string();
                         let filters: Vec<Value> = v.as_array().map(|a| a[2..].to_vec()).unwrap_or_default();
-                        let st = {
+                        let (st, no_eose) = {
                             let mut st = state.lock().unwrap();
                             st.reqs.extend(filters.iter().cloned());
-                            st.events.clone()
+                            (st.events.clone(), st.no_eose)
                         };
                         for f in &filters {
                             let mut hits: Vec<&Value> = st.iter().filter(|e| matches(f, e)).collect();
@@ -175,7 +183,9 @@ where
                                 out.push(json!(["EVENT", sub, e]));
                             }
                         }
-                        out.push(json!(["EOSE", sub]));
+                        if !no_eose {
+                            out.push(json!(["EOSE", sub]));
+                        }
                         subs.insert(sub, filters);
                     }
                     Some("CLOSE") => {

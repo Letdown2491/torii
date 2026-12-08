@@ -140,3 +140,26 @@ async fn comments_on_a_members_article_are_fetched_and_kept() {
     let got = ca.query(json!({"ids": [oid.clone()]})).await;
     assert!(has_id(&got, &oid), "an old comment on A's article was pruned");
 }
+
+/// A relay that sends its matches but never EOSE makes every fetch wait out
+/// its timeout. What it sent is still granted: before, the job's own timeout
+/// fired first and the member got nothing, for good.
+#[tokio::test]
+async fn a_relay_that_never_finishes_still_yields_the_thread() {
+    let w = world().await;
+    let t = Keys::generate();
+    let note = event(&w.a, 1, "slow relays?", &[]);
+    let answer = reply(&t, &note, None, "very");
+    w.aw.seed(&note);
+    w.ar.seed(&answer);
+    w.ar.withhold_eose(true);
+
+    let cfg = ToriiConfig::members(&[&w.a, &w.b]).discovery(&[&w.disc.url]).thread_completion(true);
+    let torii = Torii::start(cfg).await;
+    let id = answer.id.to_hex();
+    let mut ca = torii.authed(&w.a).await;
+    ca.query_until(json!({"kinds": [1], "#e": [note.id.to_hex()]}), Duration::from_secs(150), "the reply from a relay that never sends EOSE", |got| {
+        has_id(got, &id)
+    })
+    .await;
+}

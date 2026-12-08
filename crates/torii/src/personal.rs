@@ -62,6 +62,9 @@ const COMMENTS: &str = "protectedcomments.json";
 pub const THREADS: &str = "threads.json";
 /// Articles whose comments are kept, in all.
 const MAX_PROTECTED_COORDS: usize = 2000;
+/// Comments kept per article. A sweep fetches at most 300 at a time, and
+/// merges them in, so this bounds what years of sweeps can add up to.
+const MAX_COMMENTS_PER_COORD: usize = 5000;
 
 impl Personal {
     pub fn load(dir: &Path) -> Self {
@@ -141,13 +144,22 @@ impl Personal {
             );
             return;
         }
+        // Merged, never replaced: a sweep that reaches no relay, or only
+        // some, finds less than is kept, and that mustn't unprotect the rest.
+        // Coordinates go only when their article does (`forget_articles`).
         if ids.is_empty() {
-            c.remove(coord);
-        } else {
-            c.insert(
-                coord.to_string(),
-                ids.iter().map(|i| (i.to_hex(), true)).collect(),
-            );
+            return;
+        }
+        let kept = c.entry(coord.to_string()).or_default();
+        let before = kept.len();
+        for id in ids {
+            if kept.len() >= MAX_COMMENTS_PER_COORD {
+                break;
+            }
+            kept.insert(id.to_hex(), true);
+        }
+        if kept.len() == before {
+            return;
         }
         self.comments_dirty
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -300,5 +312,31 @@ pub fn save_atomic(path: &Path, bytes: &[u8]) {
     if let Err(e) = write() {
         let _ = std::fs::remove_file(&tmp);
         eprintln!("state: cannot write {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+
+    #[test]
+    fn a_sweep_that_finds_nothing_keeps_the_protection() {
+        let dir = std::env::temp_dir().join(format!("torii-personal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Personal::load(&dir);
+        let coord = "30023:aa:article";
+        let (a, b) = (
+            EventId::from_byte_array([0; 32]),
+            EventId::from_byte_array([1; 32]),
+        );
+        p.protect_comments(coord, &[a]);
+        // Relays down: nothing found.
+        p.protect_comments(coord, &[]);
+        // One relay only: part of what is kept.
+        p.protect_comments(coord, &[b]);
+        let kept = p.protected_ids();
+        assert!(kept.contains(&a) && kept.contains(&b), "{kept:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
