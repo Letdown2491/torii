@@ -256,7 +256,7 @@ fn default_limit() -> usize {
 }
 
 fn default_map_size_gb() -> usize {
-    10
+    16
 }
 
 impl Config {
@@ -349,6 +349,31 @@ impl Config {
     /// Bytes `[retention] global_max_gb` allows; 0 means no cap.
     pub fn global_max_bytes(&self) -> u64 {
         self.retention.global_max_gb << 30
+    }
+
+    /// Where retention starts pruning by size: `global_max_gb`, but never
+    /// past 90% of the store's map. Used pages can't exceed the map, and once
+    /// they reach it every write fails, deletes included, so the cap has to
+    /// act with room to spare.
+    /// `map` is the size the store was opened with (a changed map_size_gb
+    /// takes a restart).
+    pub fn prune_above_bytes(&self, map: u64) -> u64 {
+        let room = map / 10 * 9;
+        match self.global_max_bytes() {
+            0 => room,
+            cap => cap.min(room),
+        }
+    }
+
+    /// A note when `global_max_gb` is past the map, so the map decides.
+    pub fn cap_warning(&self) -> Option<String> {
+        let cap = self.retention.global_max_gb;
+        (cap as u128 > self.map_size_gb as u128).then(|| {
+            format!(
+                "NOTE: [retention] global_max_gb ({cap}) is larger than map_size_gb ({}), so the store would fill before the cap; torii prunes at 90% of the map instead. Raise map_size_gb to use the whole cap.",
+                self.map_size_gb
+            )
+        })
     }
 
     /// The longest retention window: backfill goes no deeper.

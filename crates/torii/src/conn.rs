@@ -402,6 +402,14 @@ fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
             vec![json!(["OK", id, true, why])]
         }
         Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],
+        Saved::Failed(e) if e.is_full() => {
+            vec![json!([
+                "OK",
+                ev.id,
+                false,
+                "error: the relay's storage is full"
+            ])]
+        }
         Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")])],
     }
 }

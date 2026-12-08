@@ -484,3 +484,36 @@ fn concurrent_saves_share_commits_and_each_get_their_own_answer() {
     let want: BTreeSet<EventId> = evs.iter().map(|e| e.id).collect();
     assert_eq!(all.iter().map(|e| e.id).collect::<BTreeSet<_>>(), want);
 }
+
+#[test]
+fn a_full_store_says_so_and_recovers_with_a_larger_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 20).unwrap();
+    let keys = Keys::generate();
+    let mut saved = Vec::new();
+    let err = loop {
+        let ev = EventBuilder::new(Kind::TextNote, "x".repeat(2000))
+            .custom_created_at(Timestamp::from(1_700_000_000 + saved.len() as u64))
+            .finalize(&keys)
+            .unwrap();
+        match store.save(&ev) {
+            Ok(_) => saved.push(ev.id),
+            Err(e) => break e,
+        }
+        assert!(saved.len() < 10_000, "a 1 MB store never filled");
+    };
+    assert!(err.is_full(), "expected MDB_MAP_FULL, got {err}");
+    // In a full LMDB even a delete fails (it writes new pages first): this
+    // is why torii prunes at 90% of the map and stops fetching at 95%. The
+    // way out once it happens is a larger map_size_gb and a restart.
+    store.close();
+    let store = Store::open(dir.path(), 4 << 20).unwrap();
+    assert_eq!(
+        store.delete(&saved[..saved.len() / 2]).unwrap(),
+        saved.len() / 2
+    );
+    let ev = EventBuilder::new(Kind::TextNote, "after")
+        .finalize(&keys)
+        .unwrap();
+    assert!(matches!(store.save(&ev), Ok(Saved::Stored { .. })));
+}

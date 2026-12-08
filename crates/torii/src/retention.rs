@@ -2,7 +2,8 @@
 //! except members' own events and the events members' bookmark, pin and
 //! curation lists point at. Replaceable and addressable kinds are kept (one
 //! version each), and so is anything outside the windows, DMs among them.
-//! A global size cap prunes deeper when the live data outgrows it, and
+//! A global size cap, never past 90% of the store's map, prunes deeper when
+//! the live data outgrows it, down to fetched events of any age, and
 //! compaction gives freed pages back to the disk.
 //!
 //! Each pass walks a kind's whole tail below the cutoff through the kind
@@ -38,22 +39,40 @@ const COMPACT_FLOOR: u64 = 256 << 20;
 /// Compact once at least this share of the file is free pages.
 const COMPACT_FREE: f64 = 0.5;
 const DAY: u64 = 86_400;
+/// How often to check the store's size between passes.
+const SIZE_CHECK: Duration = Duration::from_secs(5);
 
-/// Prune at startup, then every `gc_interval_minutes`.
+/// Prune at startup, then every `gc_interval_minutes`, and as soon as the
+/// store passes its size cap. Every few seconds the store is measured, which
+/// also stops or resumes storing fetched events near the map's end.
 pub async fn run(state: Arc<AppState>) {
     loop {
         let s = state.clone();
         let cfg = Config::load(&state.config_path).unwrap_or_else(|_| state.cfg.clone());
         let every = Duration::from_secs(cfg.retention.gc_interval_minutes * 60);
+        let limit = cfg.prune_above_bytes(state.view.map_bytes());
         let protected = s.personal.protected_ids();
         match tokio::task::spawn_blocking(move || pass(&s.view, &cfg, &protected)).await {
             Ok(Ok(n)) if n > 0 => eprintln!("gc: pruned {n} aged-out events"),
             Ok(Err(e)) => eprintln!("gc: pass failed: {e}"),
             _ => {}
         }
-        tokio::select! {
-            _ = tokio::time::sleep(every) => {}
-            _ = state.wake.gc.notified() => {}
+        // A pass that couldn't get under the cap isn't retried by size: the
+        // next one comes on schedule, or when something wakes it.
+        let mut by_size = state.view.check_size().is_ok_and(|used| used <= limit);
+        let due = tokio::time::Instant::now() + every;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(due) => break,
+                _ = state.wake.gc.notified() => break,
+                _ = tokio::time::sleep(SIZE_CHECK) => {
+                    let over = state.view.check_size().is_ok_and(|used| used > limit);
+                    if over && by_size {
+                        break;
+                    }
+                    by_size |= !over;
+                }
+            }
         }
     }
 }
@@ -79,6 +98,21 @@ pub async fn compact_loop(state: Arc<AppState>) {
 /// `protected` holds ids from members' private lists, which only the
 /// dashboard can read.
 pub fn pass(view: &View, cfg: &Config, protected: &HashSet<EventId>) -> torii_store::Result<usize> {
+    pass_under(
+        view,
+        cfg,
+        protected,
+        cfg.prune_above_bytes(view.map_bytes()),
+    )
+}
+
+/// [`pass`], pruning by size above `limit` bytes.
+fn pass_under(
+    view: &View,
+    cfg: &Config,
+    protected: &HashSet<EventId>,
+    limit: u64,
+) -> torii_store::Result<usize> {
     let members = cfg.member_keys();
     let exempt: HashSet<PublicKey> = members.iter().copied().collect();
     let (mut listed, capped) = view.listed_ids(&members, &CONTENT_LIST_KINDS, LIST_SCAN_CAP)?;
@@ -96,18 +130,29 @@ pub fn pass(view: &View, cfg: &Config, protected: &HashSet<EventId>) -> torii_st
         deleted += prune(view, Kind::from(*kind), cutoff, &exempt, &listed)?;
     }
 
-    // The size cap: if the live data is still over it, prune every windowed
-    // kind back to half the longest window (at least a day).
-    let cap = cfg.global_max_bytes();
-    if cap > 0 && view.used_bytes()? > cap {
-        let half = (cfg.max_retention_days() / 2).max(1);
+    // The size cap: while the live data is over it, prune every windowed
+    // kind deeper, halving the window each round down to nothing, so events
+    // fetched for members go whatever their age.
+    if view.used_bytes()? > limit {
         eprintln!(
-            "gc: WARNING live data is over the {} GB cap; pruning everything older than {half} days except members' own and listed events",
-            cfg.retention.global_max_gb
+            "gc: WARNING the store is over its {} MB size cap; pruning fetched events, oldest first, except members' own and listed ones",
+            limit >> 20
         );
-        let cutoff = Timestamp::from(now.saturating_sub(half * DAY));
-        for kind in windows.keys() {
-            deleted += prune(view, Kind::from(*kind), cutoff, &exempt, &listed)?;
+        let mut days = cfg.max_retention_days() / 2;
+        loop {
+            let cutoff = Timestamp::from(now.saturating_sub(days * DAY));
+            for kind in windows.keys() {
+                deleted += prune(view, Kind::from(*kind), cutoff, &exempt, &listed)?;
+            }
+            if days == 0 || view.used_bytes()? <= limit {
+                break;
+            }
+            days /= 2;
+        }
+        if view.used_bytes()? > limit {
+            eprintln!(
+                "gc: WARNING the store is still over its size cap: what's left is members' own events, the events they list, and kinds that never age out. Raise map_size_gb or global_max_gb."
+            );
         }
     }
     Ok(deleted)
@@ -203,6 +248,102 @@ mod tests {
         assert!(kept(recent.id));
         assert!(kept(own.id), "a member's own note was pruned");
         assert!(kept(private.id), "a privately bookmarked note was pruned");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn over_the_cap_fetched_events_go_whatever_their_age() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (member, stranger) = (Keys::generate(), Keys::generate());
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[[members]]\npubkey = \"{}\"\n\n[[retention.tiers]]\ndays = 30\nkinds = [1]\n",
+                member.public_key().to_hex()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        let store = torii_store::Store::open(&dir.join("store"), 1 << 28).unwrap();
+        let view = View::new(store, Access::new(cfg.member_keys()), 500, false);
+        let now = Timestamp::now().as_secs();
+        let note = |k: &Keys, secs_ago: u64| {
+            EventBuilder::new(Kind::TextNote, "y".repeat(1500))
+                .custom_created_at(Timestamp::from(now - secs_ago))
+                .finalize(k)
+                .unwrap()
+        };
+        // All inside the 30-day window: age alone prunes nothing.
+        for i in 0..2000 {
+            assert!(view.ingest(&note(&stranger, 60 + i)));
+        }
+        let mine: Vec<Event> = (0..50).map(|i| note(&member, 30 + i)).collect();
+        for ev in &mine {
+            assert!(view.ingest(ev));
+        }
+        assert_eq!(pass(&view, &cfg, &HashSet::new()).unwrap(), 0);
+        let limit = view.used_bytes().unwrap() / 2;
+        let n = pass_under(&view, &cfg, &HashSet::new(), limit).unwrap();
+        assert!(n > 0);
+        assert!(view.used_bytes().unwrap() <= limit, "still over the cap");
+        let left = view
+            .retention_page(Kind::TextNote, Cursor::Until(Timestamp::now()), 5000)
+            .unwrap();
+        for ev in &mine {
+            assert!(
+                left.iter().any(|s| s.id == ev.id),
+                "a member's note was pruned"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cap_never_reaches_the_map() {
+        let mut cfg: Config = toml::from_str("").unwrap();
+        cfg.retention.global_max_gb = 10;
+        assert_eq!(cfg.prune_above_bytes(10 << 30), (10u64 << 30) / 10 * 9);
+        assert_eq!(cfg.prune_above_bytes(16 << 30), 10 << 30);
+        cfg.retention.global_max_gb = 0;
+        assert_eq!(cfg.prune_above_bytes(16 << 30), (16u64 << 30) / 10 * 9);
+        cfg.map_size_gb = 10;
+        cfg.retention.global_max_gb = 12;
+        assert!(cfg.cap_warning().is_some());
+        cfg.retention.global_max_gb = 10;
+        assert!(cfg.cap_warning().is_none());
+    }
+
+    #[test]
+    fn near_the_end_of_the_map_fetched_events_are_dropped() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = torii_store::Store::open(&dir.join("store"), 1 << 20).unwrap();
+        let view = View::new(store, Access::new([]), 500, false);
+        let k = Keys::generate();
+        let note = |i: u64| {
+            EventBuilder::new(Kind::TextNote, "z".repeat(2000))
+                .custom_created_at(Timestamp::from(1_700_000_000 + i))
+                .finalize(&k)
+                .unwrap()
+        };
+        let mut i = 0;
+        while view.check_size().unwrap()
+            <= (view.map_bytes() as f64 * crate::scope::FETCH_STOP) as u64
+        {
+            if !view.ingest(&note(i)) {
+                break;
+            }
+            i += 1;
+            assert!(i < 10_000);
+        }
+        assert!(
+            !view.ingest(&note(i + 1)),
+            "a fetched event was stored past the stop"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -88,6 +88,16 @@ function renderSpark(d){
   document.querySelectorAll('.spark').forEach(el=>el.innerHTML=svg);
 }
 // ---- overview pane ----
+// The store's size against its cap. Over 80% of the map it turns red: at the
+// map every save fails, so the owner should raise map_size_gb or the cap.
+function dbCell(d){
+  const tip='Disk space the event store uses. Retention prunes fetched events once the live data passes the size cap ('+bytes(d.capBytes)+'); members\' own events are never pruned. The store can never grow past map_size_gb ('+bytes(d.mapBytes)+').';
+  if(!d.mapBytes) return ['db size',bytes(d.dbBytes),false,tip];
+  const pct=Math.round(100*d.usedBytes/d.mapBytes);
+  const full=pct>=80;
+  const v=bytes(d.dbBytes)+` <small style="color:${full?'var(--shu-ink)':'var(--dim)'};font-weight:${full?600:400}">· ${pct}% of map</small>`;
+  return ['db size',v,false,tip+(full?' It is nearly full: raise map_size_gb, or lower the cap so retention prunes sooner.':'')];
+}
 function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'-';
@@ -98,7 +108,7 @@ function renderOverview(d){
     : [['events stored',fmt(d.stored),true,"Every event torii holds: members' feeds and inboxes, their own archives, and DMs."],['authors',fmt(d.authors),false,'How many different people have events stored here, mostly the accounts members follow.'],
        ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,"The share of relays torii reads members' follows from that have sent anything since torii connected. Quiet relays often just carry people who rarely post."],
        ['negentropy',neg,false,'Relays that support NIP-77 sync, out of those checked so far. With them, torii can fetch exactly the events it is missing instead of downloading everything again.'],
-       ['db size',bytes(d.dbBytes),false,'Disk space the event store uses.']];
+       dbCell(d)];
   $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl"${t?` data-tip="${esc(t)}" tabindex="0"`:''}>${l}</div></div>`).join('');
   const rows=[['local','ws://'+location.host]];
   if(d.onion) rows.push(['onion','ws://'+d.onion]);

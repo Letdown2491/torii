@@ -192,6 +192,9 @@ fn warn_about(cfg: &Config) {
             cfg.listen_addr
         );
     }
+    if let Some(note) = cfg.cap_warning() {
+        eprintln!("{note}");
+    }
     if cfg.member_keys().is_empty() {
         eprintln!(
             "WARNING: no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."

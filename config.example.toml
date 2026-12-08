@@ -42,8 +42,10 @@ max_conns_per_ip = 32
 max_query_limit = 500
 
 # LMDB maximum map size in GiB. Must be larger than the data will ever grow;
-# LMDB pre-reserves address space, not disk, so being generous is cheap.
-map_size_gb = 10
+# LMDB pre-reserves address space, not disk, so being generous is cheap. Once
+# the store reaches it every write fails, so retention prunes at 90% of it
+# even when global_max_gb is higher.
+map_size_gb = 16
 
 [relay_info]
 name = "torii"
@@ -69,9 +71,10 @@ contact = ""
 # are one-per-coordinate and always kept.
 default_days = 90          # fallback window for regular kinds not in a tier
 gc_interval_minutes = 60
-# global_max_gb is a best-effort backstop. LMDB does not return freed space to the
-# OS, so this bounds the high-water mark (prevents further growth) rather than
-# shrinking the file. Set 0 to disable.
+# global_max_gb is the size cap. Over it, retention prunes events fetched for
+# members, oldest first and whatever their age, until the store is back under
+# it; members' own events and the ones they bookmark are never pruned. 0 means
+# no cap of its own, but torii still prunes at 90% of map_size_gb.
 global_max_gb = 10
 
 # Regular kinds to never age-prune (pin permanently), regardless of their tier.

@@ -460,6 +460,13 @@ struct StatsResponse {
     stored: usize,
     #[serde(rename = "dbBytes")]
     db_bytes: u64,
+    /// Pages in use, and where retention starts pruning by size.
+    #[serde(rename = "usedBytes")]
+    used_bytes: u64,
+    #[serde(rename = "capBytes")]
+    cap_bytes: u64,
+    #[serde(rename = "mapBytes")]
+    map_bytes: u64,
     neg_capable: usize,
     neg_checked: usize,
     neg_gained: u64,
@@ -536,6 +543,9 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.authors = st.authors();
     out.stored = stored;
     out.db_bytes = view.file_bytes();
+    out.used_bytes = tokio::task::block_in_place(|| view.used_bytes()).unwrap_or(0);
+    out.map_bytes = view.map_bytes();
+    out.cap_bytes = cfg.prune_above_bytes(out.map_bytes);
     out.series = Some(st.series());
     out.kinds = Some(kinds);
     let t = d.app.profiler.totals();

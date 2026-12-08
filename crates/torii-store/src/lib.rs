@@ -69,6 +69,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Is this LMDB's MDB_MAP_FULL: the store has reached `map_size`?
+    pub fn is_full(&self) -> bool {
+        matches!(self, Error::Db(heed::Error::Mdb(heed::MdbError::MapFull)))
+    }
+}
+
 impl From<heed::Error> for Error {
     fn from(e: heed::Error) -> Self {
         Error::Db(e)
@@ -709,6 +716,11 @@ impl Store {
     /// reuse but never return to the OS.
     pub fn used_bytes(&self) -> Result<u64> {
         self.with(|i| i.used_bytes())
+    }
+
+    /// The most the store may grow to: the LMDB map size it was opened with.
+    pub fn map_bytes(&self) -> u64 {
+        self.map_size as u64
     }
 
     /// Size of the data file on disk.

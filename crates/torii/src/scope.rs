@@ -196,7 +196,15 @@ pub struct View {
     /// never changed in place, so a read takes one snapshot.
     threads: RwLock<HashMap<PublicKey, std::sync::Arc<HashSet<EventId>>>>,
     threads_dirty: std::sync::atomic::AtomicBool,
+    /// Set while the store is past [`FETCH_STOP`] of its map: fetched events
+    /// are dropped, so members' saves and retention's deletes (writes too,
+    /// in LMDB) keep the last of the room.
+    nearly_full: AtomicBool,
 }
+
+/// The share of the map past which fetched events are no longer stored.
+/// Retention starts pruning at 90%, before this.
+pub const FETCH_STOP: f64 = 0.95;
 
 /// Thread-context ids kept per member, as in Go torii.
 const MAX_THREAD_IDS_PER_MEMBER: usize = 50_000;
@@ -257,7 +265,29 @@ impl View {
             trust: RwLock::default(),
             threads: RwLock::default(),
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
+            nearly_full: AtomicBool::new(false),
         }
+    }
+
+    /// Measure the store against its map, and stop or resume storing
+    /// fetched events. Returns the bytes in use. Cheap: an env stat and a
+    /// walk of the few named databases.
+    pub fn check_size(&self) -> Result<u64> {
+        let used = self.store.used_bytes()?;
+        let stop = (self.store.map_bytes() as f64 * FETCH_STOP) as u64;
+        let was = self.nearly_full.swap(used > stop, Ordering::Relaxed);
+        if was != (used > stop) {
+            if used > stop {
+                eprintln!(
+                    "store: WARNING {} MB used of a {} MB map; not storing fetched events until retention frees room. Raise map_size_gb or lower global_max_gb.",
+                    used >> 20,
+                    self.store.map_bytes() >> 20
+                );
+            } else {
+                eprintln!("store: back under the map's limit; storing fetched events again");
+            }
+        }
+        Ok(used)
     }
 
     /// Load the overrides saved in Go torii's format.
@@ -890,7 +920,8 @@ impl View {
     /// Save an event fetched from another relay (already verified). True if
     /// it is new here, so live subscribers should get it.
     pub fn ingest(&self, ev: &Event) -> bool {
-        if ev.kind.is_ephemeral()
+        if self.nearly_full.load(Ordering::Relaxed)
+            || ev.kind.is_ephemeral()
             || torii_store::expired(ev, Timestamp::now().as_secs())
             || !self.worth_keeping(ev)
         {
@@ -899,6 +930,10 @@ impl View {
         match self.store_event(ev) {
             Ok(Saved::New) => true,
             Ok(_) => false,
+            Err(e) if e.is_full() => {
+                self.nearly_full.store(true, Ordering::Relaxed);
+                false
+            }
             Err(e) => {
                 eprintln!("store: saving {}: {e}", ev.id);
                 false
@@ -1279,6 +1314,11 @@ impl View {
 
     pub fn used_bytes(&self) -> Result<u64> {
         self.store.used_bytes()
+    }
+
+    /// The LMDB map size: saves fail once the used pages reach it.
+    pub fn map_bytes(&self) -> u64 {
+        self.store.map_bytes()
     }
 
     pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {
