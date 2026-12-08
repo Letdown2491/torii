@@ -1,0 +1,695 @@
+// The dashboard page's script. Served as /assets/app.js, after
+// /assets/signer.js (the NIP-46 client).
+const $=id=>document.getElementById(id);
+const fmt=n=>Number(n||0).toLocaleString();
+const bytes=b=>b<1048576?(b/1024).toFixed(0)+' KiB':b<1073741824?(b/1048576).toFixed(1)+' MiB':(b/1073741824).toFixed(2)+' GiB';
+const host=u=>(u||'').replace(/^wss?:\/\//,'');
+// center-truncate long strings (e.g. onion URLs): keep the head and the tail
+const midTrunc=(s,max)=>{ s=String(s||''); if(s.length<=max)return s; const keep=max-1,h=Math.ceil(keep/2); return s.slice(0,h)+'…'+s.slice(s.length-(keep-h)); };
+// Escape server-supplied strings (relay URLs, pubkeys) before they go into
+// innerHTML, relay URLs come from followed authors' kind:10002 and are untrusted.
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+let lastD=null,lastSync=0,sortKey='events',sortDir=-1,role='none',pollTimer=null;
+async function tick(){
+  let d; try{
+    const r=await fetch('/api/stats');
+    if(r.status===401){ showLogin(); return; }
+    if(!r.ok) return;
+    d=await r.json();
+  }catch(e){ return; }
+  lastD=d; lastSync=Date.now(); $('avatar').classList.remove('stale');
+  $('empty').hidden = d.members>0 || d.authors>0 || d.notes>0 || d.following>0;
+  $('tor-sep').hidden = !d.tor; $('tor-foot').hidden = !d.tor; // footer reflects real Tor state
+  renderOverview(d);
+  // Operational widgets (fleet, kinds, sparkline) are the owner's Sources tab;
+  // a scoped member payload carries none of that data, so skip them.
+  if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
+}
+function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
+$('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
+// A header dropdown: toggle on button click, close on any outside click.
+function makeDropdown(btnId,menuId){
+  const menu=$(menuId),btn=$(btnId);
+  const toggle=force=>{ const open=force===undefined?menu.hidden:force; menu.hidden=!open; btn.setAttribute('aria-expanded',open); };
+  btn.onclick=e=>{ e.stopPropagation(); toggle(); };
+  document.addEventListener('click',()=>{ if(!menu.hidden) toggle(false); });
+  return toggle;
+}
+// top-level tabs (Overview / Activity / Settings)
+function showTop(name){
+  document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
+  document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
+  if(name==='settings') showTab('relays');
+  if(name==='inbox') loadInbox();
+  if(name==='outbox') loadOutbox();
+  if(name==='trust') TABLOADERS.trust();
+}
+document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
+$('emptycta').onclick=()=>showTop('settings');
+// liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
+setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
+document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
+function renderSpark(d){
+  // Ingestion is bursty (quiet, then a spike when a generation resolves), so bars
+  // read more honestly than a line, and one tall bar looks intentional, not broken.
+  const s=d.series&&d.series.length?d.series:[0];
+  const mx=Math.max(1,...s),now=s[s.length-1]||0,peak=Math.max(0,...s);
+  document.querySelectorAll('.ingnow-v').forEach(el=>el.textContent=fmt(now));
+  document.querySelectorAll('.ingnow-peak').forEach(el=>el.textContent=fmt(peak));
+  const w=1000,h=100,pad=6,n=s.length,slot=(w-2*pad)/n,bw=Math.max(1,slot-3);
+  let bars='';
+  s.forEach((v,i)=>{
+    const bh=v>0?Math.max(2,(v/mx)*(h-2*pad)):0;
+    const x=pad+i*slot+(slot-bw)/2,y=h-pad-bh,cur=i===n-1;
+    if(bh>0)bars+=`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="var(--shu)" opacity="${cur?1:.5}"/>`;
+  });
+  const svg=`<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><line x1="${pad}" y1="${h-pad}" x2="${w-pad}" y2="${h-pad}" stroke="var(--hair)" stroke-width="1" vector-effect="non-scaling-stroke"/>${bars}</svg>`;
+  document.querySelectorAll('.spark').forEach(el=>el.innerHTML=svg);
+}
+// ---- overview pane ----
+function renderOverview(d){
+  // Members get their own scoped numbers; the owner gets the relay aggregate.
+  const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'-';
+  const filtered=(d.inboxTotal||0)-(d.inbox||0);
+  const inboxVal=fmt(d.inbox)+(filtered>0?` <small style="color:var(--dim);font-weight:400">· ${fmt(filtered)} filtered</small>`:'');
+  const cells = d.scoped
+    ? [['following',fmt(d.following),true,'accounts you follow'],['your notes',fmt(d.notes),false,'events you have authored, stored here'],['your inbox',inboxVal,false,'replies, mentions, reactions and zaps addressed to you'+(filtered>0?' (web-of-trust filter hid '+filtered+')':'')]]
+    : [['events stored',fmt(d.stored),true,'total events in the local store'],['authors',fmt(d.authors),false,'distinct authors across your aggregated feed'],
+       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,'share of source relays currently delivering events'],
+       ['negentropy',neg,false,'relays that speak negentropy (NIP-77) set-reconciliation / relays checked'],
+       ['db size',bytes(d.dbBytes),false,'on-disk size of the event store']];
+  $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"${t?` title="${esc(t)}"`:''}><div class="v">${v}</div><div class="l lbl">${l}</div></div>`).join('');
+  const rows=[['local','ws://'+location.host]];
+  if(d.onion) rows.push(['onion','ws://'+d.onion]);
+  $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
+  const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
+}
+async function fetchNip11(){
+  let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
+  const lim=n.limitation||{};
+  const rows=[
+    {k:'name',v:n.name||'torii'},
+    {k:'about',v:n.description||''},
+    {k:'pubkey',v:'-',id:'n11pubkey',mono:true,keep:true},
+    {k:'software',v:n.software||'torii',mono:true,keep:true},
+    {k:'version',v:n.version||'',mono:true,keep:true},
+    {k:'nips',v:(n.supported_nips||[]).join(', '),mono:true},
+    {k:'access',v:(lim.auth_required?'auth required':'open')+(lim.restricted_writes?' · restricted writes':'')},
+    {k:'contact',v:n.contact||''}
+  ].filter(r=>r.keep||(r.v&&(''+r.v).trim()));
+  $('nip11').innerHTML=rows.map(r=>`<div class="row"><span class="k">${r.k}</span><span class="v${r.mono?' mono':''}"${r.id?` id="${r.id}"`:''} title="${esc(r.v)}">${esc(r.v)}</span></div>`).join('');
+  if(lastD&&lastD.owner) $('n11pubkey').textContent=lastD.owner;
+}
+function renderTable(d){
+  const live=(d.relayRows||[]).filter(r=>!r.dead);
+  live.sort((a,b)=>{ if(sortKey==='url')return sortDir*host(a.url).localeCompare(host(b.url)); return sortDir*((a[sortKey]||0)-(b[sortKey]||0)); });
+  document.querySelectorAll('th[data-sort]').forEach(th=>{ const ar=th.querySelector('.ar'); if(ar)ar.remove(); if(th.dataset.sort===sortKey)th.insertAdjacentHTML('beforeend',`<span class="ar">${sortDir<0?'▼':'▲'}</span>`); });
+  $('relaycount').textContent=d.dead?`${fmt(d.dead)} dead relays hidden`:'';
+  const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'-';
+  $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
+}
+const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
+const KNAME={0:'profiles',1:'notes',3:'follows',4:'legacy DMs',6:'reposts',7:'reactions',16:'reposts',20:'pictures',21:'videos',22:'videos',34235:'videos',34236:'videos',1063:'files',1111:'comments',1337:'code',1984:'reports',9802:'highlights',9735:'zaps',1059:'DMs',10000:'mute list',10001:'pinned notes',10002:'relay lists',10003:'bookmarks',10004:'communities',10005:'public chats',10006:'blocked relays',10007:'search relays',10015:'interests',10030:'emojis',10050:'DM relays',30000:'follow sets',30002:'relay sets',30003:'bookmark sets',30015:'interest sets',30023:'articles',30030:'emoji sets',30402:'classifieds',30818:'wiki',1617:'git repo',1621:'git repo',1630:'git repo',1631:'git repo',1632:'git repo',1633:'git repo',30617:'git repo',30618:'git repo',31922:'calendar',31923:'calendar',31924:'calendar',31925:'calendar'};
+// Grouped ingest toggles for multi-kind families (NIP-34 git, NIP-52 calendar):
+// one toggle enables/disables the whole set, so the settings list stays readable.
+const KGROUPS=[{label:'git repo',kinds:[1617,1621,1630,1631,1632,1633,30617,30618]},{label:'calendar',kinds:[31922,31923,31924,31925]}];
+function renderKinds(d){
+  const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
+  $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;
+  $('kbar').innerHTML=ks.map((k,i)=>`<span style="width:${100*k.count/tot}%;background:${KCOL[i%KCOL.length]}" title="kind ${k.kind}${KNAME[k.kind]?' · '+KNAME[k.kind]:''}: ${fmt(k.count)}"></span>`).join('');
+  $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip" title="${KNAME[k.kind]||'kind '+k.kind}"><i style="background:${KCOL[i%KCOL.length]}"></i>${KNAME[k.kind]||'kind '+k.kind} <b>${fmt(k.count)}</b></span>`).join('');
+}
+// ---- nostr sign-in (NIP-07 / NIP-98) ----
+let myPub=null;
+function showLogin(setup){
+  if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
+  $('login').hidden=false;
+  const s=!!setup;
+  $('signin').hidden=s; $('signinfine').hidden=s; $('setupmsg').hidden=!s; $('n46').hidden=s;
+  $('n46again').hidden=s||!(window.toriiNip46&&toriiNip46.savedUser());
+  $('loginsub').textContent=s?'No members are configured yet.':'This relay is private. Sign in with your nostr key to continue.';
+}
+function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); pollImport(); }
+function applyIdentity(r,pubkey){
+  role=r; myPub=pubkey||null;
+  $('ownerctl').hidden = r!=='owner';
+  const id=$('ident');
+  if((r==='owner'||r==='member') && pubkey){
+    id.hidden=false;
+    $('toptabs').hidden=false;
+    $('opt_settings').hidden = r!=='owner';      // settings live in the account menu
+    $('toptab-sources').hidden = r!=='owner';   // operational internals: owner only
+    const hue=parseInt(pubkey.slice(0,6),16)%360;      // deterministic fallback avatar
+    $('avfb').style.background='hsl('+hue+' 50% 42%)';
+    $('avfb').textContent=pubkey.slice(0,2).toUpperCase();
+    $('avfb').hidden=false; $('avimg').hidden=true;
+    $('idname').textContent=(r==='owner'?'Owner':'Member · read-only');
+    $('idnpub').textContent=pubkey.slice(0,8)+'…'+pubkey.slice(-4);
+  } else { id.hidden=true; $('toptabs').hidden=true; }
+}
+async function loadProfile(){
+  if(!myPub) return;
+  let p; try{ p=await (await fetch('/api/profile')).json(); }catch(e){ return; }
+  if(p.name) $('idname').textContent=p.name;
+  if(p.npub) $('idnpub').textContent=p.npub;
+  if(p.picture){ const img=$('avimg'); img.onload=()=>{img.hidden=false;$('avfb').hidden=true;}; img.onerror=()=>{img.hidden=true;$('avfb').hidden=false;}; img.src='/api/avatar'; }
+}
+// syncPrivateLists decrypts the member's private (NIP-51 encrypted) list entries
+// with their signer and submits the referenced e/a tags to torii, which is keyless
+// and can't read them itself. torii then hydrates those items and protects them
+// from retention. Replace-on-sync: torii overwrites the member's set each time, so
+// removing a private bookmark drops it on the next login.
+async function syncPrivateLists(){
+  const S=signer();
+  if(!S||!myPub) return;
+  const n44=S.nip44, n04=S.nip04;
+  if(!(n44&&n44.decrypt)&&!(n04&&n04.decrypt)) return; // signer can't decrypt; leave the set untouched
+  let lists; try{ lists=await (await fetch('/api/lists')).json(); }catch(e){ return; }
+  if(!Array.isArray(lists)) return;
+  const dec=async ct=>{
+    const api=ct.includes('?iv=')?n04:n44; // NIP-04 ciphertext carries ?iv=, else NIP-44
+    if(!api||!api.decrypt) return null;
+    try{ return await api.decrypt(myPub, ct); }catch(e){ return null; }
+  };
+  const tags=[], seen=new Set(); let hadContent=0, failed=0;
+  for(const ev of lists){
+    if(!ev||!ev.content) continue;
+    hadContent++;
+    const plain=await dec(ev.content);
+    if(!plain){ failed++; continue; }
+    let arr; try{ arr=JSON.parse(plain); }catch(e){ continue; }
+    if(!Array.isArray(arr)) continue;
+    for(const t of arr){
+      if(!Array.isArray(t)||t.length<2||(t[0]!=='e'&&t[0]!=='a')) continue;
+      const k=t[0]+'|'+t[1]; if(seen.has(k)) continue; seen.add(k);
+      tags.push(t);
+    }
+  }
+  // Skip on ANY decrypt failure: a replace-on-sync POST of a partial set would
+  // silently drop the failed lists' refs from protection. Better to keep the prior
+  // set intact and retry next login (when the signer can decrypt everything).
+  if(failed>0){ console.warn('torii: '+failed+' private list(s) could not be decrypted; skipping private-list sync'); return; }
+  try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
+}
+// Show/hide the WoT surfaces (Trust tab + the Notifications filter toggle) to match
+// whether the filter is on, so enabling it in Settings reveals them without a reload.
+function applyWotVisibility(on){
+  $('toptab-trust').hidden=!on;
+  const wsel=$('inbox-wot');
+  if(wsel){ wsel.hidden=!on; if(on) wsel.onchange=()=>evFetch('inbox',false); }
+}
+async function boot(){
+  let s; try{ s=await (await fetch('/api/session')).json(); }catch(e){ s={role:'none',gated:true}; }
+  // A remote signer this browser connected for this account comes back on
+  // reload; one saved for another account is dropped.
+  if(window.toriiNip46 && s.role!=='none'){
+    const saved=toriiNip46.savedUser();
+    if(saved&&saved===s.pubkey) window.toriiSigner=toriiNip46.restore();
+    else if(saved) toriiNip46.forget();
+  }
+  applyIdentity(s.role, s.pubkey);
+  if(s.role==='none'){ showLogin(s.setup); return; }
+  applyWotVisibility(s.wot);
+  if(s.wot) $('trust-status').textContent='Your web of trust: '+(s.wotSize?fmt(s.wotSize)+' accounts.':'loading…');
+  startDashboard(); loadProfile(); syncPrivateLists();
+}
+// The signer the dashboard signs and decrypts with: the remote signer if one
+// is connected, else the NIP-07 extension.
+function signer(){ return window.toriiSigner||window.nostr||null; }
+// Sign the NIP-98 login request with S and start the dashboard. Throws with
+// the server's reason when it refuses.
+async function loginWith(S){
+  const url=location.origin+'/api/login';
+  const evt={kind:27235,created_at:Math.floor(Date.now()/1000),tags:[['u',url],['method','POST']],content:''};
+  const signed=await S.signEvent(evt);
+  const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+  if(!r.ok){ const e=new Error((await r.text())||'sign-in rejected'); e.server=true; throw e; }
+  const j=await r.json();
+  applyIdentity(j.role, j.pubkey); applyWotVisibility(j.wot); startDashboard(); loadProfile(); syncPrivateLists();
+}
+async function signIn(){
+  const msg=$('loginmsg'); msg.textContent='';
+  if(!window.nostr){ msg.textContent='No NIP-07 extension found. Install nos2x or Alby, or use a remote signer below.'; return; }
+  $('signin').disabled=true;
+  n46Stop(); n46Drop();
+  try{ await loginWith(window.nostr); }
+  catch(e){ msg.textContent=e.server?e.message:'Sign-in cancelled or failed.'; }
+  $('signin').disabled=false;
+}
+// ---- NIP-46 remote signers ----
+let n46conn=null; // a nostrconnect:// handshake waiting for a signer
+function n46Msg(t){ $('loginmsg').textContent=t; }
+function n46Stop(){ if(n46conn){ const c=n46conn; n46conn=null; c.cancel(); } }
+function n46Drop(){
+  if(window.toriiSigner){ window.toriiSigner.close(); window.toriiSigner=null; }
+  if(window.toriiNip46) toriiNip46.forget();
+}
+// A signer that wants approval on its own web page sends a URL for it.
+function n46Auth(url){
+  const msg=$('loginmsg'); msg.textContent='';
+  if(!/^https:\/\//i.test(url)){ msg.textContent='Approve the sign-in in your signer.'; return; }
+  const a=document.createElement('a'); a.href=url; a.target='_blank'; a.rel='noopener noreferrer';
+  a.textContent='Approve this sign-in with your signer';
+  msg.appendChild(a);
+  try{ window.open(url,'_blank','noopener,noreferrer'); }catch(e){}
+}
+async function n46Done(S){
+  n46Msg('Signer connected. Signing in…');
+  window.toriiSigner=S;
+  try{ await loginWith(S); n46Msg(''); }
+  catch(e){ n46Drop(); n46Msg(e.message||'Sign-in failed.'); }
+}
+async function n46Scan(){
+  n46Stop(); n46Msg('');
+  $('n46pastepane').hidden=true; $('n46scanpane').hidden=false;
+  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], url:location.origin, onAuthUrl:n46Auth}); }catch(e){ n46Msg(e.message); return; }
+  n46conn=c;
+  $('n46link').href=c.uri; $('n46qrlink').href=c.uri; $('n46qr').removeAttribute('src');
+  try{ const svg=await (await fetch('/api/qr',{method:'POST',body:c.uri})).text(); $('n46qr').src='data:image/svg+xml;base64,'+btoa(svg); }catch(e){}
+  n46Msg('Scan the code with your signer and approve. Waiting…');
+  let S; try{ S=await c.ready; }catch(e){ if(n46conn===c){ n46conn=null; n46Msg(e.message); } return; }
+  if(n46conn!==c){ S.close(); return; }
+  n46conn=null; $('n46scanpane').hidden=true;
+  await n46Done(S);
+}
+async function n46Connect(){
+  n46Stop();
+  const uri=$('n46uri').value.trim(); if(!uri) return;
+  $('n46go').disabled=true; n46Msg('Connecting to your signer. Approve it there if it asks…');
+  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth})); }
+  catch(e){ n46Msg(e.message||'Could not connect to the signer.'); }
+  $('n46go').disabled=false;
+}
+async function n46Again(){
+  const S=toriiNip46.restore(); if(!S){ $('n46again').hidden=true; return; }
+  $('n46again').disabled=true;
+  await n46Done(S);
+  $('n46again').disabled=false;
+}
+if(window.toriiNip46){
+  $('n46scan').onclick=n46Scan;
+  $('n46paste').onclick=()=>{ n46Stop(); n46Msg(''); $('n46scanpane').hidden=true; $('n46pastepane').hidden=false; $('n46uri').focus(); };
+  $('n46go').onclick=n46Connect;
+  $('n46uri').onkeydown=e=>{ if(e.key==='Enter') n46Connect(); };
+  $('n46relay').onchange=n46Scan;
+  $('n46copy').onclick=async()=>{ if(!n46conn) return; try{ await navigator.clipboard.writeText(n46conn.uri); n46Msg('Link copied. Paste it into your signer.'); }catch(e){ n46Msg('Copy failed; use the button to open it instead.'); } };
+  $('n46again').onclick=n46Again;
+} else { $('n46').hidden=true; }
+async function signOut(){ n46Stop(); n46Drop(); try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+// account dropdown
+const toggleMenu=makeDropdown('avatar','idmenu');
+$('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
+$('opt_data').onclick=()=>{ toggleMenu(false); showTop('data'); };
+$('opt_logout').onclick=signOut;
+// ---- import / export ----
+$('exp_btn').onclick=()=>{
+  const scope=document.querySelector('input[name=expscope]:checked').value;
+  window.location='/api/export?scope='+scope+'&dms='+($('exp_dms').checked?'1':'0');
+};
+$('imp_btn').onclick=async function(){
+  const f=$('imp_file').files[0];
+  if(!f){ $('imp_note').textContent='choose a file first'; return; }
+  this.disabled=true; $('imp_note').textContent='importing…';
+  try{
+    const r=await fetch('/api/import/file',{method:'POST',body:f});
+    const j=await r.json();
+    if(r.ok){ $('imp_note').textContent='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped'; evFetch('outbox',false); }
+    else $('imp_note').textContent='import failed';
+  }catch(e){ $('imp_note').textContent='import failed'; }
+  this.disabled=false;
+};
+$('signin').onclick=signIn;
+$('signout').onclick=signOut;
+boot();
+
+// controls
+document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',async()=>{
+  const act=b.dataset.act,old=b.innerHTML;b.disabled=true;
+  try{ await fetch('/api/control?action='+act,{method:'POST'}); b.innerHTML='<span class="g">✓</span> started'; }
+  catch(e){ b.innerHTML='error'; }
+  setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
+}));
+
+// settings sub-tabs (Relays / Outbox / Aggregator / Network)
+const TABLOADERS={};
+function showTab(name){
+  document.querySelectorAll('.settab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
+  document.querySelectorAll('.setpane').forEach(p=>p.hidden=p.dataset.pane!==name);
+  (TABLOADERS[name]||(()=>{}))();
+}
+document.querySelectorAll('.settab').forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
+
+// ---- aggregator tab ----
+function memRow(m){const pk=esc(m.pubkey);return `<div class="mem" data-pk="${pk}"><span class="tgl${m.ingest?' on':''}" data-t role="switch" tabindex="0" aria-checked="${m.ingest?'true':'false'}" title="ingest this member's follows into the feed"></span><span class="id">${pk}</span><button class="rm" title="remove member">✕</button></div>`;}
+TABLOADERS.aggregator=async function(){
+  let c; try{ const r=await fetch('/api/config'); if(!r.ok){ if(r.status===401)showLogin(); return; } c=await r.json(); }catch(e){ return; }
+  $('members').innerHTML=(c.members||[]).map(memRow).join('');
+  const on=new Set(c.kinds||[]);
+  const grouped=new Set(KGROUPS.flatMap(g=>g.kinds)); // shown as one group toggle, never individually
+  const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i).filter(k=>!grouped.has(k));
+  $('kindtoggles').innerHTML=all.map(k=>`<span class="kt${on.has(k)?' on':''}" data-k="${k}" role="checkbox" tabindex="0" aria-checked="${on.has(k)?'true':'false'}" title="kind ${k}">${KNAME[k]||('kind '+k)}</span>`).join('')
+    +KGROUPS.map(g=>{const en=g.kinds.every(k=>on.has(k));return `<span class="kt${en?' on':''}" data-kinds="${g.kinds.join(',')}" role="checkbox" tabindex="0" aria-checked="${en}" title="${g.label}: kinds ${g.kinds.join(', ')}">${g.label}</span>`;}).join('');
+  const rt=c.retention||{};
+  $('r_notes').value=rt.notes;$('r_media').value=rt.media;$('r_long').value=rt.longform;$('r_default').value=rt.defaultDays;$('r_gb').value=rt.globalGB;$('r_gc').value=rt.gcMinutes;
+  $('r_notes_f').checked=!!rt.notesForever;$('r_media_f').checked=!!rt.mediaForever;$('r_long_f').checked=!!rt.longForever;
+  syncKeepForever();
+  $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_en').setAttribute('aria-checked',!!c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
+  $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
+  const a=c.advanced||{};
+  $('adv_refresh').value=a.refreshMinutes;$('adv_lookback').value=a.initialLookbackHours;$('adv_pagesize').value=a.backfillPageSize;$('adv_maxpages').value=a.backfillMaxPages;
+  $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;
+  $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',!!a.negentropySync);
+  $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',!!a.avoidDeadRelays);
+  $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
+  $('adv_thread').classList.toggle('on',a.threadCompletion);$('adv_thread').setAttribute('aria-checked',!!a.threadCompletion);
+  $('adv_comments').classList.toggle('on',a.commentBackfill);$('adv_comments').setAttribute('aria-checked',!!a.commentBackfill);
+  $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
+  $('savenote').textContent='';
+  $('savenote2').textContent='';
+  $('retnote').textContent='';
+};
+TABLOADERS.advanced=TABLOADERS.aggregator;  // same /api/config fetch populates the advanced fields
+TABLOADERS.retention=TABLOADERS.aggregator; // and the retention fields
+// A "keep forever" tick makes its day window moot, so grey it out.
+function syncKeepForever(){
+  [['r_notes','r_notes_f'],['r_media','r_media_f'],['r_long','r_long_f']].forEach(([inp,chk])=>{ $(inp).disabled=$(chk).checked; });
+}
+$('adv_neg').onclick=()=>flip($('adv_neg'));
+$('adv_dead').onclick=()=>flip($('adv_dead'));
+$('adv_wot').onclick=()=>flip($('adv_wot'));
+$('adv_thread').onclick=()=>flip($('adv_thread'));
+$('adv_comments').onclick=()=>flip($('adv_comments'));
+
+// ---- relays tab (NIP-65 editor) ----
+function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox: torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox: people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
+function dmRelayRow(url){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><button class="rrm" title="remove">✕</button></div>`;}
+TABLOADERS.relays=async function(){
+  let list; try{ const r=await fetch('/api/relays'); if(!r.ok){ if(r.status===401)showLogin(); return; } list=await r.json(); }catch(e){ return; }
+  $('relaylist').innerHTML=(list&&list.length)?list.map(r=>relayRow(r.url,r.read,r.write)).join(''):'<p class="hint">No relays yet, add your first below.</p>';
+  $('relaynote').textContent='';
+  let dm; try{ dm=await (await fetch('/api/dmrelays')).json(); }catch(e){ dm=[]; }
+  $('dmrelaylist').innerHTML=(dm&&dm.length)?dm.map(u=>dmRelayRow(u)).join(''):'<p class="hint">No DM relays yet, add one to receive NIP-17 DMs.</p>';
+  $('dmrelaynote').textContent='';
+};
+function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^wss?:\/\//.test(u))u='wss://'+u; return u.replace(/\/+$/,''); }
+$('addrelaybtn').onclick=()=>{
+  const u=normRelay($('addrelay').value); if(!u)return;
+  if([...document.querySelectorAll('#relaylist .relayrow')].some(r=>r.dataset.url===u)){ $('addrelay').value=''; return; }
+  const ph=$('relaylist').querySelector('.hint'); if(ph)ph.remove();
+  $('relaylist').insertAdjacentHTML('beforeend',relayRow(u,true,true)); $('addrelay').value='';
+};
+$('relaylist').addEventListener('click',e=>{ const rm=e.target.closest('.rrm'); if(rm)rm.closest('.relayrow').remove(); });
+$('relaysave').onclick=async()=>{
+  const note=$('relaynote');
+  if(!signer()){ note.textContent='Sign in with an extension or remote signer to sign this.'; note.style.color='var(--shu-ink)'; return; }
+  const tags=[...document.querySelectorAll('#relaylist .relayrow')].map(row=>{
+    const url=row.dataset.url, read=row.querySelector('.rread').checked, write=row.querySelector('.rwrite').checked;
+    if(read&&write)return['r',url]; if(read)return['r',url,'read']; if(write)return['r',url,'write']; return null;
+  }).filter(Boolean);
+  note.textContent='Signing…'; note.style.color='var(--dim)';
+  try{
+    const signed=await signer().signEvent({kind:10002,created_at:Math.floor(Date.now()/1000),tags,content:''});
+    const r=await fetch('/api/relays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''}`; note.style.color='var(--jade)'; }
+    else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
+  }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
+};
+$('adddmrelaybtn').onclick=()=>{
+  const u=normRelay($('adddmrelay').value); if(!u)return;
+  if([...document.querySelectorAll('#dmrelaylist .relayrow')].some(r=>r.dataset.url===u)){ $('adddmrelay').value=''; return; }
+  const ph=$('dmrelaylist').querySelector('.hint'); if(ph)ph.remove();
+  $('dmrelaylist').insertAdjacentHTML('beforeend',dmRelayRow(u)); $('adddmrelay').value='';
+};
+$('dmrelaylist').addEventListener('click',e=>{ const rm=e.target.closest('.rrm'); if(rm)rm.closest('.relayrow').remove(); });
+$('dmrelaysave').onclick=async()=>{
+  const note=$('dmrelaynote');
+  if(!signer()){ note.textContent='Sign in with an extension or remote signer to sign this.'; note.style.color='var(--shu-ink)'; return; }
+  const tags=[...document.querySelectorAll('#dmrelaylist .relayrow')].map(row=>['relay',row.dataset.url]);
+  note.textContent='Signing…'; note.style.color='var(--dim)';
+  try{
+    const signed=await signer().signEvent({kind:10050,created_at:Math.floor(Date.now()/1000),tags,content:''});
+    const r=await fetch('/api/dmrelays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
+    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''} · applied now`; note.style.color='var(--jade)'; }
+    else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
+  }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
+};
+
+// ---- outbox tab ----
+const kindName=k=>KNAME[k]||('kind '+k); // single source of truth (see KNAME)
+const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
+// ---- paginated inbox / outbox event lists ----
+const EVLIST={inbox:{items:[],next:0,done:false,loadingAll:false},outbox:{items:[],next:0,done:false,loadingAll:false}};
+async function evFetch(view,more,limit,quiet){
+  const st=EVLIST[view];
+  if(more&&st.done) return;
+  const before=more?st.next:0;
+  if(!more){ st.items=[]; st.next=0; st.done=false; }
+  const wsel=$('inbox-wot'), showAll=(view==='inbox'&&wsel&&wsel.value==='all')?'&all=1':'';
+  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}${showAll}`)).json(); }catch(e){ return; }
+  st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
+  if(quiet) $(view+'-count').textContent=`loading full archive… ${st.items.length} so far`; // skip the full re-render mid-bulk-load
+  else evRender(view);
+}
+// "oldest" / "by kind" order the whole archive, not just the loaded page, so
+// page everything in (larger batches) before sorting. The store only serves
+// newest-first, so there's no server-side oldest query; this is bounded by your
+// own event count, with a guard that also stops if a fetch stalls.
+async function evLoadAll(view){
+  const st=EVLIST[view];
+  if(st.done||st.loadingAll) return;
+  st.loadingAll=true; $(view+'-more').hidden=true; $(view+'-count').textContent='loading full archive…';
+  let guard=0, capped=false;
+  while(!st.done){
+    if(guard++>=2000){ capped=true; break; } // ~400k-event ceiling; render newest-first below it
+    const n=st.items.length;
+    await evFetch(view,true,200,true); // quiet: accumulate without re-rendering each page (avoids O(n^2))
+    if(!st.done && st.items.length===n) break; // stalled (fetch error): stop
+  }
+  st.loadingAll=false;
+  evRender(view); // single render of the full set
+  if(capped) $(view+'-count').textContent+=' · showing newest 400k only';
+}
+function evCard(m,view){
+  const who=view==='outbox'?'you':(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4));
+  const hasDetail=m.delivery&&m.delivery.length;
+  const deliv=m.delivered
+    ?(hasDetail
+      ?`<button class="idel" data-blast="${esc(m.id)}" title="delivery: click for per-relay detail">↑ ${esc(m.delivered)}</button>`
+      :`<span class="idel" title="relays that accepted">↑ ${esc(m.delivered)}</span>`)
+    :'';
+  const act=view==='outbox'
+    ?`<button class="evx" data-del="${esc(m.id)}" title="delete: signs a NIP-09 deletion to your relays">✕</button>`
+    :`<button class="evx" data-dismiss="${esc(m.id)}" title="remove from your inbox">✕</button>`;
+  const detail=hasDetail
+    ?`<div class="bdetail" id="bd-${esc(m.id)}" hidden>${m.delivery.map(r=>`<div class="brow"><span class="bok ${r.ok?'y':'n'}">${r.ok?'✓':'✗'}</span><span class="burl" title="${esc(r.url)}">${esc(r.url)}</span></div>`).join('')}</div>`
+    :'';
+  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}${detail}</div>`;
+}
+function evNote(view,msg){ const el=$(view+'-count'); if(el){ el.textContent=msg; el.style.color='var(--shu-ink)'; setTimeout(()=>{el.style.color='';},3500); } }
+async function deleteEvent(id){
+  if(!signer()){ evNote('outbox','a signer is required to delete'); return; }
+  if(!confirm('Delete this event? A signed NIP-09 deletion will be published to your write relays.')) return;
+  let signed; try{ signed=await signer().signEvent({kind:5,created_at:Math.floor(Date.now()/1000),tags:[['e',id]],content:''}); }catch(e){ return; }
+  try{ const r=await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ evNote('outbox','delete failed'); return; } }catch(e){ evNote('outbox','delete failed'); return; }
+  evFetch('outbox',false);
+}
+async function dismissInbox(id){
+  try{ const r=await fetch('/api/inbox/dismiss',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id})}); if(!r.ok){ evNote('inbox','remove failed'); return; } }catch(e){ evNote('inbox','remove failed'); return; }
+  evFetch('inbox',false);
+}
+function evRender(view){
+  const st=EVLIST[view];
+  const q=($(view+'-q').value||'').toLowerCase().trim(), sort=$(view+'-sort').value;
+  let items=st.items.slice();
+  if(q) items=items.filter(m=>((m.content||'').toLowerCase().includes(q)||m.pubkey.includes(q)||m.id.includes(q)||kindName(m.kind).toLowerCase().includes(q)||('kind '+m.kind).includes(q)));
+  if(sort==='old') items.sort((a,b)=>a.at-b.at);
+  else if(sort==='kind') items.sort((a,b)=>(a.kind-b.kind)||(b.at-a.at));
+  else items.sort((a,b)=>b.at-a.at);
+  $(view+'-list').innerHTML=items.length?items.map(m=>evCard(m,view)).join(''):`<p style="color:var(--faint)">${st.items.length?'no matches':'nothing yet'}</p>`;
+  $(view+'-count').textContent=st.loadingAll?`loading full archive… ${st.items.length} so far`:(st.items.length?`${items.length}${q?' of '+st.items.length:''} loaded`:'');
+  $(view+'-more').hidden=st.done||!!q||st.loadingAll;
+}
+function loadInbox(){ evFetch('inbox',false); }
+function loadOutbox(){ evFetch('outbox',false); }
+// ---- trust tab: web-of-trust filter review + allow/block overrides ----
+function trustShort(pk){ return pk.slice(0,10)+'…'+pk.slice(-6); }
+// A deterministic identity chip (color + initials) — no avatar fetch, so a list of
+// many accounts stays cheap. Name from the store when we have it, else a short key.
+function idAv(pk,name){
+  const hue=parseInt(pk.slice(0,6),16)%360;
+  const init=(name&&name.trim()?name.trim():pk).slice(0,2).toUpperCase();
+  return `<span class="iav" style="background:hsl(${hue} 46% 40%)">${esc(init)}</span>`;
+}
+function idNm(pk,name){ return name&&name.trim()?esc(name):`<span style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span>`; }
+function senderCard(s){
+  const sample=s.sample&&s.sample.trim()?s.sample:kindName(s.kind);
+  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact"><button class="rbtn" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="rbtn danger" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
+}
+function trustRow(o){
+  return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span><button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
+}
+async function refreshTrustLists(){
+  let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={}; }
+  const senders=ov.senders||[];
+  $('trust-senders').innerHTML=senders.length?senders.map(senderCard).join(''):'<p class="hint">Nothing filtered right now.</p>';
+  $('trust-allow').innerHTML=(ov.allow&&ov.allow.length)?ov.allow.map(trustRow).join(''):'<p class="hint">none yet</p>';
+  $('trust-block').innerHTML=(ov.block&&ov.block.length)?ov.block.map(trustRow).join(''):'<p class="hint">none yet</p>';
+  const flt=(ov.inboxTotal||0)-(ov.inbox||0), parts=[];
+  if(ov.wotSize) parts.push(fmt(ov.wotSize)+' accounts');
+  if(flt>0) parts.push(fmt(flt)+' filtered');
+  parts.push((ov.allow||[]).length+' allowed');
+  parts.push((ov.block||[]).length+' blocked');
+  $('trust-status').textContent='Web of trust: '+parts.join(' · ')+'.';
+}
+let circleLoaded=false;
+function showWtab(name){
+  document.querySelectorAll('#pane-trust .wtab').forEach(t=>t.classList.toggle('active',t.dataset.wtab===name));
+  $('wtab-filtered').hidden=name!=='filtered';
+  $('wtab-circle').hidden=name!=='circle';
+  if(name==='circle'&&!circleLoaded){ circleLoaded=true; loadSuggestions(); } // lazy: the tally + name fetch only run if you look
+}
+document.querySelectorAll('#pane-trust .wtab').forEach(t=>t.onclick=()=>showWtab(t.dataset.wtab));
+TABLOADERS.trust=async function(){ circleLoaded=false; showWtab('filtered'); await refreshTrustLists(); };
+async function setTrust(pk,mode){
+  $('trust-note').textContent='';
+  try{ const r=await fetch('/api/trust',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pubkey:pk,mode})}); if(!r.ok){ $('trust-note').textContent=(await r.text())||'failed'; return; } }catch(e){ return; }
+  refreshTrustLists();
+}
+// ---- "Your circle also follows": accounts your follows trust that you don't ----
+function suggestCard(s){
+  return `<div class="srow" data-pk="${esc(s.pubkey)}">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${fmt(s.vouchers)} of your follows</span></div></div><div class="sact"><button class="rbtn primary" data-follow="${esc(s.pubkey)}" title="follow this account">Follow</button><button class="rbtn danger" data-sug="${esc(s.pubkey)}" title="block from your inbox">block</button></div></div>`;
+}
+async function loadSuggestions(){
+  let list; try{ list=await (await fetch('/api/wot/suggest')).json(); }catch(e){ $('trust-suggest').innerHTML='<p class="hint">Could not load suggestions. Try again in a moment.</p>'; return; }
+  $('trust-suggest').innerHTML=(list&&list.length)?list.map(suggestCard).join(''):'<p class="hint">No suggestions yet. They build as your follows resolve.</p>';
+}
+// Keyless follow: append the account to your kind:3, sign with your NIP-07 signer,
+// and let torii publish it to your write relays. torii never holds your key.
+async function followAccount(pk,btn){
+  if(!signer()||!signer().signEvent){ $('trust-note').textContent='a signer is needed to follow'; return; }
+  btn.disabled=true;
+  let cur; try{ cur=await (await fetch('/api/follows')).json(); }catch(e){ cur={tags:[],content:''}; }
+  const tags=Array.isArray(cur.tags)?cur.tags.slice():[];
+  if(!tags.some(t=>t[0]==='p'&&t[1]===pk)) tags.push(['p',pk]);
+  const ev={kind:3,created_at:Math.floor(Date.now()/1000),tags,content:cur.content||'',pubkey:myPub};
+  let signed; try{ signed=await signer().signEvent(ev); }catch(e){ btn.disabled=false; return; }
+  try{ const r=await fetch('/api/follows',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ $('trust-note').textContent='follow failed'; btn.disabled=false; return; } }catch(e){ btn.disabled=false; return; }
+  const row=btn.closest('.srow'); if(row) row.remove();
+}
+$('trust-suggest').onclick=(e)=>{
+  const f=e.target.closest('[data-follow]'); if(f){ followAccount(f.dataset.follow,f); return; }
+  const b=e.target.closest('[data-sug]'); if(b){ setTrust(b.dataset.sug,'block'); const row=b.closest('.srow'); if(row) row.remove(); }
+};
+$('pane-trust').onclick=(e)=>{ const b=e.target.closest('[data-trust]'); if(b) setTrust(b.dataset.pk,b.dataset.trust); };
+$('trust-allow-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'allow'); $('trust-add').value=''; } };
+$('trust-block-btn').onclick=()=>{ const v=$('trust-add').value.trim(); if(v){ setTrust(v,'block'); $('trust-add').value=''; } };
+// ---- history import (async job + live progress) ----
+let IMP={active:false,hideT:null};
+function dateShort(sec){ try{ return new Date(sec*1000).toLocaleDateString(); }catch(e){ return ''; } }
+function renderImport(p){
+  const show = p.running || (IMP.active && p.relays>0);
+  document.querySelectorAll('.impstrip').forEach(s=>{
+    s.hidden=!show; if(!show) return;
+    const indet = p.running && p.percent<0;
+    s.classList.toggle('indet', indet);
+    const fill=s.querySelector('.impfill'), text=s.querySelector('.imptext');
+    if(!indet) fill.style.width = p.running ? (p.percent>=0?p.percent+'%':'0') : '100%';
+    text.textContent = p.running
+      ? `importing… ${fmt(p.pulled)} events`+(p.percent>=0?`, ${p.percent}%`:'')+` · ${p.done}/${p.relays} relays`+(p.oldest?` · reached ${dateShort(p.oldest)}`:'')
+      : (p.error||`imported ${fmt(p.pulled)} events`);
+  });
+}
+async function pollImport(){
+  let p; try{ p=await (await fetch('/api/import')).json(); }catch(e){ return; }
+  if(p.running) IMP.active=true;
+  renderImport(p);
+  if(p.running){ setTimeout(pollImport,1500); }
+  else if(IMP.active){
+    evFetch('outbox',false); // fold what we pulled into the archive view
+    clearTimeout(IMP.hideT);
+    IMP.hideT=setTimeout(()=>{ IMP.active=false; document.querySelectorAll('.impstrip').forEach(s=>s.hidden=true); },8000);
+  }
+}
+async function startRelayImport(sinceId,relaysId,btn){
+  const d=$(sinceId).value;
+  const since=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
+  const relays=($(relaysId).value||'').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);
+  IMP.active=true; btn.disabled=true;
+  try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
+  btn.disabled=false; pollImport();
+}
+{ const b=$('import-btn'); if(b) b.onclick=()=>startRelayImport('import-since','import-relays',b); }
+{ const b=$('d-import-btn'); if(b) b.onclick=()=>startRelayImport('d-import-since','d-import-relays',b); }
+['inbox','outbox'].forEach(v=>{
+  const q=$(v+'-q'),s=$(v+'-sort'),more=$(v+'-more'),list=$(v+'-list');
+  let qt;
+  if(q) q.oninput=()=>{ clearTimeout(qt); qt=setTimeout(()=>evRender(v),150); }; // debounce: matters once load-all fills the list
+  if(s) s.onchange=()=>{ const st=EVLIST[v]; if((s.value==='old'||s.value==='kind')&&!st.done) evLoadAll(v); else evRender(v); };
+  if(more) more.onclick=()=>evFetch(v,true);
+  if(list) list.onclick=(e)=>{
+    const bl=e.target.closest('[data-blast]'); if(bl){ const d=$('bd-'+bl.dataset.blast); if(d) d.hidden=!d.hidden; return; }
+    const del=e.target.closest('[data-del]'); if(del){ deleteEvent(del.dataset.del); return; }
+    const dis=e.target.closest('[data-dismiss]'); if(dis){ dismissInbox(dis.dataset.dismiss); return; }
+  };
+});
+TABLOADERS.network=()=>loadNetwork();
+
+// ---- network access ----
+async function loadNetwork(){
+  let n; try{ n=await (await fetch('/api/network')).json(); }catch(e){ return; }
+  const val = n.mode==='custom' ? 'custom' : n.bind;
+  document.querySelectorAll('input[name=bind]').forEach(r=>r.checked = r.value===val);
+  $('bind_custom').hidden = n.mode!=='custom';
+  $('bind_custom').value = n.mode==='custom' ? n.bind : '';
+  $('netnote').textContent = n.canApply
+    ? 'Changing this rewrites .env; run `docker compose up -d` on the host to apply.'
+    : 'Read-only here, set listen_addr in config.toml and restart to change the bind.';
+  $('netsave').disabled = !n.canApply;
+}
+document.querySelectorAll('input[name=bind]').forEach(r=>r.addEventListener('change',()=>{
+  $('bind_custom').hidden = document.querySelector('input[name=bind]:checked')?.value!=='custom';
+}));
+$('netsave').onclick=async()=>{
+  const sel=document.querySelector('input[name=bind]:checked')?.value;
+  const bind = sel==='custom' ? $('bind_custom').value.trim() : sel;
+  if(!bind){ $('netnote').textContent='Enter an IP address.'; return; }
+  try{
+    const r=await fetch('/api/network',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({bind})});
+    if(r.ok){ const j=await r.json(); $('netnote').textContent='✓ '+(j.note||'saved'); $('netnote').style.color='var(--jade)'; }
+    else { $('netnote').textContent='Error: '+((await r.text())||r.status); $('netnote').style.color='var(--shu-ink)'; }
+  }catch(e){ $('netnote').textContent='Error saving'; $('netnote').style.color='var(--shu-ink)'; }
+};
+$('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
+function flip(el){el.classList.toggle('on');el.setAttribute('aria-checked',el.classList.contains('on'));}
+$('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)flip(t);});
+$('kindtoggles').addEventListener('click',e=>{const k=e.target.closest('.kt');if(k)flip(k);});
+// keyboard operability for the custom switch/checkbox spans
+document.addEventListener('keydown',e=>{if((e.key===' '||e.key==='Enter')&&(e.target.classList.contains('tgl')||e.target.classList.contains('kt'))){e.preventDefault();e.target.click();}});
+$('tor_en').onclick=()=>flip($('tor_en'));
+async function saveSettings(){
+  const body={
+    members:[...document.querySelectorAll('#members .mem')].map(el=>({pubkey:el.dataset.pk,ingest:el.querySelector('.tgl').classList.contains('on')})),
+    kinds:(()=>{const s=new Set();document.querySelectorAll('#kindtoggles .kt.on').forEach(el=>{if(el.dataset.kinds)el.dataset.kinds.split(',').forEach(k=>s.add(+k));else s.add(+el.dataset.k);});return [...s];})(),
+    retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,defaultDays:+$('r_default').value,gcMinutes:+$('r_gc').value,globalGB:+$('r_gb').value,notesForever:$('r_notes_f').checked,mediaForever:$('r_media_f').checked,longForever:$('r_long_f').checked},
+    tor:{enabled:$('tor_en').classList.contains('on'),socks5:$('tor_socks').value.trim()},
+    discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean),
+    advanced:{
+      refreshMinutes:+$('adv_refresh').value,initialLookbackHours:+$('adv_lookback').value,
+      backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
+      reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
+      negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on'),
+      threadCompletion:$('adv_thread').classList.contains('on'),commentBackfill:$('adv_comments').classList.contains('on')
+    }
+  };
+  const notes=[$('savenote'),$('savenote2'),$('retnote')];
+  const say=(txt,ok)=>notes.forEach(n=>{ if(n){ n.textContent=txt; n.style.color=ok?'var(--jade)':'var(--shu-ink)'; } });
+  try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json(); say(r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status)), r.ok);
+    if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the Trust tab live
+  }catch(e){ say('Error saving', false); }
+}
+$('save').onclick=saveSettings;
+$('advsave').onclick=saveSettings;
+$('retsave').onclick=saveSettings;
+['r_notes_f','r_media_f','r_long_f'].forEach(id=>$(id).addEventListener('change',syncKeepForever));

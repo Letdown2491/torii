@@ -30,7 +30,19 @@ async fn the_page_is_served_with_a_fresh_nonce() {
     assert_eq!(a.header("cache-control"), "no-store");
     let n = nonce(&a);
     assert!(a.text.contains(&format!("nonce=\"{n}\"")), "the page's script doesn't carry the CSP nonce");
+    let scripts = a.text.matches("<script").count();
+    assert_eq!(a.text.matches(&format!("<script nonce=\"{n}\"")).count(), scripts, "a script tag without the nonce");
     assert!(!a.text.contains("{{"), "a template placeholder was left in the page");
+    // Every script and stylesheet the page loads is served, as what it is.
+    let assets: Vec<&str> = a.text.split("\"/assets/").skip(1).filter_map(|r| r.split('"').next()).collect();
+    assert!(assets.len() >= 3, "the page loads too few assets: {assets:?}");
+    for name in assets {
+        let r = d.get(&format!("/assets/{name}")).await;
+        assert_eq!(r.status, 200, "/assets/{name}");
+        let want = if name.ends_with(".css") { "text/css" } else { "text/javascript" };
+        assert!(r.header("content-type").starts_with(want), "/assets/{name}: {}", r.header("content-type"));
+        assert_eq!(r.header("x-content-type-options"), "nosniff", "/assets/{name}");
+    }
     let b = d.get("/").await;
     assert_ne!(nonce(&b), n, "the nonce was reused");
 }

@@ -1,4 +1,5 @@
-//! The dashboard: its web page (`index.html`, carried over from Go torii)
+//! The dashboard: its web page (`index.html`, with `app.css` and `app.js`,
+//! carried over from Go torii)
 //! and the JSON API behind it, with Go torii's routes, roles and response
 //! shapes. The page shell is open to everyone and carries no data;
 //! every `/api/` route but sign-in is gated by role. Members see their own
@@ -68,6 +69,8 @@ pub fn router(app: Arc<AppState>) -> Router {
     });
     Router::new()
         .route("/assets/signer.js", get(signer_js))
+        .route("/assets/app.js", get(app_js))
+        .route("/assets/app.css", get(app_css))
         .route("/api/qr", any(qr))
         .route("/api/login", any(auth::login))
         .route("/api/logout", any(auth::logout))
@@ -140,13 +143,27 @@ static SIGNER_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 
 async fn signer_js() -> Response {
+    asset("text/javascript; charset=utf-8", SIGNER_JS.as_str())
+}
+
+async fn app_js() -> Response {
+    asset("text/javascript; charset=utf-8", include_str!("app.js"))
+}
+
+async fn app_css() -> Response {
+    asset("text/css; charset=utf-8", include_str!("app.css"))
+}
+
+/// A file the page loads. `no-cache` revalidates on each load, so an upgrade
+/// never pairs a new page with an old script.
+fn asset(content_type: &'static str, body: &'static str) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        SIGNER_JS.as_str(),
+        body,
     )
         .into_response()
 }
