@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use torii_blackbox::http::nip11;
 use torii_blackbox::*;
 

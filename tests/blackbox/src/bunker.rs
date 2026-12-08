@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::{SinkExt, StreamExt};
 use nostr::nips::nip44;
 use nostr::prelude::*;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -95,12 +95,7 @@ impl FakeBunker {
     fn answer_with(&self, uri: &str, secret: Option<&str>) {
         let rest = uri.strip_prefix("nostrconnect://").expect("a nostrconnect:// URI");
         let (client, query) = rest.split_once('?').expect("a query");
-        let secret = secret.unwrap_or_else(|| {
-            query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("secret="))
-                .expect("a secret")
-        });
+        let secret = secret.unwrap_or_else(|| query.split('&').find_map(|kv| kv.strip_prefix("secret=")).expect("a secret"));
         let client = PublicKey::from_hex(client).expect("client pubkey");
         let body = json!({"id": hex::encode(rand_bytes()), "result": secret}).to_string();
         let _ = self.out.send(reply_event(&self.signer, &client, &body));
@@ -158,10 +153,7 @@ fn rand_bytes() -> [u8; 16] {
 
 fn reply_event(signer: &Keys, to: &PublicKey, body: &str) -> String {
     let content = nip44::encrypt(signer.secret_key(), to, body, nip44::Version::V2).expect("encrypt");
-    let ev = EventBuilder::new(Kind::from(24133u16), content)
-        .tag(Tag::public_key(*to))
-        .finalize(signer)
-        .expect("sign");
+    let ev = EventBuilder::new(Kind::from(24133u16), content).tag(Tag::public_key(*to)).finalize(signer).expect("sign");
     json!(["EVENT", ev]).to_string()
 }
 

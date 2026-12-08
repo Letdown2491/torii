@@ -31,10 +31,8 @@ pub async fn healthz(t: &Torii) -> u16 {
 /// success or `{"error": ".."}` on refusal.
 pub async fn nip86(t: &Torii, keys: Option<&Keys>, method: &str, params: Value) -> Value {
     let body = json!({"method": method, "params": params}).to_string();
-    let mut req = reqwest::Client::new()
-        .post(t.http_url())
-        .header("Content-Type", "application/nostr+json+rpc")
-        .body(body.clone());
+    let mut req =
+        reqwest::Client::new().post(t.http_url()).header("Content-Type", "application/nostr+json+rpc").body(body.clone());
     if let Some(keys) = keys {
         let hash = hex::encode(Sha256::digest(body.as_bytes()));
         let url = t.http_url();

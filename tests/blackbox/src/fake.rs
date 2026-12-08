@@ -313,13 +313,8 @@ fn neg_open(
 ) -> Result<(Negentropy<'static, NegentropyStorageVector>, String), String> {
     let mut storage = NegentropyStorageVector::new();
     for e in events.iter().filter(|e| matches(filter, e)) {
-        let id: [u8; 32] = hex::decode(e["id"].as_str().unwrap_or(""))
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or("bad id")?;
-        storage
-            .insert(e["created_at"].as_u64().unwrap_or(0), Id::from_byte_array(id))
-            .map_err(|e| format!("{e:?}"))?;
+        let id: [u8; 32] = hex::decode(e["id"].as_str().unwrap_or("")).ok().and_then(|b| b.try_into().ok()).ok_or("bad id")?;
+        storage.insert(e["created_at"].as_u64().unwrap_or(0), Id::from_byte_array(id)).map_err(|e| format!("{e:?}"))?;
     }
     storage.seal().map_err(|e| format!("{e:?}"))?;
     let mut neg = Negentropy::owned(storage, 0).map_err(|e| format!("{e:?}"))?;

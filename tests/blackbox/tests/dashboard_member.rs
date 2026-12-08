@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use torii_blackbox::dashboard::Dash;
 use torii_blackbox::*;
 
@@ -127,8 +127,7 @@ async fn inbox_and_outbox_pages() {
     let mut ca = t.authed(&a).await;
     ca.publish_ok(&relay_list(&a, &[&w.url], &[])).await;
     let notes: Vec<Event> = (0..3).map(|i| event_at(&a, 1, &format!("note {i}"), &[], now() - 100 + i)).collect();
-    let mentions: Vec<Event> =
-        (0..3).map(|i| event_at(&s, 1, &format!("hi A {i}"), &[&["p", &a_hex]], now() - 50 + i)).collect();
+    let mentions: Vec<Event> = (0..3).map(|i| event_at(&s, 1, &format!("hi A {i}"), &[&["p", &a_hex]], now() - 50 + i)).collect();
     for e in notes.iter().chain(&mentions) {
         ca.publish_ok(e).await;
     }
@@ -305,10 +304,7 @@ async fn trust_overrides_change_what_clients_get() {
     // don't need the web of trust, so this doesn't wait for it to reload.
     t.restart().await;
     let mut ca = t.authed(&a).await;
-    ca.query_until(inbox.clone(), ROUTE, "the overrides after a restart", |got| {
-        has_id(got, &sid) && !has_id(got, &fid)
-    })
-    .await;
+    ca.query_until(inbox.clone(), ROUTE, "the overrides after a restart", |got| has_id(got, &sid) && !has_id(got, &fid)).await;
     let d = Dash::signed_in(&t, &a).await;
     assert_eq!(d.post("/api/trust", &json!({"pubkey": pk(&f), "mode": "clear"})).await.status, 204);
     assert!(has_id(&ca.query(inbox).await, &fid), "a cleared block still hides the follow");
@@ -386,7 +382,8 @@ async fn the_circle_map_links_you_to_your_follows_and_theirs() {
     assert_eq!(via, want, "who connects A to C");
     // F1 and F2 each count the other.
     assert_eq!((nodes[i1]["score"].as_u64(), nodes[i2]["score"].as_u64()), (Some(1), Some(1)));
-    let mut links: Vec<(u64, u64)> = g["links"].as_array().unwrap().iter().map(|l| (l[0].as_u64().unwrap(), l[1].as_u64().unwrap())).collect();
+    let mut links: Vec<(u64, u64)> =
+        g["links"].as_array().unwrap().iter().map(|l| (l[0].as_u64().unwrap(), l[1].as_u64().unwrap())).collect();
     links.sort();
     let mut want = vec![(0, i1 as u64), (0, i2 as u64), (i1 as u64, ic as u64), (i2 as u64, ic as u64)];
     want.sort();

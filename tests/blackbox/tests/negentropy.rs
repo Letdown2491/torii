@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use torii_blackbox::dashboard::Dash;
 use torii_blackbox::*;
 
@@ -35,8 +35,7 @@ async fn reconcile_fills_gaps_and_skips_relays_that_cannot() {
     let d = Dash::signed_in(&t, &a).await;
     assert_eq!(d.post("/api/control?action=reconcile", &json!({})).await.status, 200);
     let missed_id = missed.id.to_hex();
-    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "the missed note, by reconcile", |got| has_id(got, &missed_id))
-        .await;
+    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "the missed note, by reconcile", |got| has_id(got, &missed_id)).await;
 
     let s = eventually(ROUTE, "both relays' NIP-77 verdicts", || async {
         let s = d.get("/api/stats").await.json();

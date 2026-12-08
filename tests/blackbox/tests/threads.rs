@@ -106,7 +106,8 @@ async fn comments_on_a_members_article_are_fetched_and_kept() {
     let coord = format!("30023:{}:essay", pk(&w.a));
     let (t, u) = (Keys::generate(), Keys::generate());
     let recent = event(&t, 1111, "nice essay", &[&["A", &coord], &["K", "30023"], &["a", &coord], &["k", "30023"]]);
-    let old = event_at(&u, 1111, "an old comment", &[&["A", &coord], &["K", "30023"], &["a", &coord], &["k", "30023"]], days_ago(40));
+    let old =
+        event_at(&u, 1111, "an old comment", &[&["A", &coord], &["K", "30023"], &["a", &coord], &["k", "30023"]], days_ago(40));
     w.ar.seed(&recent);
     w.ar.seed(&old);
     let mut cfg = ToriiConfig::members(&[&w.a, &w.b]).discovery(&[&w.disc.url]).comment_backfill(true);
@@ -117,8 +118,10 @@ async fn comments_on_a_members_article_are_fetched_and_kept() {
     // Go sweeps 90 s after startup.
     let (rid, oid) = (recent.id.to_hex(), old.id.to_hex());
     let comments = json!({"kinds": [1111], "#A": [coord]});
-    ca.query_until(comments.clone(), Duration::from_secs(150), "comments on A's article", |got| has_id(got, &rid) && has_id(got, &oid))
-        .await;
+    ca.query_until(comments.clone(), Duration::from_secs(150), "comments on A's article", |got| {
+        has_id(got, &rid) && has_id(got, &oid)
+    })
+    .await;
     let theirs = torii.authed(&w.b).await.query(comments.clone()).await;
     assert!(theirs.is_empty(), "B can read the comments on A's article");
 

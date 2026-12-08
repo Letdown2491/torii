@@ -75,10 +75,7 @@ impl Dash {
 
     pub async fn post(&self, path: &str, body: &Value) -> Resp {
         self.send(
-            self.http
-                .post(format!("{}{path}", self.base))
-                .header("Content-Type", "application/json")
-                .body(body.to_string()),
+            self.http.post(format!("{}{path}", self.base)).header("Content-Type", "application/json").body(body.to_string()),
         )
         .await
     }

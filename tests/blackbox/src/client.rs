@@ -68,10 +68,7 @@ impl Client {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut req = url.into_client_request()?;
         for (k, v) in headers {
-            req.headers_mut().insert(
-                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes())?,
-                v.parse()?,
-            );
+            req.headers_mut().insert(tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
         }
         let (ws, _) = connect_async(req).await.with_context(|| format!("connect {url}"))?;
         Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
@@ -194,9 +191,8 @@ impl Client {
         self.send(Value::Array(msg)).await?;
         let mut events = Vec::new();
         loop {
-            let v = self
-                .wait_for(QUICK, |v| (v[0] == "EVENT" || v[0] == "EOSE" || v[0] == "CLOSED") && v[1] == sub.as_str())
-                .await?;
+            let v =
+                self.wait_for(QUICK, |v| (v[0] == "EVENT" || v[0] == "EOSE" || v[0] == "CLOSED") && v[1] == sub.as_str()).await?;
             match v[0].as_str() {
                 Some("EVENT") => events.push(v[2].clone()),
                 Some("EOSE") => {
@@ -241,9 +237,8 @@ impl Client {
         self.send(json!(["REQ", sub, filter])).await?;
         let mut events = Vec::new();
         loop {
-            let v = self
-                .wait_for(QUICK, |v| (v[0] == "EVENT" || v[0] == "EOSE" || v[0] == "CLOSED") && v[1] == sub.as_str())
-                .await?;
+            let v =
+                self.wait_for(QUICK, |v| (v[0] == "EVENT" || v[0] == "EOSE" || v[0] == "CLOSED") && v[1] == sub.as_str()).await?;
             match v[0].as_str() {
                 Some("EVENT") => events.push(v[2].clone()),
                 Some("EOSE") => return Ok((sub, events)),
@@ -266,9 +261,7 @@ impl Client {
     pub async fn count(&mut self, filter: Value) -> Result<CountResult> {
         let sub = next_sub("c");
         self.send(json!(["COUNT", sub, filter])).await?;
-        let v = self
-            .wait_for(QUICK, |v| (v[0] == "COUNT" || v[0] == "CLOSED") && v[1] == sub.as_str())
-            .await?;
+        let v = self.wait_for(QUICK, |v| (v[0] == "COUNT" || v[0] == "CLOSED") && v[1] == sub.as_str()).await?;
         if v[0] == "COUNT" {
             Ok(CountResult::Count(v[2]["count"].as_u64().unwrap_or(0)))
         } else {
@@ -289,9 +282,7 @@ impl Client {
     }
 
     async fn neg_reply(&mut self, sub: &str) -> Result<NegReply> {
-        let v = self
-            .wait_for(QUICK, |v| (v[0] == "NEG-MSG" || v[0] == "NEG-ERR" || v[0] == "CLOSED") && v[1] == sub)
-            .await?;
+        let v = self.wait_for(QUICK, |v| (v[0] == "NEG-MSG" || v[0] == "NEG-ERR" || v[0] == "CLOSED") && v[1] == sub).await?;
         let s = v[2].as_str().unwrap_or("").to_string();
         Ok(match v[0].as_str() {
             Some("NEG-MSG") => NegReply::Msg(s),
@@ -303,7 +294,11 @@ impl Client {
     /// Run a full negentropy reconciliation for `filter` against the local set
     /// `local` of (created_at, id-hex). Returns (ids we have that the relay lacks,
     /// ids the relay has that we lack), or the relay's error/closed reason.
-    pub async fn negentropy(&mut self, filter: Value, local: &[(u64, String)]) -> Result<std::result::Result<(Vec<String>, Vec<String>), String>> {
+    pub async fn negentropy(
+        &mut self,
+        filter: Value,
+        local: &[(u64, String)],
+    ) -> Result<std::result::Result<(Vec<String>, Vec<String>), String>> {
         use negentropy::{Id, Negentropy, NegentropyStorageVector};
         let mut storage = NegentropyStorageVector::new();
         for (ts, id) in local {
@@ -321,9 +316,7 @@ impl Client {
                 NegReply::Msg(m) => m,
                 NegReply::Err(e) | NegReply::Closed(e) => return Ok(Err(e)),
             };
-            let next = neg
-                .reconcile_with_ids(&hex::decode(msg)?, &mut have, &mut need)
-                .map_err(|e| anyhow!("{e:?}"))?;
+            let next = neg.reconcile_with_ids(&hex::decode(msg)?, &mut have, &mut need).map_err(|e| anyhow!("{e:?}"))?;
             match next {
                 None => {
                     self.send(json!(["NEG-CLOSE", sub])).await?;

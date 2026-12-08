@@ -28,10 +28,7 @@ pub fn event(keys: &Keys, kind: u16, content: &str, tags: &[&[&str]]) -> Event {
 
 /// Sign an event with an explicit `created_at`.
 pub fn event_at(keys: &Keys, kind: u16, content: &str, tags: &[&[&str]], created_at: u64) -> Event {
-    let tags: Vec<Tag> = tags
-        .iter()
-        .map(|t| Tag::parse(t.iter().copied()).expect("valid tag"))
-        .collect();
+    let tags: Vec<Tag> = tags.iter().map(|t| Tag::parse(t.iter().copied()).expect("valid tag")).collect();
     EventBuilder::new(Kind::from(kind), content)
         .tags(tags)
         .custom_created_at(Timestamp::from(created_at))

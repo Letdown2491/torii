@@ -18,8 +18,8 @@ pub mod bunker;
 pub mod client;
 pub mod dashboard;
 pub mod fake;
-pub mod socks;
 pub mod http;
+pub mod socks;
 pub mod torii;
 pub mod util;
 

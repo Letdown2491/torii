@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use torii_blackbox::dashboard::Dash;
 use torii_blackbox::*;
 
@@ -37,7 +37,11 @@ async fn the_owner_sees_how_each_relay_feeds() {
     let (fr, gr) = (row(&s, &fw.url).unwrap(), row(&s, &gw.url).unwrap());
     assert_eq!((fr["authors"].as_u64(), fr["dead"].as_bool()), (Some(1), Some(false)), "{fr}");
     assert_ne!(fr["lastEventAgo"], "-", "{fr}");
-    assert_eq!((gr["authors"].as_u64(), gr["events"].as_u64(), gr["lastEventAgo"].as_str()), (Some(1), Some(0), Some("-")), "{gr}");
+    assert_eq!(
+        (gr["authors"].as_u64(), gr["events"].as_u64(), gr["lastEventAgo"].as_str()),
+        (Some(1), Some(0), Some("-")),
+        "{gr}"
+    );
     assert!(s["relays"].as_u64() >= Some(2), "{s}");
     assert!(s["productive"].as_u64() >= Some(1), "{s}");
     assert!(s["dead"].as_u64() >= Some(1), "{s}");

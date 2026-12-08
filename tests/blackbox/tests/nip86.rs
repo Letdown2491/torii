@@ -12,12 +12,7 @@ async fn can_read(t: &Torii, keys: &Keys) -> bool {
 }
 
 fn listed(resp: &serde_json::Value) -> Vec<String> {
-    resp["result"]
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .filter_map(|e| e["pubkey"].as_str().map(str::to_string))
-        .collect()
+    resp["result"].as_array().unwrap_or(&vec![]).iter().filter_map(|e| e["pubkey"].as_str().map(str::to_string)).collect()
 }
 
 #[tokio::test]

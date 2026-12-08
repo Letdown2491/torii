@@ -3,7 +3,7 @@
 //! fixtures/v0.38 was written by 0.38's own store code (legacygen.go, run in
 //! a v0.38.0 checkout), with a manifest of what went in.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use torii_blackbox::dashboard::Dash;
 use torii_blackbox::*;
 

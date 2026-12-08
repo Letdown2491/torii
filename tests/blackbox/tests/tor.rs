@@ -4,7 +4,7 @@
 //! itself, or dialed directly, would never reach them.
 
 use serde_json::json;
-use torii_blackbox::socks::{FakeSocks, onion_style};
+use torii_blackbox::socks::{onion_style, FakeSocks};
 use torii_blackbox::*;
 
 #[tokio::test]
@@ -23,8 +23,7 @@ async fn every_relay_is_reached_through_the_proxy() {
     let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc_u]).tor(&socks.addr)).await;
     let mut ca = t.authed(&a).await;
     let nid = note.id.to_hex();
-    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "F's note, ingested over the proxy", |got| has_id(got, &nid))
-        .await;
+    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "F's note, ingested over the proxy", |got| has_id(got, &nid)).await;
 
     let mine = event(&a, 1, "posted over tor", &[]);
     ca.publish_ok(&mine).await;

@@ -246,10 +246,8 @@ pub async fn login(
         return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let cfg = d.config();
-    if !d
-        .sessions
-        .allow_login(client_ip(peer.ip(), &headers, &cfg.trusted_proxies))
-    {
+    let ip = client_ip(peer.ip(), &headers, &cfg.trusted_proxies);
+    if !d.sessions.allow_login(ip) {
         return text_error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many sign-in attempts, wait a minute",
@@ -258,11 +256,18 @@ pub async fn login(
     let pk = match verify(&d, &headers, &uri, &body) {
         Ok(pk) => pk,
         Err(e) => {
+            // One line per refusal, with the address, for fail2ban. Sign-ins
+            // are capped per address above, so this can't flood the log.
+            eprintln!("dashboard: sign-in refused from {ip}: {e}");
             return text_error(StatusCode::UNAUTHORIZED, &format!("sign-in failed: {e}"));
         }
     };
     let role = Role::of(&cfg, &pk);
     if role == Role::None {
+        eprintln!(
+            "dashboard: sign-in refused from {ip}: {} is not a member",
+            pk.to_hex()
+        );
         return text_error(
             StatusCode::FORBIDDEN,
             "your key is not a member of this relay",

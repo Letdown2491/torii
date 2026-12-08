@@ -26,7 +26,8 @@ fn base(t: &Torii) -> String {
 /// Run the sign-in script; for `connect`, hand its URI to the bunker, after
 /// the impostor (if any) answers it first with the wrong secret.
 async fn sign_in(t: &Torii, bunker: &FakeBunker, impostor: Option<&FakeBunker>, mode: &str, arg: &str) -> Value {
-    let note = nip44::encrypt(bunker.user.secret_key(), &bunker.user.public_key(), "private bookmarks", nip44::Version::V2).unwrap();
+    let note =
+        nip44::encrypt(bunker.user.secret_key(), &bunker.user.public_key(), "private bookmarks", nip44::Version::V2).unwrap();
     let mut child = Command::new("node")
         .arg(js("signer_login.mjs"))
         .args([base(t).as_str(), mode, arg, note.as_str()])

@@ -2,7 +2,7 @@
 //! routes. Members see only their own numbers; only the owner sees the
 //! relay's and changes its settings, which apply live and survive a restart.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use torii_blackbox::dashboard::Dash;
 use torii_blackbox::http::nip86;
 use torii_blackbox::*;
@@ -113,10 +113,14 @@ async fn sign_in_refuses_bad_events() {
         ("a tampered event", tampered.to_string()),
         ("garbage", "not json".to_string()),
     ];
+    let refusals = cases.len();
     for (what, body) in cases {
         let r = d.post_login(body).await;
         assert_eq!(r.status, 401, "{what} signed in ({}): {}", r.status, r.text);
     }
+    // Each refusal is logged with the client's address, for fail2ban.
+    let log = t.log_tail(200);
+    assert_eq!(log.matches("dashboard: sign-in refused from 127.0.0.1").count(), refusals, "{log}");
 
     let good = d.login_event(&owner);
     assert_eq!(d.post_login(good.clone()).await.status, 200, "a good event was refused");
