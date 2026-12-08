@@ -225,11 +225,16 @@ impl Ingest {
             // Not the member: they're never filtered, and someone who follows
             // nobody gets an empty set, which hides nothing (as in Go).
             let mut set: HashSet<u64> = HashSet::new();
+            let mut cover = scope::WotCover {
+                follows: follows.len(),
+                found: 0,
+            };
             for f in &follows {
                 set.insert(scope::wot_key(f));
                 if let Some(list) =
                     tokio::task::block_in_place(|| self.state.view.latest(*f, Kind::ContactList))
                 {
+                    cover.found += 1;
                     set.extend(
                         list.tags
                             .public_keys()
@@ -238,11 +243,12 @@ impl Ingest {
                     );
                 }
             }
-            let size = set.len();
-            if !self.state.view.set_wot(*m, set) {
+            if !self.state.view.set_wot(*m, set, cover) {
                 eprintln!(
-                    "wot: kept the previous web of trust for {} (new load had {size})",
-                    &m.to_hex()[..8]
+                    "wot: kept the previous web of trust for {}: this load found follow lists for only {} of {} follows",
+                    &m.to_hex()[..8],
+                    cover.found,
+                    cover.follows
                 );
             }
         }

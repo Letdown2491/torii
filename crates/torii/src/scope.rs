@@ -193,6 +193,8 @@ pub struct View {
     /// first 8 bytes of each key: compact, and a false match is vanishingly
     /// unlikely. Absent or empty means not loaded yet, which hides nothing.
     wot: RwLock<HashMap<PublicKey, HashSet<u64>>>,
+    /// What each member's last accepted load covered.
+    wot_cover: std::sync::Mutex<HashMap<PublicKey, WotCover>>,
     /// Each member's own allow and block lists, refining the filter.
     trust: RwLock<HashMap<PublicKey, Trust>>,
     /// Per member, replies and comments torii fetched for conversations the
@@ -209,6 +211,14 @@ pub struct View {
 /// The share of the map past which fetched events are no longer stored.
 /// Retention starts pruning at 90%, before this.
 pub const FETCH_STOP: f64 = 0.95;
+
+/// A web-of-trust load's coverage: the member's follows, and how many of
+/// them had a follow list.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WotCover {
+    pub follows: usize,
+    pub found: usize,
+}
 
 /// Thread-context ids kept per member, as in Go torii.
 const MAX_THREAD_IDS_PER_MEMBER: usize = 50_000;
@@ -266,6 +276,7 @@ impl View {
             max_limit,
             wot_inbox: AtomicBool::new(wot_inbox),
             wot: RwLock::default(),
+            wot_cover: std::sync::Mutex::default(),
             trust: RwLock::default(),
             threads: RwLock::default(),
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -675,15 +686,29 @@ impl View {
         })
     }
 
-    /// failed load: empty, or under half the size of the one it would replace
-    /// (most likely follow lists that timed out, not real unfollowing). Hiding
-    /// someone real is worse than letting a stranger through for an hour.
-    pub fn set_wot(&self, member: PublicKey, set: HashSet<u64>) -> bool {
+    /// How many of the member's follows the load found a follow list for.
+    /// A load that found lists for under half the share the last one did
+    /// most likely lost them (a store error, lists not fetched yet), and is
+    /// refused: hiding someone real is worse than letting a stranger through
+    /// for an hour. The set's size alone can't tell: unfollowing someone
+    /// with a huge list rightly shrinks it, and a size guard would keep the
+    /// old set until a restart.
+    pub fn set_wot(&self, member: PublicKey, set: HashSet<u64>, cover: WotCover) -> bool {
         let mut wot = self.wot.write().unwrap();
-        let old = wot.get(&member).map_or(0, HashSet::len);
-        if set.is_empty() || set.len() < old / 2 {
+        let mut covers = self.wot_cover.lock().unwrap();
+        if cover.follows > 0 && cover.found == 0 {
             return false;
         }
+        if let Some(prev) = covers.get(&member)
+            && cover.follows > 0
+            && prev.follows > 0
+            // found/follows < (prev.found/prev.follows) / 2, without division
+            && (cover.found as u128) * (prev.follows as u128) * 2
+                < (prev.found as u128) * (cover.follows as u128)
+        {
+            return false;
+        }
+        covers.insert(member, cover);
         wot.insert(member, set);
         true
     }
@@ -691,6 +716,10 @@ impl View {
     /// Drop the sets of people who are no longer members.
     pub fn retain_wot(&self, members: &[PublicKey]) {
         self.wot.write().unwrap().retain(|m, _| members.contains(m));
+        self.wot_cover
+            .lock()
+            .unwrap()
+            .retain(|m, _| members.contains(m));
     }
 
     /// Entitled and not an inbox event the web-of-trust filter hides, or
@@ -1440,17 +1469,22 @@ mod tests {
         let (v, dir) = view();
         let m = Keys::generate().public_key();
         let set = |n: u64| (0..n).collect::<HashSet<u64>>();
+        let cover = |follows, found| WotCover { follows, found };
         assert!(
-            !v.set_wot(m, set(0)),
-            "an empty load replaced nothing and should be refused"
+            !v.set_wot(m, set(0), cover(10, 0)),
+            "a load that found no follow list at all should be refused"
         );
-        assert!(v.set_wot(m, set(100)));
+        assert!(v.set_wot(m, set(100_000), cover(10, 10)));
         assert!(
-            !v.set_wot(m, set(49)),
-            "a load under half the old size is refused"
+            !v.set_wot(m, set(40_000), cover(10, 4)),
+            "a load that lost most follow lists was accepted"
         );
-        assert!(v.set_wot(m, set(50)));
-        assert_eq!(v.wot.read().unwrap()[&m].len(), 50);
+        // Unfollowing someone with a huge list: everything found, the set
+        // much smaller. Accepted.
+        assert!(v.set_wot(m, set(1_000), cover(9, 9)));
+        assert_eq!(v.wot.read().unwrap()[&m].len(), 1_000);
+        // Following nobody hides nothing.
+        assert!(v.set_wot(m, set(0), cover(0, 0)));
         v.retain_wot(&[]);
         assert!(v.wot.read().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
