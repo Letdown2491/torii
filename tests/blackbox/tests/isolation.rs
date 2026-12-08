@@ -45,9 +45,15 @@ async fn members_do_not_see_each_others_posts() {
     a.publish_ok(&note).await;
 
     let mut b = w.t.authed(&w.b).await;
-    let by_author = b.query(json!({"authors": [pk(&w.a)]})).await;
-    assert!(by_author.is_empty(), "B read A's events by author: {by_author:?}");
+    // B's own note answers the same queries, so an empty answer can't mean
+    // the query itself is broken.
+    let own = event(&w.b, 1, "b's own note", &[]);
+    b.publish_ok(&own).await;
+    let by_author = b.query(json!({"authors": [pk(&w.a), pk(&w.b)]})).await;
+    assert!(has_id(&by_author, &own.id.to_hex()), "B's by-author query found nothing at all");
+    assert!(!has_id(&by_author, &note.id.to_hex()), "B read A's events by author: {by_author:?}");
     let unscoped = b.query(json!({"kinds": [1]})).await;
+    assert!(has_id(&unscoped, &own.id.to_hex()), "B's unscoped query found nothing at all");
     assert!(!has_id(&unscoped, &note.id.to_hex()), "an unscoped REQ leaked A's note to B");
 }
 
@@ -99,8 +105,13 @@ async fn contact_lists_that_tag_a_member_stay_private() {
     let mut a = w.t.authed(&w.a).await;
     let a_follows = follow_list(&w.a, &[&w.b]);
     a.publish_ok(&a_follows).await;
+    // A mention of B answers the same query, so it is known to work.
+    let b_hex = pk(&w.b);
+    let mention = event(&w.a, 1, "hi B", &[&["p", &b_hex]]);
+    a.publish_ok(&mention).await;
     let mut b = w.t.authed(&w.b).await;
-    let got = b.query(json!({"#p": [pk(&w.b)]})).await;
+    let got = b.query(json!({"#p": [b_hex]})).await;
+    assert!(has_id(&got, &mention.id.to_hex()), "B's #p query didn't find a mention of B");
     assert!(!has_id(&got, &a_follows.id.to_hex()), "B read A's contact list via its p-tag");
 }
 

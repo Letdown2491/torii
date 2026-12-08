@@ -210,7 +210,9 @@ async fn query_limit_and_order() {
     assert_eq!(ids, want, "limit 3 should return the 3 newest, newest first");
 
     let got = c.query(json!({"authors": [pk(&a)], "limit": 100})).await;
-    assert!(got.len() <= 5, "max_query_limit 5 was exceeded: {}", got.len());
+    let ids: Vec<&str> = got.iter().map(id_of).collect();
+    let want: Vec<String> = notes.iter().rev().take(5).map(|n| n.id.to_hex()).collect();
+    assert_eq!(ids, want, "limit 100 under max_query_limit 5 should return the 5 newest");
 
     let got = c.query(json!({"authors": [pk(&a)], "since": base + 30, "until": base + 50})).await;
     assert_eq!(got.len(), 3, "since/until should bound inclusively");

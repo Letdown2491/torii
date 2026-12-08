@@ -30,8 +30,16 @@ async fn strangers_are_filtered_but_replies_to_you_get_through() {
     let mut ca = t.authed(&a).await;
     ca.publish_ok(&own_note).await;
 
-    // The filter loads in the background; wait until it hides the stranger's
-    // mention, with everything collected first so "hidden" can't mean "never ingested".
+    // The filter loads in the background. Wait until the dashboard lists the
+    // stranger as held back, so "hidden" can't mean "never ingested" or
+    // "filter not loaded yet".
+    let dash = torii_blackbox::dashboard::Dash::signed_in(&t, &a).await;
+    let s_hex = pk(&s);
+    eventually(std::time::Duration::from_secs(90), "the stranger held back by the filter", || async {
+        let tr = dash.get("/api/trust").await.json();
+        tr["senders"].as_array()?.iter().any(|x| x["pubkey"] == s_hex.as_str()).then_some(())
+    })
+    .await;
     let inbox = json!({"#p": [a_hex], "kinds": [1, 7]});
     let ids = |evs: &[&nostr::prelude::Event]| evs.iter().map(|e| e.id.to_hex()).collect::<Vec<_>>();
     let kept = ids(&[&from_follow, &from_fof, &reply_from_stranger]);

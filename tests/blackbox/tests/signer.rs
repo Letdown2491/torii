@@ -168,5 +168,5 @@ async fn the_signers_nip44_matches_the_spec_vectors() {
     assert!(out.status.success(), "{text}");
     // 91 spec vectors, plus 9 checks of the extended length prefix (two of the
     // vectors' "invalid" lengths are valid since nips#1907).
-    assert!(text.contains("ok: 100"), "not every vector ran: {text}");
+    assert!(text.lines().any(|l| l.trim() == "ok: 100 NIP-44 vectors"), "not every vector ran: {text}");
 }

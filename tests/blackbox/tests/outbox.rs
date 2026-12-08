@@ -108,11 +108,18 @@ async fn gift_wraps_go_to_the_recipients_dm_relays_and_nowhere_else() {
     a.publish_ok(&wrap).await;
     let id = wrap.id.to_hex();
     arrives(&x_dm, &id, "the gift wrap on X's DM relay").await;
-    // A DM is not a public note: not on A's outbox, not on X's public inbox.
+    // A DM is not a public note: not on A's outbox, not on X's public inbox
+    // (checked after a settle, since a wrongful blast would come later).
+    // Mail for a non-member is routed, not kept: no member can ever read it.
+    // Asking as a member proves nothing (a wrap is only served to its
+    // recipient), so make X a member and ask as X.
+    tokio::time::sleep(SETTLE).await;
     assert!(!w.a_write.got(&id), "a gift wrap was blasted to the sender's write relay");
     assert!(!w.x_read.got(&id), "a gift wrap was sent to the recipient's NIP-65 read relay");
-    // Mail for a non-member is routed, not kept: no member can ever read it.
-    let got = a.query(json!({"ids": [id]})).await;
+    let r = torii_blackbox::http::nip86(&w.t, Some(&w.a), "allowpubkey", json!([pk(&w.x)])).await;
+    assert!(!torii_blackbox::http::is_error(&r), "{r}");
+    let mut x = w.t.authed(&w.x).await;
+    let got = x.query(json!({"ids": [id]})).await;
     assert!(got.is_empty(), "a gift wrap for a non-member was stored");
 }
 

@@ -35,7 +35,10 @@ async fn the_page_is_served_with_a_fresh_nonce() {
     assert!(!a.text.contains("{{"), "a template placeholder was left in the page");
     // Every script and stylesheet the page loads is served, as what it is.
     let assets: Vec<&str> = a.text.split("\"/assets/").skip(1).filter_map(|r| r.split('"').next()).collect();
-    assert!(assets.len() >= 3, "the page loads too few assets: {assets:?}");
+    let mut names = assets.clone();
+    names.sort();
+    names.dedup();
+    assert_eq!(names, ["app.css", "app.js", "circle.js", "icon.svg", "signer.js"], "the page's assets changed");
     for name in assets {
         let r = d.get(&format!("/assets/{name}")).await;
         assert_eq!(r.status, 200, "/assets/{name}");
@@ -211,7 +214,7 @@ async fn members_see_only_their_own_numbers() {
     let s = Dash::signed_in(&t, &owner).await.get("/api/stats").await.json();
     assert!(s.get("scoped").is_none(), "the owner got scoped stats: {s}");
     assert_eq!(s["owner"], pk(&owner));
-    assert!(s["stored"].as_u64() >= Some(3), "stored: {s}");
+    assert_eq!(s["stored"], 3, "stored: {s}");
     let notes = s["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == 1).map(|k| k["count"].clone());
     assert_eq!(notes, Some(json!(3)), "kind counts: {s}");
     assert!(s["dbBytes"].as_u64() > Some(0), "dbBytes: {s}");
