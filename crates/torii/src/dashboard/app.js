@@ -255,6 +255,8 @@ async function signIn(){
 let n46conn=null; // a nostrconnect:// handshake waiting for a signer
 function n46Msg(t){ $('loginmsg').textContent=t; }
 function n46Stop(){ if(n46conn){ const c=n46conn; n46conn=null; c.cancel(); } }
+// How a remote signer labels this session.
+function n46Meta(){ return {name:'torii', url:location.origin, image:location.origin+'/assets/icon.svg'}; }
 function n46Drop(){
   if(window.toriiSigner){ window.toriiSigner.close(); window.toriiSigner=null; }
   if(window.toriiNip46) toriiNip46.forget();
@@ -277,7 +279,7 @@ async function n46Done(S){
 async function n46Scan(){
   n46Stop(); n46Msg('');
   $('n46pastepane').hidden=true; $('n46scanpane').hidden=false;
-  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], url:location.origin, onAuthUrl:n46Auth}); }catch(e){ n46Msg(e.message); return; }
+  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], ...n46Meta(), onAuthUrl:n46Auth}); }catch(e){ n46Msg(e.message); return; }
   n46conn=c;
   $('n46link').href=c.uri; $('n46qrlink').href=c.uri; $('n46qr').removeAttribute('src');
   try{ const svg=await (await fetch('/api/qr',{method:'POST',body:c.uri})).text(); $('n46qr').src='data:image/svg+xml;base64,'+btoa(svg); }catch(e){}
@@ -291,7 +293,7 @@ async function n46Connect(){
   n46Stop();
   const uri=$('n46uri').value.trim(); if(!uri) return;
   $('n46go').disabled=true; n46Msg('Connecting to your signer. Approve it there if it asks…');
-  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth})); }
+  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth,meta:n46Meta()})); }
   catch(e){ n46Msg(e.message||'Could not connect to the signer.'); }
   $('n46go').disabled=false;
 }
@@ -310,7 +312,11 @@ if(window.toriiNip46){
   $('n46copy').onclick=async()=>{ if(!n46conn) return; try{ await navigator.clipboard.writeText(n46conn.uri); n46Msg('Link copied. Paste it into your signer.'); }catch(e){ n46Msg('Copy failed; use the button to open it instead.'); } };
   $('n46again').onclick=n46Again;
 } else { $('n46').hidden=true; }
-async function signOut(){ n46Stop(); n46Drop(); try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+async function signOut(){
+  n46Stop();
+  // Let a remote signer end its side of the session too (it waits at most a few seconds).
+  const S=window.toriiSigner; if(S&&S.logout){ try{ await S.logout(); }catch(e){} }
+  n46Drop(); try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
 $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };

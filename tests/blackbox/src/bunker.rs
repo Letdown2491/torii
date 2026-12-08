@@ -1,8 +1,8 @@
 //! A NIP-46 remote signer ("bunker") holding a member's key, for testing the
 //! dashboard's sign-in through one. It talks over a [`FakeRelay`] like a real
 //! bunker: kind 24133 requests to its own key, NIP-44 encrypted, answered
-//! the same way. It handles connect, get_public_key, sign_event and
-//! nip44_decrypt, and records every method it was asked for.
+//! the same way. It handles connect, get_public_key, sign_event,
+//! nip44_decrypt, switch_relays and logout, and records every request.
 
 use std::sync::{Arc, Mutex};
 
@@ -22,42 +22,57 @@ pub struct FakeBunker {
     pub signer: Keys,
     pub secret: String,
     relay: String,
-    methods: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<(String, Value)>>>,
+    switch_to: Arc<Mutex<Option<Vec<String>>>>,
     out: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+/// What each relay connection's task shares.
+#[derive(Clone)]
+struct Shared {
+    user: Keys,
+    signer: Keys,
+    secret: String,
+    requests: Arc<Mutex<Vec<(String, Value)>>>,
+    switch_to: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl FakeBunker {
     pub async fn start(relay: &FakeRelay, user: Keys) -> Self {
+        Self::start_on(&[relay], user).await
+    }
+
+    /// A bunker listening on several relays. Its bunker:// URI names only the
+    /// first, so a client finds the others through switch_relays.
+    pub async fn start_on(relays: &[&FakeRelay], user: Keys) -> Self {
         let signer = Keys::generate();
         let secret = hex::encode(rand_bytes());
-        let (ws, _) = connect_async(relay.url.as_str()).await.expect("bunker connects to its relay");
-        let (mut tx, mut rx) = ws.split();
-        let sub = json!(["REQ", "bunker", {"kinds": [24133], "#p": [signer.public_key().to_hex()]}]);
-        tx.send(Message::text(sub.to_string())).await.expect("subscribe");
-        let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let methods = Arc::new(Mutex::new(Vec::new()));
-        let (u, s, sec, m, reply) = (user.clone(), signer.clone(), secret.clone(), methods.clone(), out.clone());
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    msg = rx.next() => {
-                        let Some(Ok(Message::Text(t))) = msg else {
-                            if msg.is_none() { return } else { continue }
-                        };
-                        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                        if v[0] != "EVENT" { continue }
-                        let Ok(ev) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
-                        if let Some(answer) = answer(&u, &s, &sec, &m, &ev) {
-                            let _ = reply.send(answer);
-                        }
-                    }
-                    Some(text) = out_rx.recv() => {
-                        if tx.send(Message::text(text)).await.is_err() { return }
-                    }
-                }
-            }
-        });
-        Self { user, signer, secret, relay: relay.url.clone(), methods, out }
+        let sh = Shared {
+            user: user.clone(),
+            signer: signer.clone(),
+            secret: secret.clone(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            switch_to: Arc::new(Mutex::new(None)),
+        };
+        let mut out = None;
+        for relay in relays {
+            let tx = listen(relay, sh.clone()).await;
+            out.get_or_insert(tx);
+        }
+        Self {
+            user,
+            signer,
+            secret,
+            relay: relays[0].url.clone(),
+            requests: sh.requests,
+            switch_to: sh.switch_to,
+            out: out.expect("at least one relay"),
+        }
+    }
+
+    /// Answer switch_relays with these relays (by default it answers null).
+    pub fn switch_to(&self, relays: &[&str]) {
+        *self.switch_to.lock().unwrap() = Some(relays.iter().map(|r| r.to_string()).collect());
     }
 
     /// The bunker:// URI a user pastes into the sign-in page.
@@ -93,8 +108,45 @@ impl FakeBunker {
 
     /// The methods clients asked for, in order.
     pub fn methods(&self) -> Vec<String> {
-        self.methods.lock().unwrap().clone()
+        self.requests.lock().unwrap().iter().map(|(m, _)| m.clone()).collect()
     }
+
+    /// The params of the first request for `method`.
+    pub fn params_of(&self, method: &str) -> Option<Value> {
+        self.requests.lock().unwrap().iter().find(|(m, _)| m == method).map(|(_, p)| p.clone())
+    }
+}
+
+/// Subscribe on `relay` and answer what arrives there, on the same relay.
+/// Returns a sender for messages to publish on it.
+async fn listen(relay: &FakeRelay, sh: Shared) -> tokio::sync::mpsc::UnboundedSender<String> {
+    let (ws, _) = connect_async(relay.url.as_str()).await.expect("bunker connects to its relay");
+    let (mut tx, mut rx) = ws.split();
+    let sub = json!(["REQ", "bunker", {"kinds": [24133], "#p": [sh.signer.public_key().to_hex()]}]);
+    tx.send(Message::text(sub.to_string())).await.expect("subscribe");
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let reply = out.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = rx.next() => {
+                    let Some(Ok(Message::Text(t))) = msg else {
+                        if msg.is_none() { return } else { continue }
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                    if v[0] != "EVENT" { continue }
+                    let Ok(ev) = serde_json::from_value::<Event>(v[2].clone()) else { continue };
+                    if let Some(answer) = answer(&sh, &ev) {
+                        let _ = reply.send(answer);
+                    }
+                }
+                Some(text) = out_rx.recv() => {
+                    if tx.send(Message::text(text)).await.is_err() { return }
+                }
+            }
+        }
+    });
+    out
 }
 
 fn rand_bytes() -> [u8; 16] {
@@ -114,7 +166,8 @@ fn reply_event(signer: &Keys, to: &PublicKey, body: &str) -> String {
 }
 
 /// One request in, one reply out (or none, for what isn't for us).
-fn answer(user: &Keys, signer: &Keys, secret: &str, methods: &Mutex<Vec<String>>, ev: &Event) -> Option<String> {
+fn answer(sh: &Shared, ev: &Event) -> Option<String> {
+    let (user, signer, secret) = (&sh.user, &sh.signer, sh.secret.as_str());
     if ev.kind.as_u16() != 24133 || ev.verify().is_err() {
         return None;
     }
@@ -122,8 +175,8 @@ fn answer(user: &Keys, signer: &Keys, secret: &str, methods: &Mutex<Vec<String>>
     let req: Value = serde_json::from_str(&plain).ok()?;
     let id = req["id"].as_str()?.to_string();
     let method = req["method"].as_str()?.to_string();
-    methods.lock().unwrap().push(method.clone());
     let p = &req["params"];
+    sh.requests.lock().unwrap().push((method.clone(), p.clone()));
     let result: Result<String, String> = match method.as_str() {
         "connect" if p[1] == secret => Ok("ack".into()),
         "connect" => Err("wrong secret".into()),
@@ -148,6 +201,9 @@ fn answer(user: &Keys, signer: &Keys, secret: &str, methods: &Mutex<Vec<String>>
             nip44::decrypt(user.secret_key(), &other, p[1].as_str()?).ok()
         })()
         .ok_or_else(|| "can't decrypt".to_string()),
+        // A JSON-encoded relay list, or "null" to stay where the client is.
+        "switch_relays" => Ok(serde_json::to_string(&*sh.switch_to.lock().unwrap()).unwrap()),
+        "logout" => Ok("ack".into()),
         other => Err(format!("{other} not supported")),
     };
     let body = match result {

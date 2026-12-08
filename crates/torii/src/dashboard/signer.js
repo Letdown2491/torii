@@ -16,6 +16,8 @@ const PERMS = 'sign_event:27235,sign_event:10002,sign_event:10050,sign_event:5,s
 const STORE_KEY = 'torii.nip46';
 const CONNECT_TIMEOUT = 5 * 60 * 1000; // time to approve on a phone
 const REQUEST_TIMEOUT = 2 * 60 * 1000;
+const SWITCH_TIMEOUT = 15 * 1000; // a signer that predates switch_relays may never answer
+const LOGOUT_TIMEOUT = 3 * 1000; // sign-out shouldn't wait on the signer
 
 const te = new TextEncoder();
 const td = new TextDecoder('utf-8', { fatal: true });
@@ -225,6 +227,7 @@ class Session {
     this.secret = secret || null; this.onAuthUrl = onAuthUrl || (() => {});
     this.pending = new Map(); this.keys = new Map();
     this.waiting = null; // a nostrconnect:// handshake in progress
+    this.switched = Promise.resolve(); // settles once switch_relays has been asked
     this.relays = new Relays(relays, { kinds: [NIP46_KIND], '#p': [this.pub] }, (ev) => this.receive(ev));
   }
   async convKey(pub) {
@@ -270,6 +273,28 @@ class Session {
     }
     return answer;
   }
+  // NIP-46: ask the signer which relays to use, and move there. Signers
+  // answer with a list, or null to stay; one that predates switch_relays may
+  // not answer at all, so this never holds anything up.
+  async switchRelays() {
+    let r;
+    try { r = await this.request('switch_relays', [], SWITCH_TIMEOUT); } catch (e) { return; }
+    if (typeof r === 'string') { try { r = JSON.parse(r); } catch (e) { return; } }
+    if (!Array.isArray(r)) return;
+    let urls;
+    try { urls = relayList(r); } catch (e) { return; }
+    if (urls.join(' ') === this.relayUrls.join(' ')) return;
+    const old = this.relays;
+    this.relayUrls = urls;
+    this.relays = new Relays(urls, old.filter, old.onEvent);
+    old.close();
+    if (this.user) save(this);
+  }
+  // NIP-46: tell the signer this session is over. A courtesy: deleting the
+  // session key is what actually ends it.
+  async logout() {
+    try { await this.request('logout', [], LOGOUT_TIMEOUT); } catch (e) {}
+  }
   close() { this.relays.close(); for (const p of this.pending.values()) clearTimeout(p.timer); this.pending.clear(); }
 }
 
@@ -295,6 +320,7 @@ function signerFor(s) {
       encrypt: (pub, text) => s.request('nip04_encrypt', [pub, text]),
       decrypt: (pub, ct) => s.request('nip04_decrypt', [pub, ct]),
     },
+    async logout() { await s.logout(); s.close(); },
     close() { s.close(); },
   };
 }
@@ -319,33 +345,46 @@ async function finish(s) {
   if (!isHex64(user)) throw new Error('the signer gave no public key');
   s.user = user;
   save(s);
+  s.switched = s.switchRelays();
   return signerFor(s);
+}
+
+// What a signer shows for this session (NIP-46 client metadata).
+function clientMeta({ name = 'torii', url = '', image = '' } = {}) {
+  const m = { name };
+  if (url) m.url = url;
+  if (image) m.image = image;
+  return m;
 }
 
 window.toriiNip46 = {
   PERMS,
   // A bunker:// URI from the signer: bunker://<signer pubkey>?relay=…&secret=…
-  async fromBunker(uri, { onAuthUrl } = {}) {
+  // `meta` ({name, url, image}) tells the signer who is connecting: a
+  // bunker URI carries nothing about the client, unlike nostrconnect://.
+  async fromBunker(uri, { onAuthUrl, meta } = {}) {
     let u;
     try { u = new URL(String(uri).trim()); } catch (e) { throw new Error('not a bunker:// URI'); }
     const remote = (u.host || u.pathname.replace(/^\/+/, '')).toLowerCase();
     if (u.protocol !== 'bunker:' || !isHex64(remote)) throw new Error('not a bunker:// URI');
     const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(u.searchParams.getAll('relay')), remote, onAuthUrl });
     try {
-      const ack = await s.request('connect', [remote, u.searchParams.get('secret') || '', PERMS], CONNECT_TIMEOUT);
+      const params = [remote, u.searchParams.get('secret') || '', PERMS, JSON.stringify(clientMeta(meta))];
+      const ack = await s.request('connect', params, CONNECT_TIMEOUT);
       if (ack !== 'ack' && ack !== u.searchParams.get('secret')) throw new Error('the signer refused the connection');
       return await finish(s);
     } catch (e) { s.close(); throw e; }
   },
   // Make a nostrconnect:// URI for a signer to scan or open. `ready` settles
   // once the signer answers it and says which account it signs for.
-  nostrConnect({ relays, name = 'torii', url = '', onAuthUrl } = {}) {
+  nostrConnect({ relays, name = 'torii', url = '', image = '', onAuthUrl } = {}) {
     const secret = hex(rand(16));
     const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(relays), secret, onAuthUrl });
     const q = new URLSearchParams();
     for (const r of s.relayUrls) q.append('relay', r);
     q.set('secret', secret); q.set('perms', PERMS); q.set('name', name);
     if (url) q.set('url', url);
+    if (image) q.set('image', image);
     const uri = 'nostrconnect://' + s.pub + '?' + q.toString();
     let cancel;
     const ready = new Promise((resolve, reject) => {
@@ -360,9 +399,12 @@ window.toriiNip46 = {
     let saved;
     try { saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); } catch (e) { return null; }
     if (!saved || !isHex64(saved.sk) || !isHex64(saved.remote) || !isHex64(saved.user)) return null;
+    let s;
     try {
-      return signerFor(new Session({ sk: unhex(saved.sk), relays: relayList(saved.relays || []), remote: saved.remote, user: saved.user }));
+      s = new Session({ sk: unhex(saved.sk), relays: relayList(saved.relays || []), remote: saved.remote, user: saved.user });
     } catch (e) { return null; }
+    s.switched = s.switchRelays();
+    return signerFor(s);
   },
   savedUser() {
     try { const s = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); return s && s.user; } catch (e) { return null; }

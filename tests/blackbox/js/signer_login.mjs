@@ -13,15 +13,20 @@ const [base, mode, arg, ciphertext] = process.argv.slice(2);
 const { api } = await loadSigner(base);
 const out = {};
 
+// What the page sends a signer about itself (NIP-46 client metadata).
+const meta = { name: 'torii', url: base, image: base + '/assets/icon.svg' };
 let signer;
 if (mode === 'bunker') {
-  signer = await api.fromBunker(arg);
+  signer = await api.fromBunker(arg, { meta });
 } else {
-  const c = api.nostrConnect({ relays: [arg] });
+  const c = api.nostrConnect({ relays: [arg], ...meta });
   console.log('URI ' + c.uri);
   signer = await c.ready;
 }
 out.pubkey = await signer.getPublicKey();
+// The relays the session uses once the signer has answered switch_relays.
+await signer.session.switched;
+out.relays = signer.session.relayUrls;
 
 async function signIn(s) {
   const evt = { kind: 27235, created_at: Math.floor(Date.now() / 1000), tags: [['u', base + '/api/login'], ['method', 'POST']], content: '' };
@@ -41,9 +46,11 @@ await new Promise((r) => setTimeout(r, 1100));
 const restored = api.restore();
 out.restoredPubkey = restored && (await restored.getPublicKey());
 out.restoredLogin = restored ? await signIn(restored) : null;
+if (restored) { await restored.session.switched; restored.close(); }
 api.forget();
 out.afterForget = api.restore() === null;
+// Signing out tells the signer to end the session.
+await signer.logout();
 
 console.log('RESULT ' + JSON.stringify(out));
-signer.close(); if (restored) restored.close();
 process.exit(0);

@@ -72,6 +72,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/assets/app.js", get(app_js))
         .route("/assets/app.css", get(app_css))
         .route("/assets/circle.js", get(circle_js))
+        .route("/assets/icon.svg", get(icon_svg))
         .route("/api/qr", any(qr))
         .route("/api/login", any(auth::login))
         .route("/api/logout", any(auth::logout))
@@ -154,6 +155,12 @@ async fn app_js() -> Response {
 
 async fn circle_js() -> Response {
     asset("text/javascript; charset=utf-8", include_str!("circle.js"))
+}
+
+/// torii's mark, for remote signers to show beside the session (NIP-46
+/// client metadata). The page's favicon is the same drawing, inline.
+async fn icon_svg() -> Response {
+    asset("image/svg+xml", include_str!("icon.svg"))
 }
 
 async fn app_css() -> Response {

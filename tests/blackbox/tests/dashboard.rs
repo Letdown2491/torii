@@ -39,7 +39,11 @@ async fn the_page_is_served_with_a_fresh_nonce() {
     for name in assets {
         let r = d.get(&format!("/assets/{name}")).await;
         assert_eq!(r.status, 200, "/assets/{name}");
-        let want = if name.ends_with(".css") { "text/css" } else { "text/javascript" };
+        let want = match name.rsplit('.').next() {
+            Some("css") => "text/css",
+            Some("svg") => "image/svg+xml",
+            _ => "text/javascript",
+        };
         assert!(r.header("content-type").starts_with(want), "/assets/{name}: {}", r.header("content-type"));
         assert_eq!(r.header("x-content-type-options"), "nosniff", "/assets/{name}");
     }

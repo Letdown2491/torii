@@ -40,6 +40,7 @@ async fn sign_in(t: &Torii, bunker: &FakeBunker, impostor: Option<&FakeBunker>, 
         while let Some(line) = lines.next_line().await.unwrap() {
             if let Some(uri) = line.strip_prefix("URI ") {
                 assert!(uri.contains("perms=") && uri.contains("secret="), "{uri}");
+                assert!(uri.contains("name=torii") && uri.contains("image="), "the URI doesn't say who is asking: {uri}");
                 if let Some(i) = impostor {
                     i.accept_wrongly(uri);
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -64,6 +65,10 @@ fn check(r: &Value, bunker: &FakeBunker) {
     assert_eq!(r["restoredPubkey"], me, "a reload lost the signer: {r}");
     assert_eq!(r["restoredLogin"]["status"], 200, "{r}");
     assert_eq!(r["afterForget"], true, "{r}");
+    // NIP-46: asked where to talk after connecting, told when the session ends.
+    let m = bunker.methods();
+    assert!(m.contains(&"switch_relays".to_string()), "never asked switch_relays: {m:?}");
+    assert_eq!(m.last().map(String::as_str), Some("logout"), "sign-out didn't tell the signer: {m:?}");
 }
 
 #[tokio::test]
@@ -76,6 +81,14 @@ async fn sign_in_with_a_bunker_uri() {
     check(&r, &bunker);
     let m = bunker.methods();
     assert_eq!(m.first().map(String::as_str), Some("connect"), "{m:?}");
+    // A bunker:// URI says nothing about the client, so connect does (NIP-46
+    // client metadata, the fourth param), with perms as the third.
+    let p = bunker.params_of("connect").unwrap();
+    assert!(p[2].as_str().is_some_and(|s| s.contains("sign_event")), "perms: {p}");
+    let meta: Value = serde_json::from_str(p[3].as_str().expect("client metadata")).expect("metadata JSON");
+    assert_eq!(meta["name"], "torii", "{meta}");
+    assert_eq!(meta["url"], base(&t), "{meta}");
+    assert!(meta["image"].as_str().is_some_and(|i| i.ends_with("/assets/icon.svg")), "{meta}");
     assert!(m.contains(&"sign_event".to_string()) && m.contains(&"nip44_decrypt".to_string()), "{m:?}");
 
     // A wrong secret is refused.
@@ -103,6 +116,24 @@ async fn sign_in_by_scanning_a_nostrconnect_uri() {
     let t = Torii::start(ToriiConfig::members(&[&a])).await;
     let r = sign_in(&t, &bunker, Some(&impostor), "connect", &relay.url).await;
     check(&r, &bunker);
+}
+
+/// A signer that moves its users to other relays answers switch_relays with
+/// them, and the session moves: the rest of the sign-in runs there, and a
+/// reload connects there.
+#[tokio::test]
+async fn the_signer_can_move_the_session_to_other_relays() {
+    let a = Keys::generate();
+    let (old, new) = (FakeRelay::start().await, FakeRelay::start().await);
+    let bunker = FakeBunker::start_on(&[&old, &new], a.clone()).await;
+    bunker.switch_to(&[new.url.as_str()]);
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let r = sign_in(&t, &bunker, None, "bunker", &bunker.uri()).await;
+    check(&r, &bunker);
+    assert_eq!(r["relays"], serde_json::json!([new.url]), "{r}");
+    let asked = |relay: &FakeRelay| relay.received().iter().filter(|e| e["kind"] == 24133).count();
+    // On the new relay: sign_event, nip44_decrypt, the reload's switch_relays and logout at least.
+    assert!(asked(&new) >= 4, "the session didn't move: {} requests on the new relay", asked(&new));
 }
 
 /// The sign-in page asks the server for the nostrconnect:// QR code.
