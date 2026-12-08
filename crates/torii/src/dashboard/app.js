@@ -126,9 +126,23 @@ function showLogin(setup){
   if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
   $('login').hidden=false;
   const s=!!setup;
-  $('signin').hidden=s; $('signinfine').hidden=s; $('setupmsg').hidden=!s; $('n46').hidden=s;
+  $('signinfine').hidden=s; $('setupmsg').hidden=!s; $('n46').hidden=s;
   $('n46again').hidden=s||!(window.toriiNip46&&toriiNip46.savedUser());
   $('loginsub').textContent=s?'No members are configured yet.':'This relay is private. Sign in with your nostr key to continue.';
+  if(s){ $('signin').hidden=true; return; }
+  // Extensions can add window.nostr a moment after the page loads, so look
+  // again for a few seconds before settling on "no extension".
+  showSignInChoices();
+  for(const ms of [300,1000,2500]) setTimeout(()=>{ if(!$('login').hidden) showSignInChoices(); },ms);
+}
+// A NIP-07 extension puts window.nostr on the page. Offer it only when there
+// is one; otherwise a remote signer is the way in.
+function hasExtension(){ return !!(window.nostr&&typeof window.nostr.signEvent==='function'); }
+function showSignInChoices(){
+  const ext=hasExtension();
+  $('signin').hidden=!ext;
+  $('n46or').textContent=ext?'or use a remote signer (NIP-46)':'Sign in with a remote signer (NIP-46)';
+  $('n46scan').classList.toggle('p',!ext);
 }
 function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); pollImport(); }
 function applyIdentity(r,pubkey){
