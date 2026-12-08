@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.39.0 (unreleased)
+## v0.39.0 (2026-12-08)
 
 torii is now written in Rust. It keeps the same config, dashboard and behaviour, moves your events over by itself on first start, and adds remote-signer sign-in and a map of your circle.
 

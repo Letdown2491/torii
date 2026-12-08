@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["tests/blackbox"]
 
 [workspace.package]
-version = "0.39.0-dev"
+version = "0.39.0"
 edition = "2024"
 license = "MIT"
 publish = false
