@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::AppState;
-use crate::scope::{Member, Saved, View};
+use crate::scope::{Member, Saved, View, matches_nothing};
 
 const AUTH_WINDOW_SECS: u64 = 600;
+/// How many keys one connection may authenticate as (NIP-42 allows several).
+const MAX_AUTHED: usize = 16;
 /// Keepalive as Go torii's relay framework: a ping every 30 s, the
 /// connection dropped after 60 s with nothing from the client (a pong
 /// counts), and 10 s for each write.
@@ -27,7 +29,8 @@ struct Session {
     challenge: String,
     /// The URL this connection must sign NIP-42 AUTH for.
     relay_url: String,
-    authed: Option<PublicKey>,
+    /// Every key this connection authenticated as, in order.
+    authed: Vec<PublicKey>,
     subs: HashMap<String, Vec<Filter>>,
     neg: HashMap<String, Negentropy<'static, NegentropyStorageVector>>,
 }
@@ -39,11 +42,22 @@ enum Gate {
 }
 
 impl Session {
-    /// The member token for this connection, re-checked against the live
-    /// allowlist so a ban applies to connections that are already open.
-    fn member(&self, view: &View) -> Result<Member, Gate> {
-        let pk = self.authed.ok_or(Gate::AuthRequired)?;
-        view.access().admit(pk).ok_or(Gate::Restricted)
+    /// The members this connection is authenticated as, re-checked against
+    /// the live allowlist so a ban applies to connections already open.
+    fn members(&self, view: &View) -> Result<Vec<Member>, Gate> {
+        if self.authed.is_empty() {
+            return Err(Gate::AuthRequired);
+        }
+        let ms: Vec<Member> = self
+            .authed
+            .iter()
+            .filter_map(|pk| view.access().admit(*pk))
+            .collect();
+        if ms.is_empty() {
+            Err(Gate::Restricted)
+        } else {
+            Ok(ms)
+        }
     }
 }
 
@@ -67,7 +81,7 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
     let mut s = Session {
         challenge: hex::encode(challenge),
         relay_url,
-        authed: None,
+        authed: Vec::new(),
         subs: HashMap::new(),
         neg: HashMap::new(),
     };
@@ -75,6 +89,14 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
     let mut live = state.live.subscribe();
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = Instant::now();
+    // NIP-42: a relay that advertises auth_required challenges at once.
+    let hello = json!(["AUTH", s.challenge]).to_string();
+    if !matches!(
+        tokio::time::timeout(WRITE_WAIT, tx.send(Message::text(hello))).await,
+        Ok(Ok(()))
+    ) {
+        return;
+    }
     loop {
         let out: Vec<Message> = tokio::select! {
             msg = rx.next() => {
@@ -115,10 +137,10 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
 
 /// Live delivery: matching subscriptions, filtered by entitlement.
 fn deliver(s: &Session, view: &View, ev: &Event) -> Vec<Value> {
-    let Ok(m) = s.member(view) else {
+    let Ok(ms) = s.members(view) else {
         return Vec::new();
     };
-    if !view.can_serve(&m, ev) {
+    if !view.can_serve(&ms, ev) {
         return Vec::new();
     }
     s.subs
@@ -146,8 +168,16 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
     match msg {
         ClientMessage::Auth(ev) => {
             let ok = check_auth(s, &ev);
-            if ok.is_ok() {
-                s.authed = Some(ev.pubkey);
+            let ok = ok.and_then(|()| {
+                if !s.authed.contains(&ev.pubkey) && s.authed.len() >= MAX_AUTHED {
+                    return Err(format!(
+                        "restricted: at most {MAX_AUTHED} keys per connection"
+                    ));
+                }
+                Ok(())
+            });
+            if ok.is_ok() && !s.authed.contains(&ev.pubkey) {
+                s.authed.push(ev.pubkey);
             }
             vec![json!([
                 "OK",
@@ -160,8 +190,8 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
             if let Err(e) = ev.verify() {
                 return vec![json!(["OK", ev.id, false, format!("invalid: {e}")])];
             }
-            let m = match s.member(view) {
-                Ok(m) => m,
+            let ms = match s.members(view) {
+                Ok(ms) => ms,
                 Err(g) => {
                     let mut out = vec![json!(["OK", ev.id, false, gate_reason(&g, "write to")])];
                     if matches!(g, Gate::AuthRequired) {
@@ -170,6 +200,12 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
                     return out;
                 }
             };
+            // Written as its author when the connection is authenticated as
+            // them, otherwise as the first member.
+            let m = *ms
+                .iter()
+                .find(|m| m.pubkey() == ev.pubkey)
+                .unwrap_or(&ms[0]);
             if ev.is_protected() && m.pubkey() != ev.pubkey {
                 return vec![json!([
                     "OK",
@@ -212,23 +248,34 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
             filters,
         } => {
             let sub = subscription_id.to_string();
-            let m = match s.member(view) {
-                Ok(m) => m,
+            let ms = match s.members(view) {
+                Ok(ms) => ms,
                 Err(g) => return closed(s, &sub, &g, "read from"),
             };
             let mut out = Vec::new();
+            // NIP-67: "finish" when every filter came back short of its page,
+            // so nothing that matched was left out.
+            let mut finished = true;
             for f in &filters {
-                match view.read(&m, f) {
-                    Ok(evs) => out.extend(evs.into_iter().map(|ev| json!(["EVENT", sub, ev]))),
+                match view.read(&ms, f) {
+                    Ok(evs) => {
+                        finished &= matches_nothing(f) || evs.len() < view.page_limit(f);
+                        out.extend(evs.into_iter().map(|ev| json!(["EVENT", sub, ev])));
+                    }
                     Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")])],
                 }
             }
-            out.push(json!(["EOSE", sub]));
-            // A pure by-id REQ needs no live listener.
+            out.push(if finished {
+                json!(["EOSE", sub, ["finish"]])
+            } else {
+                json!(["EOSE", sub])
+            });
+            // A by-id REQ needs no live listener, and nor does a filter that
+            // can match nothing.
             let live: Vec<Filter> = filters
                 .into_iter()
                 .map(|f| f.into_owned())
-                .filter(|f| f.ids.as_ref().is_none_or(|i| i.is_empty()))
+                .filter(|f| f.ids.is_none() && !matches_nothing(f))
                 .collect();
             if !live.is_empty() {
                 s.subs.insert(sub, live);
@@ -244,8 +291,8 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
             filter,
         } => {
             let sub = subscription_id.to_string();
-            match s.member(view) {
-                Ok(m) => match view.count(&m, &filter) {
+            match s.members(view) {
+                Ok(ms) => match view.count(&ms, &filter) {
                     Ok(n) => vec![json!(["COUNT", sub, {"count": n}])],
                     Err(e) => vec![json!(["CLOSED", sub, format!("error: {e}")])],
                 },
@@ -258,11 +305,11 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
             initial_message,
         } => {
             let sub = subscription_id.to_string();
-            let m = match s.member(view) {
-                Ok(m) => m,
+            let ms = match s.members(view) {
+                Ok(ms) => ms,
                 Err(g) => return closed(s, &sub, &g, "sync with"),
             };
-            match neg_open(view, &m, &filter, &initial_message) {
+            match neg_open(view, &ms, &filter, &initial_message) {
                 Ok((neg, reply)) => {
                     s.neg.insert(sub.clone(), neg);
                     vec![json!(["NEG-MSG", sub, reply])]
@@ -276,7 +323,7 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
         } => {
             let sub = subscription_id.to_string();
             // The session was opened by a member; re-check in case of a ban.
-            if let Err(g) = s.member(view) {
+            if let Err(g) = s.members(view) {
                 s.neg.remove(&sub);
                 return closed(s, &sub, &g, "sync with");
             }
@@ -313,13 +360,13 @@ fn closed(s: &Session, sub: &str, g: &Gate, verb: &str) -> Vec<Value> {
 
 fn neg_open(
     view: &View,
-    m: &Member,
+    ms: &[Member],
     filter: &Filter,
     init_hex: &str,
 ) -> Result<(Negentropy<'static, NegentropyStorageVector>, String), String> {
     let mut storage = NegentropyStorageVector::new();
     for (ts, id) in view
-        .negentropy_items(m, filter)
+        .negentropy_items(ms, filter)
         .map_err(|e| e.to_string())?
     {
         storage

@@ -87,11 +87,16 @@ function chacha20(key, nonce, data) {
 }
 
 // ---- NIP-44 v2 ----
+// Plaintexts of 65,536 bytes and over carry a 6-byte length prefix (two zero
+// bytes, then a u32). torii caps them at 4 MiB, far beyond any event a relay
+// would carry, and checks the payload's size before decoding it.
+const NIP44_EXTENDED = 65536;
+const NIP44_MAX_PLAIN = 4 << 20;
 const nip44 = {
   conversationKey: (sk, pubHex) => hmac(te.encode('nip44-v2'), sharedX(sk, pubHex)),
   paddedLen(len) {
     if (len <= 32) return 32;
-    const next = 1 << (Math.floor(Math.log2(len - 1)) + 1);
+    const next = 2 ** (32 - Math.clz32(len - 1)); // the power of two above len - 1
     const chunk = next <= 256 ? 32 : next / 8;
     return chunk * (Math.floor((len - 1) / chunk) + 1);
   },
@@ -106,9 +111,12 @@ const nip44 = {
   },
   async encrypt(ck, text, nonce = rand(32)) {
     const p = te.encode(text);
-    if (p.length < 1 || p.length > 65535) throw new Error('invalid plaintext length');
-    const padded = new Uint8Array(2 + nip44.paddedLen(p.length));
-    padded[0] = p.length >> 8; padded[1] = p.length & 255; padded.set(p, 2);
+    if (p.length < 1 || p.length > NIP44_MAX_PLAIN) throw new Error('invalid plaintext length');
+    const pre = p.length < NIP44_EXTENDED ? 2 : 6;
+    const padded = new Uint8Array(pre + nip44.paddedLen(p.length));
+    const view = new DataView(padded.buffer);
+    if (pre === 2) view.setUint16(0, p.length); else view.setUint32(2, p.length);
+    padded.set(p, pre);
     const k = await nip44.messageKeys(ck, nonce);
     const ct = chacha20(k.key, k.nonce, padded);
     const mac = await hmac(k.mac, concat(nonce, ct));
@@ -116,9 +124,10 @@ const nip44 = {
   },
   async decrypt(ck, payload) {
     if (typeof payload !== 'string' || payload[0] === '#') throw new Error('unknown version');
-    if (payload.length < 132 || payload.length > 87472) throw new Error('invalid payload size');
+    const maxData = 65 + 6 + nip44.paddedLen(NIP44_MAX_PLAIN);
+    if (payload.length < 132 || payload.length > Math.ceil(maxData / 3) * 4) throw new Error('invalid payload size');
     const d = unb64(payload);
-    if (d.length < 99 || d.length > 65603) throw new Error('invalid data size');
+    if (d.length < 99 || d.length > maxData) throw new Error('invalid data size');
     if (d[0] !== 2) throw new Error('unknown version');
     const nonce = d.slice(1, 33), ct = d.slice(33, d.length - 32), mac = d.slice(d.length - 32);
     const k = await nip44.messageKeys(ck, nonce);
@@ -127,9 +136,15 @@ const nip44 = {
     for (let i = 0; i < 32; i++) diff |= want[i] ^ mac[i];
     if (diff) throw new Error('invalid MAC');
     const padded = chacha20(k.key, k.nonce, ct);
-    const len = (padded[0] << 8) | padded[1];
-    if (len < 1 || padded.length !== 2 + nip44.paddedLen(len)) throw new Error('invalid padding');
-    return td.decode(padded.subarray(2, 2 + len));
+    const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+    let len = view.getUint16(0), pre = 2;
+    if (len === 0) {
+      if (padded.length < 6) throw new Error('invalid padding');
+      len = view.getUint32(2); pre = 6;
+      if (len < NIP44_EXTENDED) throw new Error('invalid padding');
+    }
+    if (len < 1 || padded.length !== pre + nip44.paddedLen(len)) throw new Error('invalid padding');
+    return td.decode(padded.subarray(pre, pre + len));
   },
 };
 
@@ -355,6 +370,8 @@ window.toriiNip46 = {
   forget() { try { localStorage.removeItem(STORE_KEY); } catch (e) {} },
   // For tests.
   _nip44: nip44,
+  _chacha20: chacha20,
+  _hmac: hmac,
   _finalize: finalize,
   _pub: (sk) => hex(schnorr.getPublicKey(sk)),
   _hex: { hex, unhex },

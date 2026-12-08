@@ -14,6 +14,31 @@ use torii_store::{Cursor, Reader, Store, Stub};
 /// Kinds where a p-tag means "addressed to you" (the inbox), as in Go torii.
 const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
 const GIFT_WRAP: u16 = 1059;
+/// NIP-59's ephemeral gift wrap: a DM for whoever is connected, never stored.
+const EPHEMERAL_GIFT_WRAP: u16 = 21059;
+/// Kinds that are private to their author (NIP-78 app data, NIP-37 drafts,
+/// their checkpoints and the private-relay list): served to no one else.
+const AUTHOR_ONLY: [u16; 5] = [78, 1234, 10013, 30078, 31234];
+
+fn is_gift_wrap(k: u16) -> bool {
+    k == GIFT_WRAP || k == EPHEMERAL_GIFT_WRAP
+}
+
+/// Kinds only their author or their recipient may read, whoever else holds
+/// the id.
+fn is_private(k: u16) -> bool {
+    is_gift_wrap(k) || AUTHOR_ONLY.contains(&k)
+}
+
+/// NIP-01: an empty list in a filter (`"authors": []`) can't be satisfied,
+/// so the filter matches nothing. The store reads an empty list as no
+/// condition, so these never reach it.
+pub fn matches_nothing(f: &Filter) -> bool {
+    f.ids.as_ref().is_some_and(|v| v.is_empty())
+        || f.authors.as_ref().is_some_and(|v| v.is_empty())
+        || f.kinds.as_ref().is_some_and(|v| v.is_empty())
+        || f.generic_tags.values().any(|v| v.is_empty())
+}
 
 /// Proof that a connection authenticated as a current member. The field is
 /// private: the only constructor is [`Access::admit`].
@@ -601,7 +626,17 @@ impl View {
         }
         // Context of a conversation the member is in. They asked for this
         // thread, so the WoT filter doesn't apply to it.
-        self.in_thread(m, &ev.id)
+        !is_private(ev.kind.as_u16()) && self.in_thread(m, &ev.id)
+    }
+
+    /// Whether any of a connection's members may see `ev`.
+    fn visible_any(
+        &self,
+        ms: &[Member],
+        ev: &Event,
+        lookup: impl Fn(&EventId) -> Option<Event>,
+    ) -> bool {
+        ms.iter().any(|m| self.visible(m, ev, &lookup))
     }
 
     /// An inbox event from outside the member's web of trust, as in Go torii:
@@ -693,7 +728,7 @@ impl View {
             .pubkey(me);
         let inbox_total = self.store.count(&inbox, |_, _| true).unwrap_or(0);
         let shown = if self.wot_inbox() {
-            self.count(m, &inbox).unwrap_or(0)
+            self.count(std::slice::from_ref(m), &inbox).unwrap_or(0)
         } else {
             inbox_total
         };
@@ -720,8 +755,16 @@ impl View {
     /// your follows' events, and inbox kinds (or gift wraps) that p-tag you.
     pub fn entitled(&self, m: &Member, ev: &Event) -> bool {
         let me = m.pubkey();
+        let k = ev.kind.as_u16();
+        if AUTHOR_ONLY.contains(&k) {
+            return ev.pubkey == me;
+        }
         if ev.pubkey == me {
             return true;
+        }
+        // A wrap's author is a throwaway key: only the recipient counts.
+        if is_gift_wrap(k) {
+            return ev.tags.public_keys().any(|p| p == me);
         }
         if self
             .follows
@@ -732,43 +775,59 @@ impl View {
         {
             return true;
         }
-        let k = ev.kind.as_u16();
-        if !INBOX_KINDS.contains(&k) && k != GIFT_WRAP {
+        if !INBOX_KINDS.contains(&k) {
             return false;
         }
         ev.tags.public_keys().any(|p| p == me)
     }
 
-    /// Live delivery check: the same rules, plus NIP-40.
-    pub fn can_serve(&self, m: &Member, ev: &Event) -> bool {
+    /// Live delivery check: the same rules, plus NIP-40. `ms` are the members
+    /// a connection authenticated as (NIP-42 allows several).
+    pub fn can_serve(&self, ms: &[Member], ev: &Event) -> bool {
         !torii_store::expired(ev, Timestamp::now().as_secs())
-            && self.visible(m, ev, |id| self.store.get(id).ok().flatten())
+            && self.visible_any(ms, ev, |id| self.store.get(id).ok().flatten())
     }
 
-    /// REQ. A pure by-id lookup passes through: the caller already holds the
-    /// id (a thread parent, a quoted note) and the content is public.
-    pub fn read(&self, m: &Member, filter: &Filter) -> Result<Vec<Event>> {
-        let limit = filter.limit.unwrap_or(self.max_limit).min(self.max_limit);
-        let by_id = filter.ids.as_ref().is_some_and(|ids| !ids.is_empty());
+    /// The page size a REQ gets: the filter's limit, capped by torii's.
+    pub fn page_limit(&self, filter: &Filter) -> usize {
+        filter.limit.unwrap_or(self.max_limit).min(self.max_limit)
+    }
+
+    /// REQ. A by-id lookup of a public event passes through: the caller
+    /// already holds the id (a thread parent, a quoted note). Private kinds
+    /// (DMs, author-only data) never do.
+    pub fn read(&self, ms: &[Member], filter: &Filter) -> Result<Vec<Event>> {
+        if matches_nothing(filter) {
+            return Ok(Vec::new());
+        }
+        let limit = self.page_limit(filter);
+        let by_id = filter.ids.is_some();
         self.store.query(filter, limit, |e, r| {
-            by_id || self.visible(m, e, |id| r.get(id).ok().flatten())
+            (by_id && !is_private(e.kind.as_u16()))
+                || self.visible_any(ms, e, |id| r.get(id).ok().flatten())
         })
     }
 
-    /// COUNT: exactly how many events a REQ would let this member see, so it
-    /// can never reveal anything a REQ wouldn't.
-    pub fn count(&self, m: &Member, filter: &Filter) -> Result<usize> {
+    /// COUNT: exactly how many events a REQ would let these members see, so
+    /// it can never reveal anything a REQ wouldn't.
+    pub fn count(&self, ms: &[Member], filter: &Filter) -> Result<usize> {
+        if matches_nothing(filter) {
+            return Ok(0);
+        }
         self.store.count(filter, |e, r| {
-            self.visible(m, e, |id| r.get(id).ok().flatten())
+            self.visible_any(ms, e, |id| r.get(id).ok().flatten())
         })
     }
 
-    /// NIP-77 items: the member's scoped view, unlimited.
-    pub fn negentropy_items(&self, m: &Member, filter: &Filter) -> Result<Vec<(u64, [u8; 32])>> {
+    /// NIP-77 items: the members' scoped view, unlimited.
+    pub fn negentropy_items(&self, ms: &[Member], filter: &Filter) -> Result<Vec<(u64, [u8; 32])>> {
+        if matches_nothing(filter) {
+            return Ok(Vec::new());
+        }
         Ok(self
             .store
             .query(filter, usize::MAX, |e, r| {
-                self.visible(m, e, |id| r.get(id).ok().flatten())
+                self.visible_any(ms, e, |id| r.get(id).ok().flatten())
             })?
             .into_iter()
             .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))

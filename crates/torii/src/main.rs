@@ -235,14 +235,12 @@ async fn root(
         .and_then(|a| a.to_str().ok())
         .is_some_and(|a| a.contains("application/nostr+json"));
     if wants_nip11 {
-        let info = json!({
+        let mut info = json!({
             "name": state.cfg.relay_info.name,
             "description": state.cfg.relay_info.description,
-            "icon": state.cfg.relay_info.icon,
-            "contact": state.cfg.relay_info.contact,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
-            "supported_nips": [1, 9, 11, 40, 42, 45, 70, 77, 86],
+            "supported_nips": [1, 9, 11, 40, 42, 45, 67, 70, 77, 86],
             "limitation": {
                 "auth_required": true,
                 "restricted_writes": true,
@@ -250,11 +248,18 @@ async fn root(
                 "max_message_length": MAX_MESSAGE_BYTES,
             },
         });
+        // Unset fields are left out, not sent empty: "" isn't a URL.
+        for (k, v) in [
+            ("icon", &state.cfg.relay_info.icon),
+            ("contact", &state.cfg.relay_info.contact),
+        ] {
+            if !v.is_empty() {
+                info[k] = json!(v);
+            }
+        }
         return (
-            [
-                (header::CONTENT_TYPE, "application/nostr+json"),
-                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-            ],
+            [(header::CONTENT_TYPE, "application/nostr+json")],
+            cors(),
             Json(info),
         )
             .into_response();
@@ -271,12 +276,32 @@ async fn management(
     body: Bytes,
 ) -> Response {
     let url = base_url(&state, &headers, "http");
-    let resp = nip86::handle(state, headers, url, body.to_vec()).await;
+    let (status, resp) = nip86::handle(state, headers, url, body.to_vec()).await;
     (
+        status,
         [(header::CONTENT_TYPE, "application/nostr+json+rpc")],
+        cors(),
         Json(resp),
     )
         .into_response()
+}
+
+/// NIP-11 asks for all three CORS headers, so web clients can read the
+/// relay's information (and, with NIP-98 auth, call NIP-86).
+fn cors() -> [(header::HeaderName, &'static str); 3] {
+    [
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        (
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Accept, Authorization, Content-Type",
+        ),
+        (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS"),
+    ]
+}
+
+/// A browser's CORS preflight for the relay URL.
+async fn preflight() -> Response {
+    (StatusCode::NO_CONTENT, cors()).into_response()
 }
 
 #[tokio::main]
@@ -365,7 +390,7 @@ async fn main() -> anyhow::Result<()> {
     // The dashboard shares the relay port unless it has an address of its own,
     // which keeps the sign-in and settings off a public relay port.
     let mut app = Router::new()
-        .route("/", get(root).post(management))
+        .route("/", get(root).post(management).options(preflight))
         .route("/healthz", get(dashboard::health))
         .with_state(state.clone());
     if cfg.dashboard.listen_addr.is_empty() {

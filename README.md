@@ -152,18 +152,15 @@ purpose. Point a normal nostr client at it, but know what to expect:
 torii is a *relay*, so it speaks the relay wire protocol strictly and stores
 everything else type-agnostically.
 
-- **Serve to spec:** NIP-01 (incl. replaceable/addressable keep-newest),
-  NIP-11, NIP-42 (auth), NIP-09 (author-only deletes), NIP-40 (expiration),
-  NIP-45 (count), NIP-70 (protected), NIP-77 (negentropy).
-- **Consume for routing/discovery (not served/advertised):** NIP-65 (relay
-  lists), NIP-02 (follows), NIP-66 (relay-liveness monitors, used to *find*
-  productive sources; torii never announces itself).
+- **Serve to spec:** NIP-01 (incl. replaceable/addressable keep-newest, and empty filter lists matching nothing), NIP-11 (with CORS), NIP-42 (auth, challenged on connect, several keys per connection), NIP-09 (author-only deletes), NIP-40 (expiration), NIP-45 (count), NIP-67 (`finish` on EOSE when nothing was left out), NIP-70 (protected), NIP-77 (negentropy).
+- **Private by kind:** DMs (NIP-17/59 gift wraps, including ephemeral kind 21059) go only to their recipient, and app data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) only to their author, even to a member who has the event's id.
+- **Consume for routing/discovery (not served/advertised):** NIP-65 (relay lists), NIP-02 (follows).
 - **Admin:** NIP-86 management API (owner-only HTTP control plane).
 - **Store type-agnostically:** every content kind (notes, comments, articles,
   pictures, videos, highlights, wiki, calendar, code, lists, zaps, …).
 - **Deliberately not:** announcing via NIP-66; public/open writes.
 
-Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
+Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`.
 
 ## Build plan
 
@@ -186,7 +183,7 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 | **13** | NIP-17/59 encrypted DM zone, blind transport (collect + route gift wraps), kind:10050 management, DM history import · **done ✓** |
 | **14** | Web-of-Trust inbox filter (degree≤2), on by default, with a WoT dashboard tab (filtered-account review, allow/block, circle follow suggestions) · **done ✓** |
 | **15** | Rewrite in Rust, checked against the Go build by a shared black-box suite · **done ✓** |
-|  | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
+|  | *(deferred)* NIP-50 full-text search; NIP-66 source discovery |
 
 ## Contributing & license
 

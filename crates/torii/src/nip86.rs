@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
 use nostr::prelude::*;
 use serde_json::{Value, json};
@@ -60,11 +60,21 @@ fn nip98(headers: &HeaderMap, url: &str, body: &[u8]) -> Result<PublicKey, Strin
     Ok(ev.pubkey)
 }
 
-pub async fn handle(state: Arc<AppState>, headers: HeaderMap, url: String, body: Vec<u8>) -> Value {
-    let caller = match nip98(&headers, &url, &body) {
-        Ok(pk) => pk,
-        Err(e) => return err(e),
-    };
+/// A missing or invalid Authorization header is a 401; everything after
+/// that answers 200, with any error in the body.
+pub async fn handle(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    url: String,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
+    match nip98(&headers, &url, &body) {
+        Ok(caller) => (StatusCode::OK, call(state, caller, body).await),
+        Err(e) => (StatusCode::UNAUTHORIZED, err(e)),
+    }
+}
+
+async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
     // Ownership is read from the config file on each call, as in Go torii, so a
     // hand edit or a restart can't leave a stale owner in memory.
     let cfg = match Config::load(&state.config_path) {
@@ -86,7 +96,8 @@ pub async fn handle(state: Arc<AppState>, headers: HeaderMap, url: String, body:
     let access = state.view.access();
     match req["method"].as_str().unwrap_or("") {
         "supportedmethods" => {
-            json!({"result": ["supportedmethods", "listallowedpubkeys", "allowpubkey", "banpubkey"]})
+            // The others, as NIP-86 asks.
+            json!({"result": ["listallowedpubkeys", "allowpubkey", "banpubkey"]})
         }
         "listallowedpubkeys" => {
             let list: Vec<Value> = cfg

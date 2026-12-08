@@ -131,5 +131,7 @@ async fn the_signers_nip44_matches_the_spec_vectors() {
     let out = Command::new("node").arg(js("nip44_vectors.mjs")).arg(base(&t)).output().await.expect("run node");
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("ok: 93"), "not every vector ran: {text}");
+    // 91 spec vectors, plus 9 checks of the extended length prefix (two of the
+    // vectors' "invalid" lengths are valid since nips#1907).
+    assert!(text.contains("ok: 100"), "not every vector ran: {text}");
 }
