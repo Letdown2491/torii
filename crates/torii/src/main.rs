@@ -393,14 +393,7 @@ async fn main() -> anyhow::Result<()> {
     );
     view.load_follows();
     let view = Arc::new(view);
-    let discovery: Vec<String> = if cfg.discovery.relays.is_empty() {
-        DEFAULT_DISCOVERY_RELAYS
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        cfg.discovery.relays.clone()
-    };
+    let discovery = cfg.discovery_relays();
     let personal = Arc::new(personal::Personal::load(&cfg.data_dir));
     // A file that doesn't parse is moved aside, so the next change doesn't
     // overwrite every member's lists with just that change.

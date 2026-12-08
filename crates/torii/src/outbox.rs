@@ -36,13 +36,6 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(1800); // "has no list", reme
 const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// Where kind:10050 lists are looked up when torii doesn't have one.
-const DM_LIST_INDEXERS: [&str; 3] = [
-    "wss://purplepag.es",
-    "wss://nos.lol",
-    "wss://relay.primal.net",
-];
-
 /// Kinds whose p-tags mean "tell this person": they also go to the tagged
 /// people's read relays. Follow lists, profiles and relay lists carry p-tags
 /// too, but must not.
@@ -398,8 +391,7 @@ impl Outbox {
 
     /// Someone's kind:10050 DM relays. Empty if they haven't opted in.
     pub async fn dm_relays(&self, pk: PublicKey) -> Vec<String> {
-        let indexers: Vec<String> = DM_LIST_INDEXERS.iter().map(|s| s.to_string()).collect();
-        let Some(ev) = self.list(pk, Kind::from(10050), &indexers).await else {
+        let Some(ev) = self.list(pk, Kind::from(10050), &self.discovery()).await else {
             return Vec::new();
         };
         ev.tags

@@ -98,11 +98,19 @@ pub async fn socks_connect(proxy: &str, host: &str, port: u16) -> Result<TcpStre
 }
 
 /// Wait until the proxy can open a circuit (Tor has bootstrapped), up to
-/// `limit`, so the first resolve doesn't fail and cache empty answers.
-pub async fn wait_for_tor(proxy: &str, limit: Duration) -> bool {
+/// `limit`, so the first resolve doesn't fail and cache empty answers. The
+/// probe dials the first of `relays` (the discovery relays torii is about
+/// to use), so it reveals nothing they won't see anyway.
+pub async fn wait_for_tor(proxy: &str, relays: &[String], limit: Duration) -> bool {
+    let Some((host, port)) = relays.iter().find_map(|r| {
+        let u = url::Url::parse(r).ok()?;
+        Some((u.host_str()?.to_string(), u.port_or_known_default()?))
+    }) else {
+        return false;
+    };
     let deadline = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < deadline {
-        let probe = socks_connect(proxy, "relay.primal.net", 443);
+        let probe = socks_connect(proxy, &host, port);
         if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(20), probe).await {
             return true;
         }

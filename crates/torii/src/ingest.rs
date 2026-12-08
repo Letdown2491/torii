@@ -109,21 +109,11 @@ impl Ingest {
         Config::load_or(&self.state.config_path, &self.state.cfg)
     }
 
-    fn discovery(&self, cfg: &Config) -> Vec<String> {
-        if cfg.discovery.relays.is_empty() {
-            crate::DEFAULT_DISCOVERY_RELAYS
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            cfg.discovery.relays.clone()
-        }
-    }
-
     pub async fn run(self: Arc<Self>) {
         if let Some(proxy) = crate::net::tor_proxy() {
             eprintln!("tor: waiting for a circuit before resolving the follow graph...");
-            if crate::net::wait_for_tor(&proxy, Duration::from_secs(120)).await {
+            let probe = self.conf().discovery_relays();
+            if crate::net::wait_for_tor(&proxy, &probe, Duration::from_secs(120)).await {
                 eprintln!("tor: circuit ready");
             } else {
                 eprintln!("tor: WARNING no circuit after 120s, resolution may be degraded");
@@ -159,7 +149,9 @@ impl Ingest {
         if members.is_empty() {
             return BTreeSet::new();
         }
-        let disc = self.discovery(&cfg);
+        let disc = cfg.discovery_relays();
+        // The outbox looks up relay and DM-relay lists on the same relays.
+        self.state.outbox.set_discovery(disc.clone());
         let filter = Filter::new()
             .authors(members.clone())
             .kind(Kind::ContactList);
@@ -207,7 +199,7 @@ impl Ingest {
     /// from the store, topped up from the discovery relays.
     async fn load_wot(&self) {
         let cfg = self.conf();
-        let disc = plausible(&self.discovery(&cfg));
+        let disc = plausible(&cfg.discovery_relays());
         let members = cfg.member_keys();
         for m in &members {
             let follows: Vec<PublicKey> =
@@ -280,7 +272,7 @@ impl Ingest {
     /// Start a new generation for `authors`, replacing the running one.
     async fn start(self: Arc<Self>, authors: BTreeSet<PublicKey>, backfill: bool) {
         let cfg = self.conf();
-        let disc = self.discovery(&cfg);
+        let disc = cfg.discovery_relays();
         let members = cfg.member_keys();
 
         // Relay lists and profiles in a few batched queries, so routing can

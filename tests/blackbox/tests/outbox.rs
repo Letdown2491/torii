@@ -116,6 +116,19 @@ async fn gift_wraps_go_to_the_recipients_dm_relays_and_nowhere_else() {
     assert!(got.is_empty(), "a gift wrap for a non-member was stored");
 }
 
+/// DM-relay lists are looked up on the configured discovery relays, not on a
+/// fixed set of public ones.
+#[tokio::test]
+async fn dm_relay_lists_come_from_the_configured_discovery_relays() {
+    let w = world().await;
+    let x_dm = FakeRelay::start().await;
+    w._disc.seed(&dm_relay_list(&w.x, &[&x_dm.url]));
+    let mut a = w.t.authed(&w.a).await;
+    let wrap = gift_wrap(&w.x);
+    a.publish_ok(&wrap).await;
+    arrives(&x_dm, &wrap.id.to_hex(), "the gift wrap, routed by a list from the discovery relay").await;
+}
+
 #[tokio::test]
 async fn gift_wraps_for_members_are_kept_for_them() {
     let a = Keys::generate();
