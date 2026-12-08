@@ -538,13 +538,33 @@ pub struct Store {
     map_size: usize,
     /// None only inside a compaction swap, under the write lock.
     inner: RwLock<Option<Inner>>,
-    /// Writers hold this. Compaction takes it for the whole copy, so no write
-    /// can land after the copy's snapshot and be lost in the swap. Always
-    /// taken before `inner`.
+    /// Writers hold this, and record what they changed in `journal` while
+    /// it holds a compaction's log. Always taken before `inner`.
     writes: Mutex<()>,
     /// Saves waiting for the next commit (see [`Store::save`]).
     queue: Mutex<Queue>,
+    /// While compacting: the writes made since the copy began, replayed onto
+    /// the copy before the swap (see [`Store::compact`]).
+    journal: Mutex<Journal>,
 }
+
+/// Writes made during a compaction's copy.
+#[derive(Default)]
+struct Journal {
+    /// Some while a compaction is copying.
+    ops: Option<Vec<Op>>,
+    /// More writes came in than the journal holds: this compaction is off.
+    overflow: bool,
+}
+
+enum Op {
+    Save(Event),
+    Delete(Vec<EventId>),
+}
+
+/// The most writes a compaction replays; past it, it gives up and tries
+/// again later.
+const JOURNAL_MAX: usize = 200_000;
 
 #[derive(Default)]
 struct Queue {
@@ -600,7 +620,33 @@ impl Store {
             inner: RwLock::new(Some(Inner::open(dir, map_size)?)),
             writes: Mutex::new(()),
             queue: Mutex::new(Queue::default()),
+            journal: Mutex::new(Journal::default()),
         })
+    }
+
+    /// Record writes for a compaction in progress. Called with `writes` held.
+    fn note(&self, ops: impl FnOnce() -> Vec<Op>) {
+        let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(log) = j.ops.as_mut() else {
+            return;
+        };
+        let ops = ops();
+        if log.len() + ops.len() > JOURNAL_MAX {
+            j.ops = None;
+            j.overflow = true;
+        } else {
+            log.extend(ops);
+        }
+    }
+
+    /// Record the events of a batch that were stored.
+    fn note_saved<'a>(&self, saved: impl Iterator<Item = (&'a Event, bool)>) {
+        self.note(|| {
+            saved
+                .filter(|(_, stored)| *stored)
+                .map(|(ev, _)| Op::Save(ev.clone()))
+                .collect()
+        });
     }
 
     fn with<T>(&self, f: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
@@ -662,10 +708,16 @@ impl Store {
         let results: Vec<Result<Saved>> = {
             let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
             let evs: Vec<&Event> = batch.iter().map(|p| &p.ev).collect();
-            match self.with(|i| i.save_many(&evs)) {
+            let results: Vec<Result<Saved>> = match self.with(|i| i.save_many(&evs)) {
                 Ok(saved) => saved.into_iter().map(Ok).collect(),
                 Err(_) => evs.iter().map(|ev| self.with(|i| i.save(ev))).collect(),
-            }
+            };
+            self.note_saved(
+                evs.iter()
+                    .zip(&results)
+                    .map(|(ev, r)| (*ev, matches!(r, Ok(Saved::Stored { .. })))),
+            );
+            results
         };
         let mut mine = None;
         for (p, r) in batch.into_iter().zip(results) {
@@ -688,13 +740,27 @@ impl Store {
 
     /// Save many events in one transaction (one disk sync).
     pub fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
-        self.writing(|i| i.save_many(&evs.iter().collect::<Vec<_>>()))
+        self.writing(|i| {
+            let saved = i.save_many(&evs.iter().collect::<Vec<_>>())?;
+            self.note_saved(
+                evs.iter()
+                    .zip(&saved)
+                    .map(|(ev, s)| (ev, matches!(s, Saved::Stored { .. }))),
+            );
+            Ok(saved)
+        })
     }
 
     /// Delete events by id in one transaction. Missing ids are skipped.
     /// Returns how many were removed.
     pub fn delete(&self, ids: &[EventId]) -> Result<usize> {
-        self.writing(|i| i.delete(ids))
+        self.writing(|i| {
+            let n = i.delete(ids)?;
+            if n > 0 {
+                self.note(|| vec![Op::Delete(ids.to_vec())]);
+            }
+            Ok(n)
+        })
     }
 
     /// One event by id, expired or not.
@@ -765,12 +831,15 @@ impl Store {
     /// If anything fails, the original store is put back. A crash midway is
     /// sorted out by the next [`Store::open`].
     pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {
-        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let (tmp, old) = (sibling(&self.dir, "compact"), sibling(&self.dir, "old"));
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&old);
 
-        let before = self.with(|i| {
+        // Start the journal, then copy with writes going on: everything
+        // written from here is replayed onto the copy. A write that lands
+        // before the copy's snapshot is in both; replaying it again changes
+        // nothing.
+        let worth = self.with(|i| {
             let file = i.file_bytes()?;
             let used = i.used_bytes()?;
             if file < floor_bytes
@@ -789,17 +858,47 @@ impl Store {
                 eprintln!("store: compaction deferred: not enough free disk for the copy");
                 return Ok(None);
             }
-            i.copy_compact_to(&tmp)?;
             Ok(Some(file))
-        });
-        let before = match before {
-            Ok(Some(b)) => b,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp);
-                return Err(e);
-            }
+        })?;
+        let Some(before) = worth else {
+            return Ok(None);
         };
+        {
+            let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Journal {
+                ops: Some(Vec::new()),
+                overflow: false,
+            };
+        }
+        let stop_journal = || {
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Journal::default();
+        };
+        if let Err(e) = self.with(|i| i.copy_compact_to(&tmp)) {
+            stop_journal();
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+
+        // Writes wait from here: replay the journal onto the copy, then swap.
+        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let journal =
+            std::mem::take(&mut *self.journal.lock().unwrap_or_else(PoisonError::into_inner));
+        let Some(ops) = journal.ops.filter(|_| !journal.overflow) else {
+            let _ = std::fs::remove_dir_all(&tmp);
+            eprintln!(
+                "store: compaction skipped: more than {JOURNAL_MAX} writes came in during the copy"
+            );
+            return Ok(None);
+        };
+        let replayed = Inner::open(&tmp, self.map_size).and_then(|copy| {
+            let r = replay(&copy, &ops);
+            copy.close();
+            r
+        });
+        if let Err(e) = replayed {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
 
         let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(live) = g.take() {
@@ -812,7 +911,17 @@ impl Store {
         });
         if let Err(e) = swapped {
             let _ = std::fs::remove_dir_all(&tmp);
-            *g = Some(Inner::open(&self.dir, self.map_size)?);
+            // Reopen the original only if it's back in place: opening a
+            // missing directory would create an empty store and serve it.
+            // Otherwise stay closed; the next start puts `.old` back.
+            if self.dir.join("data.mdb").exists() {
+                *g = Some(Inner::open(&self.dir, self.map_size)?);
+            } else {
+                eprintln!(
+                    "store: compaction swap failed and the original couldn't be put back; it is at {}, and the next start restores it",
+                    old.display()
+                );
+            }
             return Err(e.into());
         }
         match Inner::open(&self.dir, self.map_size) {
@@ -832,6 +941,26 @@ impl Store {
     }
 }
 
+/// Apply a compaction's journal to the copy, in order.
+fn replay(copy: &Inner, ops: &[Op]) -> Result<()> {
+    let mut saves: Vec<&Event> = Vec::new();
+    for op in ops {
+        match op {
+            Op::Save(ev) => saves.push(ev),
+            Op::Delete(ids) => {
+                if !saves.is_empty() {
+                    copy.save_many(&std::mem::take(&mut saves))?;
+                }
+                copy.delete(ids)?;
+            }
+        }
+    }
+    if !saves.is_empty() {
+        copy.save_many(&saves)?;
+    }
+    Ok(())
+}
+
 /// `<dir>.<suffix>`, beside the store directory.
 fn sibling(dir: &Path, suffix: &str) -> PathBuf {
     let mut s = dir.as_os_str().to_os_string();
@@ -844,12 +973,40 @@ fn sibling(dir: &Path, suffix: &str) -> PathBuf {
 /// the pre-swap original survives, put it back. Then clear leftovers.
 fn recover_swap(dir: &Path) -> Result<()> {
     let (tmp, old) = (sibling(dir, "compact"), sibling(dir, "old"));
-    if !dir.exists() && old.exists() {
-        std::fs::rename(&old, dir)?;
+    let live = dir.join("data.mdb").exists();
+    if old.join("data.mdb").exists() {
+        if live {
+            // Both: the swap got as far as putting the copy in place. Keep
+            // the original until the copy is known to open, rather than
+            // trusting that whatever is at `dir` is the store.
+            if !opens(dir) {
+                eprintln!(
+                    "store: {} doesn't open after an interrupted compaction; restoring the original",
+                    dir.display()
+                );
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::rename(&old, dir)?;
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::rename(&old, dir)?;
+        }
     }
     let _ = std::fs::remove_dir_all(tmp);
     let _ = std::fs::remove_dir_all(old);
     Ok(())
+}
+
+/// Whether the store at `dir` opens with this build's schema.
+fn opens(dir: &Path) -> bool {
+    // A small map: opening only reads, and LMDB grows the map to the file.
+    match Inner::open(dir, 1 << 20) {
+        Ok(i) => {
+            i.close();
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Which index prefixes to walk for a filter (ids are handled before this).

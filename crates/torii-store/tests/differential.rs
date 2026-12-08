@@ -517,3 +517,75 @@ fn a_full_store_says_so_and_recovers_with_a_larger_map() {
         .unwrap();
     assert!(matches!(store.save(&ev), Ok(Saved::Stored { .. })));
 }
+
+#[test]
+fn writes_during_compaction_go_on_and_are_kept() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let keys: Vec<Keys> = (0..4).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let store = Store::open(&live, 1 << 30).unwrap();
+    let evs: Vec<Event> = (0..20_000)
+        .map(|_| random_event(&mut rng, &keys, &[]))
+        .collect();
+    store.save_many(&evs).unwrap();
+    let doomed: Vec<EventId> = evs.iter().skip(2_000).map(|e| e.id).collect();
+    store.delete(&doomed).unwrap();
+
+    // Save and delete from another thread while the copy runs.
+    let during: Vec<Event> = (0..3_000)
+        .map(|i| {
+            EventBuilder::new(Kind::TextNote, format!("during {i}"))
+                .custom_created_at(Timestamp::from(BASE + i))
+                .finalize(&keys[0])
+                .unwrap()
+        })
+        .collect();
+    let gone = evs[0].id;
+    let compacted = std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            for ev in &during {
+                store.save(ev).unwrap();
+            }
+            store.delete(&[gone]).unwrap();
+        });
+        let r = store.compact(0, 0.3).unwrap();
+        writer.join().unwrap();
+        r
+    });
+    assert!(compacted.is_some(), "it should have compacted");
+    // Whatever order they ran in, every write is there after the swap.
+    for ev in &during {
+        assert!(
+            store.get(&ev.id).unwrap().is_some(),
+            "a save made during compaction was lost"
+        );
+    }
+    assert!(
+        store.get(&gone).unwrap().is_none(),
+        "a delete made during compaction was lost"
+    );
+    assert!(store.get(&evs[1].id).unwrap().is_some());
+}
+
+#[test]
+fn an_unopenable_store_left_by_a_swap_gives_way_to_the_original() {
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let ev = EventBuilder::new(Kind::TextNote, "original")
+        .finalize(&keys)
+        .unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    store.save(&ev).unwrap();
+    store.close();
+    // The original at store.old, and garbage where the live store should be.
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("data.mdb"), b"not an lmdb file").unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(
+        store.get(&ev.id).unwrap().is_some(),
+        "the original was deleted"
+    );
+}
