@@ -267,10 +267,8 @@ struct PrivateBody {
 }
 
 /// The e and a tags the page decrypted from the member's private lists. They
-/// replace the member's previous set; retention keeps what they name.
-///
-/// TODO(port): fetch the referenced events torii doesn't have yet, as Go's
-/// hydration does.
+/// replace the member's previous set; retention keeps what they name, and
+/// what torii doesn't have yet is fetched.
 pub async fn private_lists(
     State(d): State<Arc<Dash>>,
     method: Method,

@@ -203,6 +203,9 @@ fn base_url(state: &AppState, headers: &HeaderMap, scheme: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+/// The largest client message torii reads.
+const MAX_MESSAGE_BYTES: usize = 512_000;
+
 async fn root(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -210,7 +213,12 @@ async fn root(
 ) -> Response {
     if let Ok(ws) = ws {
         let url = base_url(&state, &headers, "ws");
-        return ws.on_upgrade(move |socket| conn::serve(socket, state, url));
+        // Go torii's (khatru's) cap: a bigger message ends the connection
+        // before it is buffered, AUTH or not.
+        return ws
+            .max_message_size(MAX_MESSAGE_BYTES)
+            .max_frame_size(MAX_MESSAGE_BYTES)
+            .on_upgrade(move |socket| conn::serve(socket, state, url));
     }
     let wants_nip11 = headers
         .get(header::ACCEPT)
@@ -227,6 +235,7 @@ async fn root(
                 "auth_required": true,
                 "restricted_writes": true,
                 "max_limit": state.cfg.max_query_limit,
+                "max_message_length": MAX_MESSAGE_BYTES,
             },
         });
         return (

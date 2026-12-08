@@ -18,8 +18,8 @@
 //! its authors' events torii lacks, per retention tier, and fetches just
 //! those. A relay that can't is left alone for a day.
 //!
-//! TODO(port), from Go's ingest: reference hydration, thread and comment
-//! backfill, own-notes for the WoT exception.
+//! What ingested events point at is fetched by hydrate.rs, and the
+//! conversations members are in by thread.rs.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

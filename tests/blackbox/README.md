@@ -37,7 +37,7 @@ CI runs the suite against the Go build on every push and pull request.
 | `info.rs` | NIP-11 document (private posture, NIP list, limits), `/healthz`, and the `-health` flag a container health check runs |
 | `auth.rs` | NIP-42 gating of REQ, EVENT and COUNT; forged and misdirected AUTH |
 | `isolation.rs` | Per-member scoping on REQ, live subscriptions, COUNT and negentropy |
-| `nip01.rs` | Replaceable and addressable events, deletion, expiration, protected events, ephemeral kinds, duplicates, invalid events, limits |
+| `nip01.rs` | Replaceable and addressable events, deletion, expiration, protected events, ephemeral kinds, duplicates, invalid events, limits, oversized client messages |
 | `outbox.rs` | Blasting to write relays, routing replies to recipients' read relays, gift-wrap routing |
 | `ingest.rs` | Follows' feeds from their write relays, the inbox from read relays, DMs from DM relays |
 | `wot.rs` | The web-of-trust inbox filter and its direct-reply exception |

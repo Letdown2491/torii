@@ -4,8 +4,6 @@
 //! person's read relays. Gift wraps (NIP-17) go only to their recipients'
 //! kind:10050 DM relays, and a wrap for a non-member is routed but not kept.
 //! torii never signs anything.
-//!
-//! TODO(port): the dashboard's record of recent blasts (blasts.json).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};

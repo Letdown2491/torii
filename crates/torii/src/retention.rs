@@ -12,11 +12,10 @@
 //! of kept ones. Without a floor that can't happen.
 //!
 //! Ids from members' private lists, which the dashboard decrypts and hands
-//! over, are kept too.
+//! over, are kept too, and so are comments on members' articles.
 //!
-//! TODO(port): Go's kept comments on members' articles, deleting
-//! NIP-40-expired events (they are already never served), a free-disk check
-//! before compacting.
+//! NIP-40-expired events are never served, but they stay on disk until their
+//! window ends, as in Go torii.
 
 use std::collections::HashSet;
 use std::sync::Arc;

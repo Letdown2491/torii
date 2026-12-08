@@ -74,8 +74,6 @@ pub struct Ingest {
     /// Filter the inbox to the member's web of trust; unset means on.
     #[serde(default)]
     pub wot_inbox: Option<bool>,
-    // Kept and shown by the dashboard. TODO(port): negentropy reconcile,
-    // dead-relay avoidance, thread completion and comment backfill.
     #[serde(default = "yes")]
     pub negentropy_sync: bool,
     #[serde(default)]

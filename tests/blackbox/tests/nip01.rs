@@ -2,6 +2,8 @@
 //! events, NIP-09 deletion, NIP-40 expiration, NIP-70 protected events,
 //! ephemeral kinds, duplicates, invalid events and query limits.
 
+use std::time::Duration;
+
 use serde_json::json;
 use torii_blackbox::*;
 
@@ -190,4 +192,27 @@ async fn query_limit_and_order() {
 
     let got = c.query(json!({"authors": [pk(&a)], "since": base + 30, "until": base + 50})).await;
     assert_eq!(got.len(), 3, "since/until should bound inclusively");
+}
+
+/// A client message over half a megabyte (khatru's limit, which Go torii
+/// keeps) ends the connection before torii reads it, AUTH or not, so no one
+/// can make torii buffer tens of megabytes per socket.
+#[tokio::test]
+async fn an_oversized_message_closes_the_connection() {
+    let (t, a) = one_member().await;
+    let mut c = t.connect().await;
+    let huge = "x".repeat(600_000);
+    // torii may hang up while the message is still being sent: a broken
+    // pipe then, or a close frame or a reset on the next read.
+    let err = match c.send(json!(["REQ", "big", {"kinds": [1], "#t": [huge]}])).await {
+        Err(e) => e,
+        Ok(()) => c.wait_for(Duration::from_secs(5), |_| false).await.expect_err("no answer expected"),
+    };
+    let msg = err.to_string();
+    let ended = ["closed", "reset", "Broken pipe"].iter().any(|s| msg.contains(s));
+    assert!(ended, "an oversized message left the connection open: {msg}");
+
+    // Ordinary traffic still works.
+    let mut c = t.authed(&a).await;
+    c.publish_ok(&event(&a, 1, "small enough", &[])).await;
 }
