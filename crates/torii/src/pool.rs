@@ -52,7 +52,10 @@ enum Cmd {
         msg: String,
         out: mpsc::UnboundedSender<Msg>,
     },
-    Close(String),
+    /// End a REQ (`CLOSE`) or a negentropy session (`NEG-CLOSE`).
+    Close { id: String, verb: &'static str },
+    /// A follow-up message on an open subscription.
+    Send(String),
     Publish {
         id: String,
         msg: String,
@@ -65,6 +68,10 @@ enum Msg {
     Event(Value),
     Eose,
     Closed,
+    /// A NEG-MSG payload (hex).
+    Neg(String),
+    /// NEG-ERR: the relay won't or can't reconcile.
+    NegErr(String),
 }
 
 /// The shared connection to `url`, dialing it if there is none.
@@ -126,12 +133,13 @@ fn run_conn(ws: net::Ws) -> Conn {
                             subs.insert(id, out);
                             sink.send(Message::text(msg)).await
                         }
-                        Some(Cmd::Close(id)) => {
+                        Some(Cmd::Close { id, verb }) => {
                             if subs.remove(&id).is_none() {
                                 continue;
                             }
-                            sink.send(Message::text(json!(["CLOSE", id]).to_string())).await
+                            sink.send(Message::text(json!([verb, id]).to_string())).await
                         }
+                        Some(Cmd::Send(msg)) => sink.send(Message::text(msg)).await,
                         Some(Cmd::Publish { id, msg, reply }) => {
                             oks.entry(id).or_default().push(reply);
                             sink.send(Message::text(msg)).await
@@ -177,6 +185,16 @@ fn run_conn(ws: net::Ws) -> Conn {
                                 let _ = out.send(Msg::Closed);
                             }
                         }
+                        Some("NEG-MSG") => {
+                            if let Some(out) = subs.get(id) {
+                                let _ = out.send(Msg::Neg(v[2].as_str().unwrap_or_default().to_string()));
+                            }
+                        }
+                        Some("NEG-ERR") => {
+                            if let Some(out) = subs.remove(id) {
+                                let _ = out.send(Msg::NegErr(v[2].as_str().unwrap_or("error").to_string()));
+                            }
+                        }
                         Some("OK") => {
                             let res = if v[2] == true {
                                 Ok(())
@@ -197,27 +215,40 @@ fn run_conn(ws: net::Ws) -> Conn {
     Conn { tx }
 }
 
-/// An open REQ. Dropping it sends CLOSE.
+/// An open REQ or negentropy session. Dropping it closes it.
 struct Sub {
     conn: Conn,
     id: String,
     rx: mpsc::UnboundedReceiver<Msg>,
+    close: &'static str,
 }
 
 impl Drop for Sub {
     fn drop(&mut self) {
-        let _ = self.conn.tx.send(Cmd::Close(self.id.clone()));
+        let _ = self.conn.tx.send(Cmd::Close {
+            id: self.id.clone(),
+            verb: self.close,
+        });
     }
 }
 
-/// Open a REQ for `filter` on the shared connection to `url`. A connection
-/// that closed just as it was handed out is redialed once.
+/// Open a REQ for `filter` on the shared connection to `url`.
 async fn open_sub(url: &str, filter: &Filter) -> Result<Sub, String> {
+    open(url, "CLOSE", |id| json!(["REQ", id, filter]).to_string()).await
+}
+
+/// Open a subscription whose first message `first` builds from its id. A
+/// connection that closed just as it was handed out is redialed once.
+async fn open(
+    url: &str,
+    close: &'static str,
+    first: impl Fn(&str) -> String,
+) -> Result<Sub, String> {
     for _ in 0..2 {
         let conn = conn(url).await?;
         let id = format!("torii-{}", POOL.next_sub.fetch_add(1, Ordering::Relaxed));
         let (out, rx) = mpsc::unbounded_channel();
-        let msg = json!(["REQ", id, filter]).to_string();
+        let msg = first(&id);
         if conn
             .tx
             .send(Cmd::Req {
@@ -227,10 +258,73 @@ async fn open_sub(url: &str, filter: &Filter) -> Result<Sub, String> {
             })
             .is_ok()
         {
-            return Ok(Sub { conn, id, rx });
+            return Ok(Sub {
+                conn,
+                id,
+                rx,
+                close,
+            });
         }
     }
     Err("connection closed".into())
+}
+
+/// NIP-77: reconcile `local` (created_at, id) against what `url` holds for
+/// `filter`, and return the ids the relay has that we don't. An error means
+/// the relay refused, broke off, or didn't answer in time.
+pub async fn negentropy_need(
+    url: &str,
+    filter: &Filter,
+    local: Vec<(u64, [u8; 32])>,
+    timeout: Duration,
+) -> Result<Vec<EventId>, String> {
+    use negentropy::{Id, Negentropy, NegentropyStorageVector};
+    let dbg = |e: negentropy::Error| format!("{e:?}");
+    let mut storage = NegentropyStorageVector::new();
+    for (at, id) in local {
+        storage.insert(at, Id::from_byte_array(id)).map_err(dbg)?;
+    }
+    storage.seal().map_err(dbg)?;
+    let mut neg = Negentropy::owned(storage, 60_000).map_err(dbg)?;
+    let init = hex::encode(neg.initiate().map_err(dbg)?);
+    let run = async {
+        let mut sub = open(url, "NEG-CLOSE", |id| {
+            json!(["NEG-OPEN", id, filter, init]).to_string()
+        })
+        .await?;
+        let mut need: Vec<Id> = Vec::new();
+        loop {
+            match sub.rx.recv().await {
+                Some(Msg::Neg(h)) => {
+                    let msg = hex::decode(h).map_err(|e| e.to_string())?;
+                    let mut have = Vec::new();
+                    match neg
+                        .reconcile_with_ids(&msg, &mut have, &mut need)
+                        .map_err(dbg)?
+                    {
+                        Some(next) => {
+                            let m = json!(["NEG-MSG", sub.id, hex::encode(next)]).to_string();
+                            sub.conn
+                                .tx
+                                .send(Cmd::Send(m))
+                                .map_err(|_| "connection closed".to_string())?;
+                        }
+                        None => break,
+                    }
+                }
+                Some(Msg::NegErr(e)) => return Err(e),
+                Some(Msg::Event(_)) | Some(Msg::Eose) => {}
+                Some(Msg::Closed) | None => return Err("connection closed".into()),
+            }
+        }
+        Ok(need
+            .into_iter()
+            .map(|id| EventId::from_byte_array(id.to_bytes()))
+            .collect())
+    };
+    tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| "timed out".to_string())?
 }
 
 /// Publish `ev` to one relay and wait for its OK.
@@ -292,7 +386,8 @@ pub async fn fetch(url: &str, filter: &Filter, timeout: Duration) -> Vec<Event> 
         while let Some(m) = sub.rx.recv().await {
             match m {
                 Msg::Event(v) => out.extend(checked(v, filter)),
-                Msg::Eose | Msg::Closed => break,
+                Msg::Eose | Msg::Closed | Msg::NegErr(_) => break,
+                Msg::Neg(_) => {}
             }
         }
     };
@@ -347,7 +442,8 @@ pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: 
                 }
                 match next {
                     Err(_) => continue,
-                    Ok(None) | Ok(Some(Msg::Closed)) => break,
+                    Ok(None) | Ok(Some(Msg::Closed)) | Ok(Some(Msg::NegErr(_))) => break,
+                    Ok(Some(Msg::Neg(_))) => {}
                     Ok(Some(Msg::Eose)) => {
                         slot = None;
                         on(Got::Eose);

@@ -7,12 +7,14 @@
 //!
 //! It speaks just enough NIP-01 for torii: EVENT (stores, records, answers OK),
 //! REQ (stored matches newest-first up to `limit`, EOSE, then live matches) and
-//! CLOSE. NIP-77 is refused with NEG-ERR, so torii falls back to REQ backfill.
+//! CLOSE. NIP-77 is refused with NEG-ERR, so torii falls back to REQ backfill,
+//! unless the relay is started with [`FakeRelay::start_negentropy`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
+use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use nostr::prelude::Event;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -29,6 +31,10 @@ struct State {
     reqs: Vec<Value>,
     /// Websocket connections accepted.
     connections: usize,
+    /// Whether NEG-OPEN is answered (NIP-77) or refused.
+    negentropy: bool,
+    /// NEG-OPEN requests received.
+    neg_opens: usize,
 }
 
 pub struct FakeRelay {
@@ -46,9 +52,18 @@ impl Drop for FakeRelay {
 
 impl FakeRelay {
     pub async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    /// A relay that speaks NIP-77 negentropy.
+    pub async fn start_negentropy() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(negentropy: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.2:0").await.expect("bind 127.0.0.2");
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State { negentropy, ..State::default() }));
         let (live, _) = broadcast::channel(1024);
         let task = {
             let state = state.clone();
@@ -99,6 +114,11 @@ impl FakeRelay {
         self.state.lock().unwrap().connections
     }
 
+    /// How many negentropy syncs torii has opened here.
+    pub fn neg_opens(&self) -> usize {
+        self.state.lock().unwrap().neg_opens
+    }
+
     pub fn reqs(&self) -> Vec<Value> {
         self.state.lock().unwrap().reqs.clone()
     }
@@ -111,6 +131,7 @@ where
     let (mut tx, mut rx) = ws.split();
     let mut feed = live.subscribe();
     let mut subs: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut negs: HashMap<String, Negentropy<'static, NegentropyStorageVector>> = HashMap::new();
     loop {
         tokio::select! {
             msg = rx.next() => {
@@ -161,7 +182,39 @@ where
                         subs.remove(v[1].as_str().unwrap_or(""));
                     }
                     Some("NEG-OPEN") => {
-                        out.push(json!(["NEG-ERR", v[1], "error: negentropy not supported"]));
+                        let (on, events) = {
+                            let mut st = state.lock().unwrap();
+                            st.neg_opens += 1;
+                            (st.negentropy, st.events.clone())
+                        };
+                        let sub = v[1].as_str().unwrap_or("").to_string();
+                        if !on {
+                            out.push(json!(["NEG-ERR", sub, "error: negentropy not supported"]));
+                        } else {
+                            match neg_open(&events, &v[2], v[3].as_str().unwrap_or("")) {
+                                Ok((neg, reply)) => {
+                                    negs.insert(sub.clone(), neg);
+                                    out.push(json!(["NEG-MSG", sub, reply]));
+                                }
+                                Err(e) => out.push(json!(["NEG-ERR", sub, format!("error: {e}")])),
+                            }
+                        }
+                    }
+                    Some("NEG-MSG") => {
+                        let sub = v[1].as_str().unwrap_or("").to_string();
+                        let reply = negs.get_mut(&sub).map(|n| {
+                            hex::decode(v[2].as_str().unwrap_or(""))
+                                .map_err(|e| e.to_string())
+                                .and_then(|q| n.reconcile(&q).map_err(|e| format!("{e:?}")))
+                        });
+                        match reply {
+                            Some(Ok(r)) => out.push(json!(["NEG-MSG", sub, hex::encode(r)])),
+                            Some(Err(e)) => out.push(json!(["NEG-ERR", sub, format!("error: {e}")])),
+                            None => out.push(json!(["NEG-ERR", sub, "closed: no such session"])),
+                        }
+                    }
+                    Some("NEG-CLOSE") => {
+                        negs.remove(v[1].as_str().unwrap_or(""));
                     }
                     Some("COUNT") => {
                         out.push(json!(["CLOSED", v[1], "error: count not supported"]));
@@ -250,4 +303,27 @@ impl DeadRelay {
     pub fn attempts(&self) -> usize {
         *self.attempts.lock().unwrap()
     }
+}
+
+/// Start a negentropy session over the stored events matching `filter`.
+fn neg_open(
+    events: &[Value],
+    filter: &Value,
+    init_hex: &str,
+) -> Result<(Negentropy<'static, NegentropyStorageVector>, String), String> {
+    let mut storage = NegentropyStorageVector::new();
+    for e in events.iter().filter(|e| matches(filter, e)) {
+        let id: [u8; 32] = hex::decode(e["id"].as_str().unwrap_or(""))
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("bad id")?;
+        storage
+            .insert(e["created_at"].as_u64().unwrap_or(0), Id::from_byte_array(id))
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    storage.seal().map_err(|e| format!("{e:?}"))?;
+    let mut neg = Negentropy::owned(storage, 0).map_err(|e| format!("{e:?}"))?;
+    let init = hex::decode(init_hex).map_err(|e| e.to_string())?;
+    let reply = neg.reconcile(&init).map_err(|e| format!("{e:?}"))?;
+    Ok((neg, hex::encode(reply)))
 }

@@ -458,13 +458,20 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.dead = t.dead;
     out.idle = t.relays - t.productive - t.dead;
     out.delivered = t.events;
-    // TODO(port): the neg and negGained columns, with negentropy.
+    let rows = d.app.profiler.snapshot();
+    for st in &rows {
+        out.neg_checked += usize::from(st.neg_checked);
+        out.neg_capable += usize::from(st.neg_checked && st.neg_supported);
+        out.neg_gained += st.neg_gained;
+    }
     out.relay_rows = Some(
-        d.app
-            .profiler
-            .snapshot()
-            .into_iter()
+        rows.into_iter()
             .map(|st| {
+                let neg = match (st.neg_checked, st.neg_supported) {
+                    (false, _) => "",
+                    (true, true) => "yes",
+                    (true, false) => "no",
+                };
                 json!({
                     "url": st.url,
                     "authors": st.authors,
@@ -475,8 +482,8 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
                         .map(|t| crate::profile::short_dur(t.elapsed()))
                         .unwrap_or_else(|| "-".into()),
                     "dead": st.dead_weight(),
-                    "neg": "",
-                    "negGained": 0,
+                    "neg": neg,
+                    "negGained": st.neg_gained,
                 })
             })
             .collect(),
@@ -536,8 +543,7 @@ async fn control(
     match q.action.as_str() {
         // A resolve restarts the feed with a backfill, which covers both.
         "backfill" | "resolve" => wake.resolve.notify_one(),
-        // TODO(port): negentropy reconcile.
-        "reconcile" => {}
+        "reconcile" => wake.reconcile.notify_one(),
         "prune" => wake.gc.notify_one(),
         _ => return text_error(StatusCode::BAD_REQUEST, "unknown action"),
     }

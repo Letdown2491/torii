@@ -581,6 +581,17 @@ impl View {
             .collect())
     }
 
+    /// (created_at, id) of up to `cap` stored events matching `filter`,
+    /// unscoped: what torii already holds, for reconciling with a relay.
+    pub fn local_ids(&self, filter: &Filter, cap: usize) -> Vec<(u64, [u8; 32])> {
+        self.store
+            .query(filter, cap, |_, _| true)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
+            .collect()
+    }
+
     /// Save an event a member published (the gate has already checked who).
     pub fn save(&self, _by: &Member, ev: &Event) -> Saved {
         if torii_store::expired(ev, Timestamp::now().as_secs()) {

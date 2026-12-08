@@ -3,8 +3,8 @@
 //!
 //! The [`Profiler`] covers the current routing generation: for each relay the
 //! feed subscribes to, how many authors it was asked about, how many events
-//! it delivered, how long its first EOSE took and when it last delivered. The
-//! owner's dashboard shows it.
+//! it delivered, how long its first EOSE took and when it last delivered,
+//! and whether it speaks NIP-77. The owner's dashboard shows it.
 //!
 //! The [`Reputation`] outlives restarts (relay-reputation.json, Go's file
 //! and format). Every few minutes each relay's new deliveries become one
@@ -34,6 +34,14 @@ pub struct RelayStat {
     pub eose_ms: u64,
     eosed: bool,
     generation: u64,
+    /// A negentropy reconcile has been tried.
+    pub neg_checked: bool,
+    pub neg_supported: bool,
+    neg_checked_at: Option<Instant>,
+    /// Events pulled in by negentropy.
+    pub neg_gained: u64,
+    /// Failed passes in a row: a relay that has proven capable gets one free.
+    neg_fails: u32,
 }
 
 impl RelayStat {
@@ -102,6 +110,40 @@ impl Profiler {
         }
     }
 
+    /// The outcome of a reconcile pass against a relay. A relay that has
+    /// worked keeps its standing through one failed pass (a flaky circuit
+    /// or a restart); two in a row, or a first failure, mark it incapable.
+    pub fn on_negentropy(&self, url: &str, supported: bool, gained: u64) {
+        let mut p = self.inner.lock().unwrap();
+        let s = p
+            .relays
+            .entry(url.to_string())
+            .or_insert_with(|| fresh(url));
+        s.neg_checked = true;
+        s.neg_checked_at = Some(Instant::now());
+        s.neg_gained += gained;
+        if supported {
+            s.neg_supported = true;
+            s.neg_fails = 0;
+            return;
+        }
+        s.neg_fails += 1;
+        if !s.neg_supported || s.neg_fails >= 2 {
+            s.neg_supported = false;
+        }
+    }
+
+    /// Whether to skip asking `url` for a reconcile: it was found incapable
+    /// less than `recheck` ago. Capable relays are never skipped.
+    pub fn neg_skip(&self, url: &str, recheck: Duration) -> bool {
+        let p = self.inner.lock().unwrap();
+        p.relays.get(url).is_some_and(|s| {
+            s.neg_checked
+                && !s.neg_supported
+                && s.neg_checked_at.is_some_and(|t| t.elapsed() < recheck)
+        })
+    }
+
     /// This generation's relays, most productive first.
     pub fn snapshot(&self) -> Vec<RelayStat> {
         let p = self.inner.lock().unwrap();
@@ -145,6 +187,11 @@ fn fresh(url: &str) -> RelayStat {
         eose_ms: 0,
         eosed: false,
         generation: 0,
+        neg_checked: false,
+        neg_supported: false,
+        neg_checked_at: None,
+        neg_gained: 0,
+        neg_fails: 0,
     }
 }
 

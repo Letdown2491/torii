@@ -17,6 +17,8 @@ pub struct Wake {
     pub wot: Notify,
     /// Run a retention pass.
     pub gc: Notify,
+    /// Run a negentropy reconcile pass.
+    pub reconcile: Notify,
 }
 
 /// Minutes the ingest sparkline covers, as in Go torii.

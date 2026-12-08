@@ -13,10 +13,16 @@
 //! whose relays are all dead weight is also asked about on the discovery
 //! relays.
 //!
-//! TODO(port), from Go's ingest: negentropy reconcile, reference hydration,
-//! thread and comment backfill, own-notes for the WoT exception.
+//! With `negentropy_sync` on, a reconcile pass (every `reconcile_hours`, and
+//! on demand from the dashboard) asks each feed relay over NIP-77 which of
+//! its authors' events torii lacks, per retention tier, and fetches just
+//! those. A relay that can't is left alone for a day.
+//!
+//! TODO(port), from Go's ingest: reference hydration, thread and comment
+//! backfill, own-notes for the WoT exception.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +52,18 @@ const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKFILL_PAGE_TIMEOUT: Duration = Duration::from_secs(90);
 const BACKFILL_CONCURRENCY: usize = 8;
 const WOT_REFRESH: Duration = Duration::from_secs(3600);
+/// A reconcile's first pass waits this long after startup, for the feed's
+/// connections to come up.
+const RECONCILE_WARMUP: Duration = Duration::from_secs(45);
+/// How long a relay that can't do NIP-77 is left alone.
+const NEG_RECHECK: Duration = Duration::from_secs(24 * 3600);
+const NEG_TIMEOUT: Duration = Duration::from_secs(90);
+const NEG_CONCURRENCY: usize = 6;
+/// Local ids enumerated per reconcile filter; past it, the excess is
+/// fetched again, which costs time but not correctness.
+const NEG_LOCAL_CAP: usize = 100_000;
+/// Missing events asked for per REQ after a reconcile.
+const NEG_FETCH_CHUNK: usize = 500;
 /// How often relays' deliveries are sampled into their reputation.
 const REPUTATION_SAMPLE: Duration = Duration::from_secs(180);
 /// Follows per follow-list query when loading a web of trust.
@@ -56,6 +74,9 @@ pub struct Ingest {
     /// The running generation's tasks; replacing it aborts them.
     generation: Mutex<JoinSet<()>>,
     current: Mutex<BTreeSet<PublicKey>>,
+    /// The current feed routing, for reconcile passes.
+    routing: Mutex<Routing>,
+    reconciling: AtomicBool,
 }
 
 /// relay URL -> who to ask it about
@@ -67,6 +88,8 @@ impl Ingest {
             state,
             generation: Mutex::new(JoinSet::new()),
             current: Mutex::default(),
+            routing: Mutex::default(),
+            reconciling: AtomicBool::new(false),
         })
     }
 
@@ -96,6 +119,7 @@ impl Ingest {
             }
         }
         tokio::spawn(sample_reputation(self.state.clone()));
+        tokio::spawn(self.clone().reconcile_loop());
         let authors = self.resolve_authors().await;
         self.clone().start(authors, false).await;
         tokio::spawn(self.clone().wot_loop());
@@ -333,6 +357,7 @@ impl Ingest {
         );
         self.state.ingest_stats.set_authors(authors.len());
         *self.current.lock().unwrap() = authors;
+        *self.routing.lock().unwrap() = feed;
         // Dropping the old set aborts the old generation's subscriptions.
         *self.generation.lock().unwrap() = tasks;
     }
@@ -459,6 +484,110 @@ impl Ingest {
         out
     }
 
+    /// Reconcile after a warm-up, then every `reconcile_hours`, or when the
+    /// dashboard asks.
+    async fn reconcile_loop(self: Arc<Self>) {
+        tokio::select! {
+            _ = tokio::time::sleep(RECONCILE_WARMUP) => {}
+            _ = self.state.wake.reconcile.notified() => {}
+        }
+        loop {
+            // A pass can take many minutes; run it aside so a trigger meanwhile
+            // finds it already running instead of queueing a second one.
+            tokio::spawn(self.clone().reconcile_all());
+            let every = Duration::from_secs(self.conf().ingest.reconcile_hours * 3600);
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = self.state.wake.reconcile.notified() => {}
+            }
+        }
+    }
+
+    /// One NIP-77 pass over the feed relays, per retention tier so nothing
+    /// lands older than its kind is kept. Single-flight.
+    async fn reconcile_all(self: Arc<Self>) {
+        let cfg = self.conf();
+        if !cfg.ingest.negentropy_sync || self.reconciling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let routing = self.routing.lock().unwrap().clone();
+        let tiers = kind_tiers(&cfg, &cfg.ingest.kinds);
+        let now = Timestamp::now().as_secs();
+        let (gained, capable, skipped) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sem = Arc::new(Semaphore::new(NEG_CONCURRENCY));
+        let mut set = JoinSet::new();
+        for (url, authors) in &routing {
+            if self.state.profiler.neg_skip(url, NEG_RECHECK) {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let (this, sem, tiers) = (self.clone(), sem.clone(), tiers.clone());
+            let (url, authors) = (url.clone(), authors.clone());
+            let (gained, capable) = (gained.clone(), capable.clone());
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
+                };
+                let (mut ok, mut n) = (false, 0);
+                for (days, kinds) in tiers {
+                    let since = Timestamp::from(now.saturating_sub(days * 86_400));
+                    let f = Filter::new()
+                        .authors(authors.clone())
+                        .kinds(kinds)
+                        .since(since);
+                    match this.reconcile_one(&url, &f).await {
+                        Ok(got) => {
+                            ok = true;
+                            n += got;
+                        }
+                        // Failing at first contact means it likely can't do
+                        // NIP-77 at all: don't wait out a timeout per tier.
+                        Err(_) if !ok => break,
+                        Err(_) => {}
+                    }
+                }
+                this.state.profiler.on_negentropy(&url, ok, n);
+                if ok {
+                    capable.fetch_add(1, Ordering::Relaxed);
+                    gained.fetch_add(n, Ordering::Relaxed);
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let skipped = skipped.load(Ordering::Relaxed);
+        eprintln!(
+            "ingest: negentropy reconcile done: {}/{} relays NIP-77 capable, {skipped} skipped (known incapable), +{} events gap-filled",
+            capable.load(Ordering::Relaxed),
+            routing.len() - skipped,
+            gained.load(Ordering::Relaxed)
+        );
+        self.reconciling.store(false, Ordering::SeqCst);
+    }
+
+    /// Reconcile one filter with one relay and fetch what's missing. Returns
+    /// how many events were new here.
+    async fn reconcile_one(&self, url: &str, f: &Filter) -> Result<u64, String> {
+        let view = self.state.view.clone();
+        let local = tokio::task::block_in_place(|| view.local_ids(f, NEG_LOCAL_CAP));
+        let need = pool::negentropy_need(url, f, local, NEG_TIMEOUT).await?;
+        let mut added = 0;
+        for chunk in need.chunks(NEG_FETCH_CHUNK) {
+            // The ids, and still the reconciled filter: a relay can't slip in
+            // events the filter wouldn't match.
+            let q = f.clone().ids(chunk.to_vec());
+            for ev in pool::fetch(url, &q, NEG_TIMEOUT).await {
+                if self.keep_quietly(&ev) {
+                    added += 1;
+                }
+            }
+        }
+        Ok(added)
+    }
+
     /// Walk history behind the live window, each kind only as deep as it is
     /// kept, so pruning doesn't immediately throw it away again.
     async fn backfill(self: Arc<Self>, feed: Routing, inbox: Routing, from: Timestamp) {
@@ -579,6 +708,20 @@ async fn sample_reputation(state: Arc<AppState>) {
         }
         tokio::task::block_in_place(|| state.reputation.save());
     }
+}
+
+/// `kinds` grouped by how many days each is kept, deepest window first.
+fn kind_tiers(cfg: &Config, kinds: &[u16]) -> Vec<(u64, Vec<Kind>)> {
+    let mut by: HashMap<u64, Vec<Kind>> = HashMap::new();
+    for k in kinds {
+        let days = cfg
+            .retention_days(*k)
+            .unwrap_or_else(|| cfg.max_retention_days());
+        by.entry(days).or_default().push(Kind::from(*k));
+    }
+    let mut out: Vec<(u64, Vec<Kind>)> = by.into_iter().collect();
+    out.sort_by_key(|(d, _)| std::cmp::Reverse(*d));
+    out
 }
 
 fn plausible(urls: &[String]) -> Vec<String> {

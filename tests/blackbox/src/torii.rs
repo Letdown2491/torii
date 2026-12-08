@@ -42,6 +42,8 @@ pub struct ToriiConfig {
     /// `[ingest] avoid_dead_relays`, off unless a test is about it, so a
     /// relay's history can't steer routing in other tests.
     pub avoid_dead_relays: bool,
+    /// `[ingest] negentropy_sync`, off unless a test is about it.
+    pub negentropy_sync: bool,
     /// Files put in the data dir before the first start: (name, contents).
     pub data_files: Vec<(String, Vec<u8>)>,
 }
@@ -59,6 +61,7 @@ impl Default for ToriiConfig {
             tor_socks5: None,
             data_files: Vec::new(),
             avoid_dead_relays: false,
+            negentropy_sync: false,
         }
     }
 }
@@ -86,6 +89,11 @@ impl ToriiConfig {
 
     pub fn tor(mut self, socks5: &str) -> Self {
         self.tor_socks5 = Some(socks5.to_string());
+        self
+    }
+
+    pub fn negentropy_sync(mut self, on: bool) -> Self {
+        self.negentropy_sync = on;
         self
     }
 
@@ -118,8 +126,8 @@ impl ToriiConfig {
         let _ = writeln!(s, "\n[discovery]\nrelays = [{}]", disc.join(", "));
         let _ = writeln!(
             s,
-            "\n[ingest]\nnegentropy_sync = false\nwot_inbox = {}\nthread_completion = false\ncomment_backfill = false\navoid_dead_relays = {}",
-            self.wot_inbox, self.avoid_dead_relays
+            "\n[ingest]\nnegentropy_sync = {}\nwot_inbox = {}\nthread_completion = false\ncomment_backfill = false\navoid_dead_relays = {}",
+            self.negentropy_sync, self.wot_inbox, self.avoid_dead_relays
         );
         let _ = writeln!(s, "\n[retention]\ngc_interval_minutes = 60\nglobal_max_gb = 0");
         if let Some(d) = self.retention_default_days {
