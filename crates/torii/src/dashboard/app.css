@@ -280,3 +280,10 @@ footer .sep{opacity:.5}
 .addrline .k{color:var(--dim);width:48px;flex:none;font-family:var(--sans);font-size:10.5px;letter-spacing:.04em;text-transform:uppercase}
 .addrline .v{font-family:var(--mono);color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .addrline .cp{flex:none;padding:.25rem .55rem;font-size:11px}
+/* Tooltips: data-tip on any element, shown at once on hover or keyboard focus
+   (the browser's own title tooltips are slow and never appear on touch). */
+[data-tip]{position:relative}
+[data-tip]:hover::after,[data-tip]:focus-visible::after{content:attr(data-tip);position:absolute;left:0;top:calc(100% + 8px);z-index:30;width:max-content;max-width:260px;white-space:normal;text-align:left;background:var(--panel-2);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:.5rem .65rem;font-family:var(--sans);font-size:12px;font-weight:400;line-height:1.45;letter-spacing:0;text-transform:none;box-shadow:0 6px 20px rgba(0,0,0,.35);pointer-events:none}
+.stat:last-child [data-tip]::after,.act:last-child[data-tip]::after{left:auto;right:0}
+.lbl[data-tip]{cursor:help;text-decoration:underline dotted;text-underline-offset:3px;display:inline-block}
+.lbl[data-tip]:focus-visible{outline:none;color:var(--ink)}

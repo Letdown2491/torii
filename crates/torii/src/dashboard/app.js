@@ -74,12 +74,12 @@ function renderOverview(d){
   const filtered=(d.inboxTotal||0)-(d.inbox||0);
   const inboxVal=fmt(d.inbox)+(filtered>0?` <small style="color:var(--dim);font-weight:400">· ${fmt(filtered)} filtered</small>`:'');
   const cells = d.scoped
-    ? [['following',fmt(d.following),true,'accounts you follow'],['your notes',fmt(d.notes),false,'events you have authored, stored here'],['your inbox',inboxVal,false,'replies, mentions, reactions and zaps addressed to you'+(filtered>0?' (web-of-trust filter hid '+filtered+')':'')]]
-    : [['events stored',fmt(d.stored),true,'total events in the local store'],['authors',fmt(d.authors),false,'distinct authors across your aggregated feed'],
-       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,'share of source relays currently delivering events'],
-       ['negentropy',neg,false,'relays that speak negentropy (NIP-77) set-reconciliation / relays checked'],
-       ['db size',bytes(d.dbBytes),false,'on-disk size of the event store']];
-  $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"${t?` title="${esc(t)}"`:''}><div class="v">${v}</div><div class="l lbl">${l}</div></div>`).join('');
+    ? [['following',fmt(d.following),true,'The accounts you follow. torii keeps their posts coming in for you.'],['your notes',fmt(d.notes),false,'Events you wrote that torii keeps. Your own events are never pruned.'],['your inbox',inboxVal,false,'Replies, mentions, reactions and zaps addressed to you.'+(filtered>0?' The web-of-trust filter is holding back '+filtered+' more from outside your circle.':'')]]
+    : [['events stored',fmt(d.stored),true,"Every event torii holds: members' feeds and inboxes, their own archives, and DMs."],['authors',fmt(d.authors),false,'How many different people have events stored here, mostly the accounts members follow.'],
+       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,"The share of relays torii reads members' follows from that have sent anything since torii connected. Quiet relays often just carry people who rarely post."],
+       ['negentropy',neg,false,'Relays that support NIP-77 sync, out of those checked so far. With them, torii can fetch exactly the events it is missing instead of downloading everything again.'],
+       ['db size',bytes(d.dbBytes),false,'Disk space the event store uses.']];
+  $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl"${t?` data-tip="${esc(t)}" tabindex="0"`:''}>${l}</div></div>`).join('');
   const rows=[['local','ws://'+location.host]];
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');

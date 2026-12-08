@@ -52,10 +52,10 @@
   <div id="ownerctl" hidden>
   <h3 class="paneh">Controls <span class="sub">manual ingestion &amp; maintenance</span></h3>
   <div class="controls">
-    <button class="act" data-act="backfill" title="Fetch older history from each relay, filling in past the live window, makes the feed deeper."><span class="g">↻</span> Backfill now</button>
-    <button class="act" data-act="reconcile" title="Run a NIP-77 negentropy sync against capable relays to efficiently pull any events you're missing."><span class="g">⇄</span> Negentropy reconcile</button>
-    <button class="act" data-act="resolve" title="Re-read your follows' kind:3/kind:10002 and rebuild the relay routing table (picks up new follows / relay changes)."><span class="g">⟳</span> Re-resolve follow graph</button>
-    <button class="act" data-act="prune" title="Run retention now: delete events older than their kind's window and enforce the size cap."><span class="g">⌫</span> Prune now</button>
+    <button class="act" data-act="backfill" data-tip="Fetch older posts from your follows' relays, further back than the live feed reaches. torii also does this on its own."><span class="g">↻</span> Backfill now</button>
+    <button class="act" data-act="reconcile" data-tip="Ask the relays that support NIP-77 which of your follows' events torii is missing, and fetch just those. torii also does this every few hours."><span class="g">⇄</span> Negentropy reconcile</button>
+    <button class="act" data-act="resolve" data-tip="Reload who members follow and which relays each of them posts to, then reconnect. Useful right after following someone new. torii also does this on its own every few minutes."><span class="g">⟳</span> Re-resolve follow graph</button>
+    <button class="act" data-act="prune" data-tip="Delete events older than their retention window, and enforce the size cap. Members' own events and bookmarks are never pruned. torii also does this on its own."><span class="g">⌫</span> Prune now</button>
   </div>
   </div>
 
@@ -117,7 +117,7 @@
       <p class="cap">Notifications are filtered to your web of trust (people you follow, plus their follows). <span id="trust-status"></span> Rescue anyone the filter missed with <b>allow</b>, or silence someone with <b>block</b>. Allow and block take effect only while the web-of-trust filter is on.</p>
       <nav class="wtabs">
         <button class="wtab active" data-wtab="filtered">Filtered</button>
-        <button class="wtab" data-wtab="circle">Suggestions</button>
+        <button class="wtab" data-wtab="circle">Suggested Follows</button>
       </nav>
       <div class="wtabpane" id="wtab-filtered">
         <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Filtered accounts <span class="sub" style="text-transform:none;letter-spacing:0">busiest first</span></h4>
