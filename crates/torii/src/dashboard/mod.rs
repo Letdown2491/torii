@@ -4,19 +4,20 @@
 //! every `/api/` route but sign-in is gated by role. Members see their own
 //! numbers; only the owner sees the relay's and changes its settings.
 //!
-//! TODO(port): the per-member endpoints (relays, DM relays, events, lists,
-//! private lists, import, export, delete, dismiss, trust, suggestions,
-//! follows), and the relay profiler's numbers in the owner's stats.
+//! TODO(port): the relay profiler's numbers in the owner's stats.
 
 mod auth;
+mod import;
+mod member;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -38,6 +39,9 @@ pub struct Dash {
     /// Per-kind counts walk whole kind indexes, so they're kept a while.
     kind_counts: Mutex<Option<(Instant, Vec<KindCount>, usize)>>,
     avatars: reqwest::Client,
+    /// Members with a file import running.
+    file_imports: Mutex<HashSet<PublicKey>>,
+    imports: import::Jobs,
 }
 
 impl Dash {
@@ -61,6 +65,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         sessions: Sessions::default(),
         kind_counts: Mutex::new(None),
         avatars,
+        file_imports: Mutex::default(),
+        imports: Mutex::default(),
     });
     Router::new()
         .route("/api/login", any(auth::login))
@@ -72,6 +78,25 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/control", any(control))
         .route("/api/config", any(settings))
         .route("/api/network", any(network))
+        .route("/api/relays", any(member::relays))
+        .route("/api/dmrelays", any(member::dm_relays))
+        .route("/api/follows", any(member::follows))
+        .route("/api/delete", any(member::delete))
+        .route("/api/lists", any(member::lists))
+        .route(
+            "/api/privatelists",
+            any(member::private_lists).layer(DefaultBodyLimit::max(4 << 20)),
+        )
+        .route("/api/events", any(member::events))
+        .route("/api/inbox/dismiss", any(member::dismiss))
+        .route("/api/export", any(member::export))
+        .route("/api/import", any(import::import))
+        .route("/api/trust", any(member::trust))
+        .route("/api/wot/suggest", any(member::suggest))
+        .route(
+            "/api/import/file",
+            any(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
+        )
         .with_state(d)
 }
 

@@ -112,6 +112,7 @@ struct State {
 
 pub struct Outbox {
     view: Arc<View>,
+    personal: Arc<crate::personal::Personal>,
     discovery: Vec<String>,
     /// torii's own host, never a target.
     self_host: String,
@@ -144,7 +145,12 @@ impl UrlSet<'_> {
 }
 
 impl Outbox {
-    pub fn new(view: Arc<View>, discovery: Vec<String>, service_url: &str) -> Self {
+    pub fn new(
+        view: Arc<View>,
+        personal: Arc<crate::personal::Personal>,
+        discovery: Vec<String>,
+        service_url: &str,
+    ) -> Self {
         let self_host = service_url
             .trim_start_matches("wss://")
             .trim_start_matches("ws://")
@@ -152,6 +158,7 @@ impl Outbox {
             .to_lowercase();
         Self {
             view,
+            personal,
             discovery,
             self_host,
             sem: Semaphore::new(MAX_CONCURRENT_BLASTS),
@@ -236,6 +243,7 @@ impl Outbox {
             ok.extend(ok2);
             failed = failed2;
         }
+        self.personal.record_blast(&ev, &ok, &failed);
         eprintln!(
             "outbox: blasted {short} (kind {}) to {}/{} relays",
             ev.kind.as_u16(),
@@ -297,6 +305,37 @@ impl Outbox {
     async fn relay_list(&self, pk: PublicKey) -> (Vec<String>, Vec<String>) {
         let ev = self.list(pk, Kind::RelayList, &self.discovery).await;
         ev.map(|ev| parse_relay_list(&ev)).unwrap_or_default()
+    }
+
+    /// A member's write relays (at most ten): their kind:10002, torii's copy
+    /// or one fetched from the discovery relays.
+    pub async fn write_relays(&self, pk: PublicKey) -> Vec<String> {
+        let (_, write) = self.relay_list(pk).await;
+        write.into_iter().take(MAX_WRITE_RELAYS).collect()
+    }
+
+    /// Send a member's own event, signed in the dashboard, to `relays` and
+    /// the discovery relays (`announce`), or to `relays` alone. torii's own
+    /// host and implausible URLs are left out. Returns (accepted, failed).
+    pub async fn publish_to(
+        &self,
+        ev: &Event,
+        relays: Vec<String>,
+        announce: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut set = UrlSet {
+            self_host: &self.self_host,
+            out: Vec::new(),
+        };
+        set.add(relays);
+        if announce {
+            set.add(self.discovery.clone());
+        }
+        let wait = Duration::from_secs(45);
+        match tokio::time::timeout(wait, pool::publish_many(&set.out, ev)).await {
+            Ok(r) => r,
+            Err(_) => (Vec::new(), set.out),
+        }
     }
 
     /// torii's own host (from service_url), never a target.

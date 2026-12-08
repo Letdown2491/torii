@@ -9,7 +9,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nostr::prelude::*;
-use torii_store::{Cursor, Store, Stub};
+use torii_store::{Cursor, Reader, Store, Stub};
 
 /// Kinds where a p-tag means "addressed to you" (the inbox), as in Go torii.
 const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
@@ -104,6 +104,19 @@ fn replies_to_own_note(
         })
 }
 
+/// What the WoT inbox filter does with an inbox event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InboxVerdict {
+    /// From inside the web of trust, a follow, allowed, or the filter is off.
+    Shown,
+    /// From outside, but a direct reply to one of the member's notes.
+    Reply,
+    /// Held back by the web of trust, and not yet decided.
+    Hidden,
+    /// Held back because the member blocked the author.
+    Blocked,
+}
+
 pub struct MemberStats {
     pub following: usize,
     pub notes: usize,
@@ -125,6 +138,44 @@ pub struct View {
     /// first 8 bytes of each key: compact, and a false match is vanishingly
     /// unlikely. Absent or empty means not loaded yet, which hides nothing.
     wot: RwLock<HashMap<PublicKey, HashSet<u64>>>,
+    /// Each member's own allow and block lists, refining the filter.
+    trust: RwLock<HashMap<PublicKey, Trust>>,
+}
+
+/// A member's manual overrides of the WoT inbox filter: an allowed key is
+/// always shown, a blocked one always hidden. They apply while the filter is
+/// on.
+#[derive(Default, Clone)]
+struct Trust {
+    allow: HashSet<PublicKey>,
+    block: HashSet<PublicKey>,
+}
+
+/// Go torii's trustoverrides.json, keyed by member hex.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct TrustJson {
+    #[serde(default)]
+    allow: Option<Vec<String>>,
+    #[serde(default)]
+    block: Option<Vec<String>>,
+}
+
+const MAX_TRUST_PER_MEMBER: usize = 5000;
+const MAX_FILTERED_SCAN: usize = 100_000;
+/// Follows sampled for suggestions, p-tags read per follow list, and the
+/// vouches an account needs: as in Go torii.
+const MAX_SUGGEST_SCAN: usize = 300;
+const MAX_FOLLOW_TAGS: usize = 5000;
+const MIN_SUGGEST_VOUCH: usize = 2;
+const MAX_SUGGEST_KEEP: usize = 40;
+
+/// Accounts whose inbox events the filter is holding back from a member.
+pub struct Sender {
+    pub pubkey: PublicKey,
+    pub count: usize,
+    pub last: u64,
+    pub kind: u16,
+    pub sample: String,
 }
 
 /// The key prefix the web-of-trust sets hold.
@@ -141,7 +192,197 @@ impl View {
             max_limit,
             wot_inbox: AtomicBool::new(wot_inbox),
             wot: RwLock::default(),
+            trust: RwLock::default(),
         }
+    }
+
+    /// Load the overrides saved in Go torii's format.
+    pub fn load_trust(&self, json: &[u8]) {
+        let Ok(raw) = serde_json::from_slice::<HashMap<String, TrustJson>>(json) else {
+            return;
+        };
+        let keys = |v: Option<Vec<String>>| -> HashSet<PublicKey> {
+            v.unwrap_or_default()
+                .iter()
+                .filter_map(|h| PublicKey::from_hex(h).ok())
+                .collect()
+        };
+        let mut t = self.trust.write().unwrap();
+        for (member, tj) in raw {
+            if let Ok(m) = PublicKey::from_hex(&member) {
+                t.insert(
+                    m,
+                    Trust {
+                        allow: keys(tj.allow),
+                        block: keys(tj.block),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The overrides in Go torii's format, to save.
+    pub fn trust_json(&self) -> Vec<u8> {
+        let hexes = |s: &HashSet<PublicKey>| {
+            (!s.is_empty()).then(|| s.iter().map(|k| k.to_hex()).collect())
+        };
+        let raw: HashMap<String, TrustJson> = self
+            .trust
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(m, t)| {
+                (
+                    m.to_hex(),
+                    TrustJson {
+                        allow: hexes(&t.allow),
+                        block: hexes(&t.block),
+                    },
+                )
+            })
+            .collect();
+        serde_json::to_vec(&raw).unwrap_or_default()
+    }
+
+    /// A member's (allowed, blocked) keys.
+    pub fn trust_overrides(&self, member: &PublicKey) -> (Vec<PublicKey>, Vec<PublicKey>) {
+        let t = self.trust.read().unwrap();
+        let Some(t) = t.get(member) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut allow: Vec<PublicKey> = t.allow.iter().copied().collect();
+        let mut block: Vec<PublicKey> = t.block.iter().copied().collect();
+        allow.sort();
+        block.sort();
+        (allow, block)
+    }
+
+    /// Allow, block or clear `target` for `member`. False, changing nothing,
+    /// when the list is full or the mode is unknown.
+    pub fn set_trust(&self, member: PublicKey, target: PublicKey, mode: &str) -> bool {
+        let mut all = self.trust.write().unwrap();
+        let t = all.entry(member).or_default();
+        let (add, other) = match mode {
+            "allow" => (&mut t.allow, &mut t.block),
+            "block" => (&mut t.block, &mut t.allow),
+            "clear" => {
+                t.allow.remove(&target);
+                t.block.remove(&target);
+                return true;
+            }
+            _ => return false,
+        };
+        if !add.contains(&target) && add.len() >= MAX_TRUST_PER_MEMBER {
+            return false;
+        }
+        other.remove(&target);
+        add.insert(target);
+        true
+    }
+
+    fn blocked(&self, member: &PublicKey, author: &PublicKey) -> bool {
+        self.trust
+            .read()
+            .unwrap()
+            .get(member)
+            .is_some_and(|t| t.block.contains(author))
+    }
+
+    /// The accounts whose inbox events the filter is holding back from a
+    /// member (not decided either way yet), busiest first. None with the
+    /// filter off.
+    pub fn filtered_senders(
+        &self,
+        m: &Member,
+        dismissed: &HashSet<EventId>,
+    ) -> Option<Vec<Sender>> {
+        if !self.wot_inbox() {
+            return None;
+        }
+        let me = m.pubkey();
+        let f = Filter::new()
+            .pubkey(me)
+            .kinds(INBOX_KINDS.iter().map(|k| Kind::from(*k)));
+        let mut by: HashMap<PublicKey, Sender> = HashMap::new();
+        let mut scanned = 0;
+        // Tally inside the walk; keeping one event past the cap ends it.
+        let _ = self.store.query(&f, 1, |ev, r| {
+            scanned += 1;
+            if scanned > MAX_FILTERED_SCAN {
+                return true;
+            }
+            if dismissed.contains(&ev.id)
+                || !self.wot_filtered(me, ev.pubkey)
+                || replies_to_own_note(me, ev, |id| r.get(id).ok().flatten())
+            {
+                return false;
+            }
+            let s = by.entry(ev.pubkey).or_insert(Sender {
+                pubkey: ev.pubkey,
+                count: 0,
+                last: 0,
+                kind: 0,
+                sample: String::new(),
+            });
+            s.count += 1;
+            if ev.created_at.as_secs() > s.last {
+                s.last = ev.created_at.as_secs();
+                s.kind = ev.kind.as_u16();
+                s.sample = ev.content.chars().take(140).collect();
+            }
+            false
+        });
+        let mut out: Vec<Sender> = by.into_values().collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
+        Some(out)
+    }
+
+    /// "Your circle also follows": accounts followed by at least two of the
+    /// member's follows but not by the member, with how many vouch for each,
+    /// from stored follow lists. None when the member follows nobody.
+    pub fn circle(&self, m: &Member) -> Option<Vec<(PublicKey, usize)>> {
+        let me = m.pubkey();
+        let mut deg1: Vec<PublicKey> = self
+            .follows
+            .read()
+            .unwrap()
+            .get(&me)
+            .map(|(_, f)| f.iter().copied().filter(|p| *p != me).collect())
+            .unwrap_or_default();
+        if deg1.is_empty() {
+            return None;
+        }
+        deg1.sort_by_key(|p| p.to_hex());
+        deg1.truncate(MAX_SUGGEST_SCAN);
+        let is_d1: HashSet<PublicKey> = deg1.iter().copied().collect();
+        let f = Filter::new().authors(deg1.clone()).kind(Kind::ContactList);
+        let lists = self
+            .store
+            .query(&f, deg1.len() * 2, |_, _| true)
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut vouch: HashMap<PublicKey, usize> = HashMap::new();
+        for ev in lists.iter().filter(|e| seen.insert(e.pubkey)) {
+            for t in ev.tags.iter().take(MAX_FOLLOW_TAGS) {
+                let s = t.as_slice();
+                if s.len() < 2 || s[0] != "p" {
+                    continue;
+                }
+                if let Ok(pk) = PublicKey::from_hex(&s[1])
+                    && pk != me
+                    && !is_d1.contains(&pk)
+                {
+                    *vouch.entry(pk).or_default() += 1;
+                }
+            }
+        }
+        let mut out: Vec<(PublicKey, usize)> = vouch
+            .into_iter()
+            .filter(|(pk, v)| *v >= MIN_SUGGEST_VOUCH && !self.blocked(&me, pk))
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_hex().cmp(&b.0.to_hex())));
+        out.truncate(MAX_SUGGEST_KEEP);
+        Some(out)
     }
 
     /// Install a member's freshly loaded web of trust, unless it looks like a
@@ -179,7 +420,31 @@ impl View {
         lookup: impl Fn(&EventId) -> Option<Event>,
     ) -> bool {
         let me = m.pubkey();
-        if !self.wot_inbox() || !INBOX_KINDS.contains(&ev.kind.as_u16()) || ev.pubkey == me {
+        if !self.wot_inbox() || !INBOX_KINDS.contains(&ev.kind.as_u16()) {
+            return false;
+        }
+        // A block is the member's own decision: not even a reply gets past it.
+        if ev.pubkey != me && self.blocked(&me, &ev.pubkey) {
+            return true;
+        }
+        self.wot_filtered(me, ev.pubkey) && !replies_to_own_note(me, ev, lookup)
+    }
+
+    /// Whether the web-of-trust graph hides `author` from `me` and the
+    /// member hasn't decided either way: not the member, not allowed or
+    /// blocked, not a follow, and outside a loaded web of trust (Go's
+    /// wotFiltered). The caller checks that the filter is on.
+    fn wot_filtered(&self, me: PublicKey, author: PublicKey) -> bool {
+        if author == me {
+            return false;
+        }
+        if self
+            .trust
+            .read()
+            .unwrap()
+            .get(&me)
+            .is_some_and(|t| t.allow.contains(&author) || t.block.contains(&author))
+        {
             return false;
         }
         if self
@@ -187,15 +452,14 @@ impl View {
             .read()
             .unwrap()
             .get(&me)
-            .is_some_and(|(_, f)| f.contains(&ev.pubkey))
+            .is_some_and(|(_, f)| f.contains(&author))
         {
             return false;
         }
-        let trusted = match self.wot.read().unwrap().get(&me) {
-            None => return false,
-            Some(set) => set.is_empty() || set.contains(&wot_key(&ev.pubkey)),
-        };
-        !trusted && !replies_to_own_note(me, ev, lookup)
+        match self.wot.read().unwrap().get(&me) {
+            None => false,
+            Some(set) => !set.is_empty() && !set.contains(&wot_key(&author)),
+        }
     }
 
     pub fn access(&self) -> &Access {
@@ -354,6 +618,10 @@ impl View {
         if ev.kind == Kind::EventDeletion {
             self.apply_deletion(ev)?;
         }
+        self.save_checked(ev)
+    }
+
+    fn save_checked(&self, ev: &Event) -> Result<Saved> {
         Ok(match self.store.save(ev)? {
             torii_store::Saved::Stored { .. } => {
                 self.note_follows(ev);
@@ -394,8 +662,10 @@ impl View {
     }
 
     /// NIP-09: remove the author's own events named by `e` and `a` tags.
-    fn apply_deletion(&self, del: &Event) -> Result<()> {
+    /// Returns how many e-tagged events it removed.
+    fn apply_deletion(&self, del: &Event) -> Result<usize> {
         let mut doomed = Vec::new();
+        let mut by_id = 0;
         for tag in del.tags.iter() {
             let Some(value) = tag.content() else { continue };
             match tag.kind() {
@@ -406,6 +676,7 @@ impl View {
                         && target.kind != Kind::EventDeletion
                     {
                         doomed.push(id);
+                        by_id += 1;
                     }
                 }
                 "a" => {
@@ -440,7 +711,178 @@ impl View {
         if !doomed.is_empty() {
             self.store.delete(&doomed)?;
         }
+        Ok(by_id)
+    }
+
+    /// A member's own NIP-09 deletion from the dashboard: keep the tombstone
+    /// and remove what it names that the member wrote. Returns how many
+    /// e-tagged events went.
+    pub fn delete_own(&self, del: &Event) -> Result<usize> {
+        let n = self.apply_deletion(del)?;
+        self.save_checked(del)?;
+        Ok(n)
+    }
+
+    /// A member's own replaceable list (kind:3, 10002, 10050) signed in the
+    /// dashboard: store it as if they had published it.
+    pub fn save_own(&self, ev: &Event) -> Result<Saved> {
+        self.store_event(ev)
+    }
+
+    /// One newest-first page of a member's inbox (events tagging them) or
+    /// outbox (events they wrote), before `until`, as the dashboard lists
+    /// them. Returns the events to show and the cursor for the next page (0
+    /// when the store had no more). `hide` drops events from the page without
+    /// moving the cursor back.
+    pub fn event_page(
+        &self,
+        m: &Member,
+        inbox: bool,
+        until: Option<Timestamp>,
+        limit: usize,
+        hide: impl Fn(&Event, &dyn Fn(&Event) -> InboxVerdict) -> bool,
+    ) -> Result<(Vec<Event>, u64)> {
+        let me = m.pubkey();
+        let mut f = if inbox {
+            Filter::new()
+                .pubkey(me)
+                .kinds(INBOX_KINDS.iter().map(|k| Kind::from(*k)))
+        } else {
+            Filter::new().author(me)
+        };
+        if let Some(u) = until {
+            f = f.until(u);
+        }
+        let page = self.store.query(&f, limit, |_, _| true)?;
+        let next = match page.last() {
+            Some(last) if page.len() == limit && last.created_at.as_secs() > 0 => {
+                last.created_at.as_secs() - 1
+            }
+            _ => 0,
+        };
+        let verdict = |ev: &Event| self.inbox_verdict(m, ev);
+        let shown = page.into_iter().filter(|ev| !hide(ev, &verdict)).collect();
+        Ok((shown, next))
+    }
+
+    /// What the WoT filter makes of an inbox event for this member.
+    pub fn inbox_verdict(&self, m: &Member, ev: &Event) -> InboxVerdict {
+        if !self.wot_inbox() {
+            return InboxVerdict::Shown;
+        }
+        let me = m.pubkey();
+        if ev.pubkey != me && self.blocked(&me, &ev.pubkey) {
+            InboxVerdict::Blocked
+        } else if self.suppressed(m, ev, |id| self.store.get(id).ok().flatten()) {
+            InboxVerdict::Hidden
+        } else if self.wot_filtered(me, ev.pubkey) {
+            // Outside the web of trust, but a reply to one of the member's notes.
+            InboxVerdict::Reply
+        } else {
+            InboxVerdict::Shown
+        }
+    }
+
+    /// A member's own bookmark, pin and curation lists, raw, so the dashboard
+    /// can decrypt their private entries.
+    pub fn member_lists(&self, m: &Member, kinds: &[u16]) -> Result<Vec<Event>> {
+        let f = Filter::new()
+            .author(m.pubkey())
+            .kinds(kinds.iter().map(|k| Kind::from(*k)));
+        self.store.query(&f, 256, |_, _| true)
+    }
+
+    /// Every event a member may export, newest first, page by page: their
+    /// own (`full` false) or everything they can read (`full` true), with
+    /// gift wraps addressed to them only when `dms`. `sink` returns false to
+    /// stop.
+    pub fn export(
+        &self,
+        m: &Member,
+        full: bool,
+        dms: bool,
+        mut sink: impl FnMut(&Event) -> bool,
+    ) -> Result<()> {
+        const PAGE: usize = 2000;
+        let me = m.pubkey();
+        let mut walk = |base: Filter, keep: &dyn Fn(&Event, &Reader) -> bool| -> Result<bool> {
+            let mut until: Option<Timestamp> = None;
+            let mut edge: HashSet<EventId> = HashSet::new();
+            loop {
+                let mut f = base.clone();
+                if let Some(u) = until {
+                    f = f.until(u);
+                }
+                let page = self.store.query(&f, PAGE, |e, r| keep(e, r))?;
+                let Some(oldest) = page.last().map(|e| e.created_at) else {
+                    return Ok(true);
+                };
+                let mut next_edge = HashSet::new();
+                for ev in &page {
+                    if ev.created_at == oldest {
+                        next_edge.insert(ev.id);
+                    }
+                    if edge.contains(&ev.id) {
+                        continue;
+                    }
+                    if !sink(ev) {
+                        return Ok(false);
+                    }
+                }
+                if page.len() < PAGE {
+                    return Ok(true);
+                }
+                if until == Some(oldest) {
+                    // A whole page in one second: step past it.
+                    if oldest.as_secs() <= 1 {
+                        return Ok(true);
+                    }
+                    until = Some(Timestamp::from(oldest.as_secs() - 1));
+                    edge.clear();
+                } else {
+                    until = Some(oldest);
+                    edge = next_edge;
+                }
+            }
+        };
+        if full {
+            walk(Filter::new(), &|e, r| {
+                (dms || e.kind.as_u16() != GIFT_WRAP)
+                    && self.visible(m, e, |id| r.get(id).ok().flatten())
+            })?;
+            return Ok(());
+        }
+        if !walk(Filter::new().author(me), &|e, _| {
+            e.kind.as_u16() != GIFT_WRAP
+        })? {
+            return Ok(());
+        }
+        if dms {
+            walk(
+                Filter::new().kind(Kind::from(GIFT_WRAP)).pubkey(me),
+                &|_, _| true,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Display names and pictures from the newest stored kind:0 of each key.
+    /// Store only: unknown keys are left out.
+    pub fn profile_cards(&self, pks: &[PublicKey]) -> HashMap<PublicKey, Metadata> {
+        let mut out = HashMap::new();
+        if pks.is_empty() {
+            return out;
+        }
+        let f = Filter::new().authors(pks.to_vec()).kind(Kind::Metadata);
+        for ev in self
+            .store
+            .query(&f, pks.len() * 4, |_, _| true)
+            .unwrap_or_default()
+        {
+            out.entry(ev.pubkey)
+                .or_insert_with(|| Metadata::from_json(&ev.content).unwrap_or_default());
+        }
+        out
     }
 
     /// The newest replaceable event of `kind` by `pk`, whoever they are. For

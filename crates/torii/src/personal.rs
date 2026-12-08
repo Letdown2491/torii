@@ -1,0 +1,221 @@
+//! Per-member state the dashboard keeps beside the store: dismissed inbox
+//! items, references decrypted from private lists, and where recent posts
+//! were delivered. Each lives in a JSON file in the data dir, with Go torii's
+//! file names and formats, so state carries over when a data dir moves from
+//! the Go build to this one.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use nostr::prelude::*;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+const MAX_DISMISSED_PER_MEMBER: usize = 5000;
+const MAX_PRIVATE_REFS_PER_MEMBER: usize = 20_000;
+/// Recent posts whose delivery is kept per member.
+const BLAST_HISTORY: usize = 50;
+
+/// One post sent out to relays, for the Outbox tab.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct BlastRecord {
+    pub id: String,
+    pub kind: u16,
+    pub pubkey: String,
+    pub at: u64,
+    pub ok: usize,
+    pub failed: usize,
+    #[serde(default)]
+    pub relays: Option<Vec<BlastRelay>>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct BlastRelay {
+    pub url: String,
+    pub ok: bool,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct PrivateRefs {
+    tags: Vec<Vec<String>>,
+}
+
+pub struct Personal {
+    dir: PathBuf,
+    /// member hex -> event id hex -> true
+    dismissed: Mutex<HashMap<String, HashMap<String, bool>>>,
+    private: Mutex<HashMap<String, PrivateRefs>>,
+    blasts: Mutex<HashMap<String, Vec<BlastRecord>>>,
+}
+
+const DISMISSED: &str = "dismissed.json";
+const PRIVATE: &str = "privaterefs.json";
+const BLASTS: &str = "blasts.json";
+const TRUST: &str = "trustoverrides.json";
+
+impl Personal {
+    pub fn load(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            dismissed: Mutex::new(load_json(&dir.join(DISMISSED))),
+            private: Mutex::new(load_json(&dir.join(PRIVATE))),
+            blasts: Mutex::new(load_json(&dir.join(BLASTS))),
+        }
+    }
+
+    /// Where the trust overrides are kept (the WoT filter holds them).
+    pub fn trust_path(&self) -> PathBuf {
+        self.dir.join(TRUST)
+    }
+
+    /// Hide an inbox item from one member's inbox page. The event stays: it
+    /// may be in someone else's view. Ignored past the cap.
+    pub fn dismiss(&self, member: &PublicKey, id: &EventId) {
+        let snapshot = {
+            let mut d = self.dismissed.lock().unwrap();
+            let mine = d.entry(member.to_hex()).or_default();
+            let id = id.to_hex();
+            if !mine.contains_key(&id) && mine.len() >= MAX_DISMISSED_PER_MEMBER {
+                return;
+            }
+            mine.insert(id, true);
+            serde_json::to_vec(&*d)
+        };
+        if let Ok(b) = snapshot {
+            save_atomic(&self.dir.join(DISMISSED), &b);
+        }
+    }
+
+    /// The ids a member has dismissed.
+    pub fn dismissed(&self, member: &PublicKey) -> HashSet<EventId> {
+        self.dismissed
+            .lock()
+            .unwrap()
+            .get(&member.to_hex())
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter_map(|h| EventId::from_hex(h).ok())
+            .collect()
+    }
+
+    /// Replace a member's private-list references with the e and a tags the
+    /// dashboard decrypted. Replacing, not merging, lets a removed bookmark
+    /// lose its protection on the next sync.
+    pub fn set_private_refs(&self, member: &PublicKey, tags: Vec<Vec<String>>) {
+        let mut seen = HashSet::new();
+        let kept: Vec<Vec<String>> = tags
+            .into_iter()
+            .filter(|t| t.len() >= 2 && (t[0] == "e" || t[0] == "a"))
+            .filter(|t| seen.insert(format!("{}{}", t[0], t[1])))
+            .take(MAX_PRIVATE_REFS_PER_MEMBER)
+            .collect();
+        let snapshot = {
+            let mut p = self.private.lock().unwrap();
+            p.insert(member.to_hex(), PrivateRefs { tags: kept });
+            serde_json::to_vec(&*p)
+        };
+        if let Ok(b) = snapshot {
+            save_atomic(&self.dir.join(PRIVATE), &b);
+        }
+    }
+
+    /// Every event id any member listed privately: retention keeps them.
+    /// Addressable (a) references are never age-pruned, so only e ones count.
+    pub fn protected_ids(&self) -> HashSet<EventId> {
+        self.private
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|r| r.tags.iter())
+            .filter(|t| t[0] == "e")
+            .filter_map(|t| EventId::from_hex(&t[1]).ok())
+            .collect()
+    }
+
+    /// Remember where a member's post was delivered.
+    pub fn record_blast(&self, ev: &Event, ok: &[String], failed: &[String]) {
+        let relays: Vec<BlastRelay> = ok
+            .iter()
+            .map(|u| BlastRelay {
+                url: u.clone(),
+                ok: true,
+            })
+            .chain(failed.iter().map(|u| BlastRelay {
+                url: u.clone(),
+                ok: false,
+            }))
+            .collect();
+        let rec = BlastRecord {
+            id: ev.id.to_hex(),
+            kind: ev.kind.as_u16(),
+            pubkey: ev.pubkey.to_hex(),
+            at: Timestamp::now().as_secs(),
+            ok: ok.len(),
+            failed: failed.len(),
+            relays: (!relays.is_empty()).then_some(relays),
+        };
+        let snapshot = {
+            let mut b = self.blasts.lock().unwrap();
+            let ring = b.entry(rec.pubkey.clone()).or_default();
+            ring.push(rec);
+            if ring.len() > BLAST_HISTORY {
+                let extra = ring.len() - BLAST_HISTORY;
+                ring.drain(..extra);
+            }
+            serde_json::to_vec(&*b)
+        };
+        if let Ok(b) = snapshot {
+            save_atomic(&self.dir.join(BLASTS), &b);
+        }
+    }
+
+    /// A member's recent deliveries, by event id.
+    pub fn blasts(&self, member: &PublicKey) -> HashMap<String, BlastRecord> {
+        self.blasts
+            .lock()
+            .unwrap()
+            .get(&member.to_hex())
+            .into_iter()
+            .flatten()
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect()
+    }
+}
+
+/// Read a JSON state file. Missing is normal (empty state); a corrupt file
+/// is reported and ignored, and the next save replaces it.
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let Ok(b) = std::fs::read(path) else {
+        return T::default();
+    };
+    serde_json::from_slice(&b).unwrap_or_else(|e| {
+        eprintln!(
+            "state: {} is corrupt and is being ignored ({e}); it will be overwritten on the next save",
+            path.display()
+        );
+        T::default()
+    })
+}
+
+/// Write through a unique temp file, synced, then renamed into place.
+pub fn save_atomic(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension(format!("{}.tmp", crate::dashboard::random_hex::<6>()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Some(dir) = path.parent()
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("state: cannot write {}: {e}", path.display());
+    }
+}

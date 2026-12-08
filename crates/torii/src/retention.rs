@@ -11,9 +11,12 @@
 //! which never reaches an old event a client uploads behind more than a page
 //! of kept ones. Without a floor that can't happen.
 //!
-//! TODO(port): the dashboard's decrypted private-list references (Go's
-//! protected ids), deleting NIP-40-expired events (they are already never
-//! served), a free-disk check before compacting.
+//! Ids from members' private lists, which the dashboard decrypts and hands
+//! over, are kept too.
+//!
+//! TODO(port): Go's kept comments on members' articles, deleting
+//! NIP-40-expired events (they are already never served), a free-disk check
+//! before compacting.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,7 +31,7 @@ use crate::scope::View;
 
 const PAGE: usize = 1000;
 /// Bookmark, pin and curation lists: what they point at is kept.
-const CONTENT_LIST_KINDS: [u16; 7] = [10001, 10003, 30001, 30003, 30004, 30005, 30006];
+pub const CONTENT_LIST_KINDS: [u16; 7] = [10001, 10003, 30001, 30003, 30004, 30005, 30006];
 const LIST_SCAN_CAP: usize = 4096;
 const COMPACT_EVERY: Duration = Duration::from_secs(2 * 3600);
 /// Don't compact files smaller than this.
@@ -43,7 +46,8 @@ pub async fn run(state: Arc<AppState>) {
         let s = state.clone();
         let cfg = Config::load(&state.config_path).unwrap_or_else(|_| state.cfg.clone());
         let every = Duration::from_secs(cfg.retention.gc_interval_minutes * 60);
-        match tokio::task::spawn_blocking(move || pass(&s.view, &cfg)).await {
+        let protected = s.personal.protected_ids();
+        match tokio::task::spawn_blocking(move || pass(&s.view, &cfg, &protected)).await {
             Ok(Ok(n)) if n > 0 => eprintln!("gc: pruned {n} aged-out events"),
             Ok(Err(e)) => eprintln!("gc: pass failed: {e}"),
             _ => {}
@@ -73,10 +77,13 @@ pub async fn compact_loop(state: Arc<AppState>) {
 }
 
 /// One prune pass. Returns how many events it deleted.
-pub fn pass(view: &View, cfg: &Config) -> torii_store::Result<usize> {
+/// `protected` holds ids from members' private lists, which only the
+/// dashboard can read.
+pub fn pass(view: &View, cfg: &Config, protected: &HashSet<EventId>) -> torii_store::Result<usize> {
     let members = cfg.member_keys();
     let exempt: HashSet<PublicKey> = members.iter().copied().collect();
-    let (listed, capped) = view.listed_ids(&members, &CONTENT_LIST_KINDS, LIST_SCAN_CAP)?;
+    let (mut listed, capped) = view.listed_ids(&members, &CONTENT_LIST_KINDS, LIST_SCAN_CAP)?;
+    listed.extend(protected.iter().copied());
     if capped {
         eprintln!(
             "gc: WARNING read the first {LIST_SCAN_CAP} member lists only; some listed events may age out"
@@ -181,7 +188,9 @@ mod tests {
         for ev in [&old, &listed, &recent, &own, &bookmarks] {
             assert!(view.ingest(ev));
         }
-        assert_eq!(pass(&view, &cfg).unwrap(), 1);
+        let private = at(&stranger, 40, "privately bookmarked");
+        assert!(view.ingest(&private));
+        assert_eq!(pass(&view, &cfg, &HashSet::from([private.id])).unwrap(), 1);
         let kept = |id: EventId| {
             view.latest(old.pubkey, Kind::TextNote).is_some() && {
                 let page = view
@@ -194,6 +203,7 @@ mod tests {
         assert!(kept(listed.id), "a bookmarked note was pruned");
         assert!(kept(recent.id));
         assert!(kept(own.id), "a member's own note was pruned");
+        assert!(kept(private.id), "a privately bookmarked note was pruned");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -44,6 +44,7 @@ CI runs the suite against the Go build on every push and pull request.
 | `retention.rs` | Tiered age pruning, and what is never pruned |
 | `nip86.rs` | Owner-only member management, applied live and persisted |
 | `dashboard.rs` | The dashboard page and its CSP, NIP-98 sign-in and its refusals, role gating, members' scoped stats, settings applied live and persisted |
+| `dashboard_member.rs` | Members' own lists, follows and deletions (signed by them, sent to their write relays), inbox and outbox pages with dismissals and delivery, export and file import, private lists kept from retention, trust overrides on what clients get, suggestions, history import |
 
 ## Writing tests
 

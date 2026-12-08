@@ -83,6 +83,11 @@ impl Dash {
         .await
     }
 
+    /// POST a raw body, such as a file upload.
+    pub async fn post_raw(&self, path: &str, body: String) -> Resp {
+        self.send(self.http.post(format!("{}{path}", self.base)).body(body)).await
+    }
+
     async fn send(&self, mut req: reqwest::RequestBuilder) -> Resp {
         if let Some(c) = &self.cookie {
             req = req.header("Cookie", c);

@@ -1,0 +1,670 @@
+//! The dashboard's per-member routes, as in Go torii's dashboard/relays.go.
+//! Every one is self-scoped: the session's key is the only member it reads or
+//! changes. torii never signs: lists and deletions arrive signed by the
+//! member's browser extension, and torii checks them before storing and
+//! sending them on.
+
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use nostr::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::auth::Role;
+use super::{Dash, json_ok, text_error};
+use crate::config::Config;
+use crate::outbox::parse_relay_list;
+use crate::retention::CONTENT_LIST_KINDS;
+use crate::scope::{InboxVerdict, Member};
+
+const MAX_IMPORT_EVENTS: usize = 100_000;
+pub const FILE_IMPORT_MAX: usize = 100 << 20;
+
+impl Dash {
+    /// The signed-in member, with a token for scoped reads.
+    pub(super) fn member(&self, headers: &HeaderMap) -> Result<(Config, Member), Response> {
+        let (cfg, pk) = self.require(headers, Role::Member)?;
+        match self.app.view.access().admit(pk) {
+            Some(m) => Ok((cfg, m)),
+            None => Err(text_error(StatusCode::UNAUTHORIZED, "unauthorized")),
+        }
+    }
+}
+
+/// A signed event of `kind` by `pk` from the request body, id and signature
+/// checked.
+fn signed_event(body: &[u8], pk: PublicKey, kind: u16) -> Result<Event, Response> {
+    // A follow list of thousands of p-tags needs more room than a relay list.
+    let max = if kind == 3 { 1 << 20 } else { 64 << 10 };
+    let bad = |s, m| Err(text_error(s, m));
+    if body.len() > max {
+        return bad(StatusCode::BAD_REQUEST, "malformed event");
+    }
+    let Ok(ev) = serde_json::from_slice::<Event>(body) else {
+        return bad(StatusCode::BAD_REQUEST, "malformed event");
+    };
+    if ev.kind != Kind::from(kind) {
+        return bad(StatusCode::BAD_REQUEST, "unexpected event kind");
+    }
+    if ev.pubkey != pk {
+        return bad(
+            StatusCode::FORBIDDEN,
+            "you can only publish your own events",
+        );
+    }
+    if ev.verify().is_err() {
+        return bad(StatusCode::BAD_REQUEST, "invalid signature");
+    }
+    Ok(ev)
+}
+
+/// Store a member's own list, signed in the dashboard.
+fn save_own(d: &Dash, ev: &Event) -> Result<(), Response> {
+    let view = d.app.view.clone();
+    match tokio::task::block_in_place(|| view.save_own(ev)) {
+        Ok(crate::scope::Saved::Failed(e)) | Err(e) => Err(text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("store error: {e}"),
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
+#[derive(Serialize)]
+struct RelayEntry {
+    url: String,
+    read: bool,
+    write: bool,
+}
+
+/// GET: the member's NIP-65 relay list, one row per relay. POST: a signed
+/// kind:10002, stored, sent to the relays it lists for writing and to the
+/// discovery relays, and applied to ingest at once.
+pub async fn relays(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    if method == Method::POST {
+        let ev = match signed_event(&body, pk, 10002) {
+            Ok(ev) => ev,
+            Err(r) => return r,
+        };
+        if let Err(r) = save_own(&d, &ev) {
+            return r;
+        }
+        let (_, write) = parse_relay_list(&ev);
+        let (ok, failed) = d.app.outbox.publish_to(&ev, write, true).await;
+        d.app.wake.resolve.notify_one();
+        return json_ok(json!({
+            "published": ok.len(),
+            "failed": failed.len(),
+            "ok": ok,
+            "failedRelays": failed,
+        }));
+    }
+    let view = d.app.view.clone();
+    let list = tokio::task::block_in_place(|| view.latest(pk, Kind::RelayList));
+    let entries: Vec<RelayEntry> = list
+        .iter()
+        .flat_map(|ev| ev.tags.iter())
+        .filter_map(|t| {
+            let s = t.as_slice();
+            if s.len() < 2 || s[0] != "r" {
+                return None;
+            }
+            let marker = s.get(2).map(String::as_str);
+            Some(RelayEntry {
+                url: s[1].clone(),
+                read: marker != Some("write"),
+                write: marker != Some("read"),
+            })
+        })
+        .collect();
+    json_ok(entries)
+}
+
+/// GET: the member's NIP-17 DM relays (kind:10050), from the store only.
+/// POST: a signed kind:10050, stored and sent to their write relays and the
+/// discovery relays.
+pub async fn dm_relays(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    if method == Method::POST {
+        let ev = match signed_event(&body, pk, 10050) {
+            Ok(ev) => ev,
+            Err(r) => return r,
+        };
+        if let Err(r) = save_own(&d, &ev) {
+            return r;
+        }
+        let write = d.app.outbox.write_relays(pk).await;
+        let (ok, failed) = d.app.outbox.publish_to(&ev, write, true).await;
+        d.app.wake.resolve.notify_one();
+        return json_ok(json!({"published": ok.len(), "failed": failed.len()}));
+    }
+    let view = d.app.view.clone();
+    let list = tokio::task::block_in_place(|| view.latest(pk, Kind::from(10050)));
+    let urls: Vec<String> = list
+        .iter()
+        .flat_map(|ev| ev.tags.iter())
+        .filter_map(|t| {
+            let s = t.as_slice();
+            (s.len() >= 2 && s[0] == "relay").then(|| s[1].clone())
+        })
+        .collect();
+    json_ok(urls)
+}
+
+/// GET: the member's follow list, for the page to add to. POST: a signed
+/// kind:3, stored, sent to their write relays, and applied to ingest.
+pub async fn follows(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    if method == Method::POST {
+        let ev = match signed_event(&body, pk, 3) {
+            Ok(ev) => ev,
+            Err(r) => return r,
+        };
+        if let Err(r) = save_own(&d, &ev) {
+            return r;
+        }
+        let write = d.app.outbox.write_relays(pk).await;
+        let (ok, failed) = d.app.outbox.publish_to(&ev, write, false).await;
+        d.app.wake.resolve.notify_one();
+        return json_ok(json!({"published": ok.len(), "failed": failed.len()}));
+    }
+    let view = d.app.view.clone();
+    match tokio::task::block_in_place(|| view.latest(pk, Kind::ContactList)) {
+        Some(ev) => json_ok(json!({"tags": ev.tags, "content": ev.content})),
+        None => json_ok(json!({"tags": [], "content": ""})),
+    }
+}
+
+/// A member's signed NIP-09 deletion: their own events it names are removed,
+/// the tombstone is kept, and it goes to their write relays.
+pub async fn delete(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    let ev = match signed_event(&body, pk, 5) {
+        Ok(ev) => ev,
+        Err(r) => return r,
+    };
+    let view = d.app.view.clone();
+    let deleted = match tokio::task::block_in_place(|| view.delete_own(&ev)) {
+        Ok(n) => n,
+        Err(e) => {
+            return text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("store error: {e}"),
+            );
+        }
+    };
+    let write = d.app.outbox.write_relays(pk).await;
+    let (ok, failed) = d.app.outbox.publish_to(&ev, write, false).await;
+    json_ok(json!({"deleted": deleted, "published": ok.len(), "failed": failed.len()}))
+}
+
+/// The member's own content lists, raw, for the page to decrypt.
+pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let view = d.app.view.clone();
+    let lists = tokio::task::block_in_place(|| view.member_lists(&m, &CONTENT_LIST_KINDS))
+        .unwrap_or_default();
+    // Go answers null for none; the page expects that.
+    if lists.is_empty() {
+        return json_ok(Value::Null);
+    }
+    json_ok(lists)
+}
+
+#[derive(Deserialize)]
+struct PrivateBody {
+    #[serde(default)]
+    tags: Vec<Vec<String>>,
+}
+
+/// The e and a tags the page decrypted from the member's private lists. They
+/// replace the member's previous set; retention keeps what they name.
+///
+/// TODO(port): fetch the referenced events torii doesn't have yet, as Go's
+/// hydration does.
+pub async fn private_lists(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(b) = serde_json::from_slice::<PrivateBody>(&body) else {
+        return text_error(StatusCode::BAD_REQUEST, "malformed body");
+    };
+    d.app.personal.set_private_refs(&m.pubkey(), b.tags);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PageQuery {
+    view: String,
+    before: String,
+    limit: String,
+    all: String,
+    hidden: String,
+}
+
+#[derive(Serialize)]
+struct EventCard {
+    id: String,
+    pubkey: String,
+    kind: u16,
+    content: String,
+    at: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    delivered: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<Vec<crate::personal::BlastRelay>>,
+}
+
+/// One page of the member's inbox or outbox. The inbox drops dismissed items
+/// and, with the WoT filter on, what it hides (`all=1` shows those too,
+/// `hidden=1` shows only them, for review). The outbox shows delivery.
+pub async fn events(
+    State(d): State<Arc<Dash>>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    let before = q.before.parse::<u64>().unwrap_or(0);
+    let limit = match q.limit.parse::<usize>() {
+        Ok(n) if (1..=200).contains(&n) => n,
+        _ => 100,
+    };
+    let inbox = q.view == "inbox";
+    let wot_on = inbox && d.app.view.wot_inbox();
+    let hidden_only = q.hidden == "1";
+    let apply_wot = wot_on && q.all != "1" && !hidden_only;
+    let dismissed = if inbox {
+        d.app.personal.dismissed(&pk)
+    } else {
+        HashSet::new()
+    };
+    let view = d.app.view.clone();
+    let page = tokio::task::block_in_place(|| {
+        view.event_page(
+            &m,
+            inbox,
+            (before > 0).then(|| Timestamp::from(before)),
+            limit,
+            |ev, verdict| {
+                if !inbox {
+                    return ev.kind == Kind::EventDeletion;
+                }
+                if dismissed.contains(&ev.id) {
+                    return true;
+                }
+                if hidden_only {
+                    return !wot_on || verdict(ev) != InboxVerdict::Hidden;
+                }
+                apply_wot && matches!(verdict(ev), InboxVerdict::Hidden | InboxVerdict::Blocked)
+            },
+        )
+    });
+    let (evs, next) = match page {
+        Ok(x) => x,
+        Err(e) => {
+            return text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("store error: {e}"),
+            );
+        }
+    };
+    let blasts = if inbox {
+        Default::default()
+    } else {
+        d.app.personal.blasts(&pk)
+    };
+    let items: Vec<EventCard> = evs
+        .into_iter()
+        .map(|ev| {
+            let id = ev.id.to_hex();
+            let rec = blasts.get(&id);
+            EventCard {
+                pubkey: ev.pubkey.to_hex(),
+                kind: ev.kind.as_u16(),
+                content: ev.content.chars().take(400).collect(),
+                at: ev.created_at.as_secs(),
+                delivered: rec
+                    .map(|r| format!("{}/{}", r.ok, r.ok + r.failed))
+                    .unwrap_or_default(),
+                delivery: rec.and_then(|r| r.relays.clone()),
+                id,
+            }
+        })
+        .collect();
+    json_ok(json!({"items": items, "nextBefore": next}))
+}
+
+#[derive(Deserialize)]
+struct DismissBody {
+    id: String,
+}
+
+/// Hide an item from the member's own inbox page.
+pub async fn dismiss(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(b) = serde_json::from_slice::<DismissBody>(&body[..body.len().min(4 << 10)]) else {
+        return text_error(StatusCode::BAD_REQUEST, "missing id");
+    };
+    let Ok(id) = EventId::from_hex(&b.id) else {
+        return text_error(StatusCode::BAD_REQUEST, "invalid event id");
+    };
+    d.app.personal.dismiss(&m.pubkey(), &id);
+    json_ok(json!({"ok": true}))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ExportQuery {
+    scope: String,
+    dms: String,
+}
+
+/// The member's events as JSON lines, streamed: their own (the default), or
+/// everything they can read (`scope=full`), with their gift wraps if `dms=1`.
+pub async fn export(
+    State(d): State<Arc<Dash>>,
+    headers: HeaderMap,
+    Query(q): Query<ExportQuery>,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (full, dms) = (q.scope == "full", q.dms == "1");
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let view = d.app.view.clone();
+    tokio::task::spawn_blocking(move || {
+        let r = view.export(&m, full, dms, |ev| {
+            let mut line = serde_json::to_vec(ev).unwrap_or_default();
+            line.push(b'\n');
+            // A closed channel means the download was dropped.
+            tx.blocking_send(Bytes::from(line)).is_ok()
+        });
+        if let Err(e) = r {
+            eprintln!("export: {e}");
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"torii-export.jsonl\"",
+            ),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Load an uploaded file of signed events (JSON lines, or JSON objects one
+/// after another). Each is verified; whose they are doesn't matter, since
+/// scoping decides who may read them. One import per member at a time.
+pub async fn file_import(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    if !d.file_imports.lock().unwrap().insert(pk) {
+        return text_error(StatusCode::CONFLICT, "an import is already running");
+    }
+    let view = d.app.view.clone();
+    let stats = d.app.ingest_stats.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        let (mut imported, mut duplicate, mut invalid) = (0usize, 0usize, 0usize);
+        let stream = serde_json::Deserializer::from_slice(&body).into_iter::<Event>();
+        for ev in stream {
+            if imported + duplicate + invalid >= MAX_IMPORT_EVENTS {
+                break;
+            }
+            // A broken stream can't be resynced past this point.
+            let Ok(ev) = ev else {
+                invalid += 1;
+                break;
+            };
+            if ev.verify().is_err() {
+                invalid += 1;
+                continue;
+            }
+            if view.ingest(&ev) {
+                stats.record();
+                imported += 1;
+            } else {
+                duplicate += 1;
+            }
+        }
+        (imported, duplicate, invalid)
+    })
+    .await;
+    d.file_imports.lock().unwrap().remove(&pk);
+    let (imported, duplicate, invalid) = counts.unwrap_or_default();
+    json_ok(json!({"imported": imported, "duplicate": duplicate, "invalid": invalid}))
+}
+
+#[derive(Deserialize)]
+struct TrustBody {
+    #[serde(default)]
+    pubkey: String,
+    #[serde(default)]
+    mode: String,
+}
+
+#[derive(Serialize)]
+struct NamedKey {
+    pubkey: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct SenderCount {
+    pubkey: String,
+    name: String,
+    count: usize,
+    last: u64,
+    kind: u16,
+    sample: String,
+}
+
+fn display_name(md: Option<&Metadata>) -> String {
+    md.and_then(|m| {
+        [m.name.as_deref(), m.display_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|n| !n.is_empty())
+            .map(str::to_string)
+    })
+    .unwrap_or_default()
+}
+
+/// The member's allow and block lists for the WoT filter. GET: both lists,
+/// the accounts the filter is holding back, and the inbox numbers. POST
+/// `{pubkey, mode}`: allow, block or clear one account.
+pub async fn trust(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let pk = m.pubkey();
+    let view = d.app.view.clone();
+    if method == Method::POST {
+        let Ok(b) = serde_json::from_slice::<TrustBody>(&body[..body.len().min(4 << 10)]) else {
+            return text_error(StatusCode::BAD_REQUEST, "malformed body");
+        };
+        let Ok(target) = PublicKey::parse(&b.pubkey) else {
+            return text_error(StatusCode::BAD_REQUEST, "invalid pubkey");
+        };
+        if !matches!(b.mode.as_str(), "allow" | "block" | "clear") {
+            return text_error(StatusCode::BAD_REQUEST, "invalid mode");
+        }
+        if !view.set_trust(pk, target, &b.mode) {
+            return text_error(StatusCode::CONFLICT, "trust list is full (max 5000)");
+        }
+        crate::personal::save_atomic(&d.app.personal.trust_path(), &view.trust_json());
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let (allow, block) = view.trust_overrides(&pk);
+    let dismissed = d.app.personal.dismissed(&pk);
+    let (senders, stats, cards) = tokio::task::block_in_place(|| {
+        let senders = view.filtered_senders(&m, &dismissed);
+        let mut keys: Vec<PublicKey> = allow.iter().chain(&block).copied().collect();
+        keys.extend(senders.iter().flatten().take(60).map(|s| s.pubkey));
+        (senders, view.member_stats(&m), view.profile_cards(&keys))
+    });
+    let named = |ks: &[PublicKey]| -> Vec<NamedKey> {
+        ks.iter()
+            .map(|k| NamedKey {
+                pubkey: k.to_hex(),
+                name: display_name(cards.get(k)),
+            })
+            .collect()
+    };
+    let senders: Option<Vec<SenderCount>> = senders.map(|ss| {
+        ss.into_iter()
+            .take(60)
+            .map(|s| SenderCount {
+                pubkey: s.pubkey.to_hex(),
+                name: display_name(cards.get(&s.pubkey)),
+                count: s.count,
+                last: s.last,
+                kind: s.kind,
+                sample: s.sample,
+            })
+            .collect()
+    });
+    json_ok(json!({
+        "allow": named(&allow),
+        "block": named(&block),
+        "senders": senders,
+        "wotSize": view.wot_size(&pk),
+        "inbox": stats.inbox,
+        "inboxTotal": stats.inbox_total,
+    }))
+}
+
+/// "Your circle also follows": accounts many of the member's follows follow,
+/// ranked by how many. Names come from the store, then the discovery relays.
+pub async fn suggest(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (cfg, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let view = d.app.view.clone();
+    let Some(list) = tokio::task::block_in_place(|| view.circle(&m)) else {
+        return json_ok(Value::Null);
+    };
+    let keys: Vec<PublicKey> = list.iter().map(|(k, _)| *k).collect();
+    let mut cards = tokio::task::block_in_place(|| view.profile_cards(&keys));
+    let missing: Vec<PublicKey> = keys
+        .iter()
+        .filter(|k| display_name(cards.get(k)).is_empty())
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        let f = Filter::new().authors(missing).kind(Kind::Metadata);
+        let wait = std::time::Duration::from_secs(12);
+        for ev in crate::pool::fetch_many(&super::discovery(&cfg), &f, wait).await {
+            tokio::task::block_in_place(|| view.ingest(&ev));
+            if let Ok(md) = Metadata::from_json(&ev.content) {
+                cards.entry(ev.pubkey).or_insert(md);
+            }
+        }
+    }
+    let out: Vec<Value> = list
+        .into_iter()
+        .map(|(k, v)| {
+            json!({"pubkey": k.to_hex(), "name": display_name(cards.get(&k)), "vouchers": v})
+        })
+        .collect();
+    json_ok(out)
+}

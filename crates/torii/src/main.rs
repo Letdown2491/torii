@@ -9,6 +9,7 @@ mod ingest;
 mod net;
 mod nip86;
 mod outbox;
+mod personal;
 mod pool;
 mod retention;
 mod scope;
@@ -48,6 +49,7 @@ pub struct AppState {
     /// The config at startup, for when the file can't be read later.
     pub cfg: Config,
     pub wake: stats::Wake,
+    pub personal: Arc<personal::Personal>,
     pub ingest_stats: Arc<stats::IngestStats>,
 }
 
@@ -176,8 +178,13 @@ async fn main() -> anyhow::Result<()> {
     } else {
         cfg.discovery.relays.clone()
     };
+    let personal = Arc::new(personal::Personal::load(&cfg.data_dir));
+    if let Ok(b) = std::fs::read(personal.trust_path()) {
+        view.load_trust(&b);
+    }
     let outbox = Arc::new(outbox::Outbox::new(
         view.clone(),
+        personal.clone(),
         discovery.clone(),
         &cfg.service_url,
     ));
@@ -189,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
         config_path: path,
         cfg: cfg.clone(),
         wake: stats::Wake::default(),
+        personal,
         ingest_stats: Arc::default(),
     });
 
