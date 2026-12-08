@@ -215,6 +215,19 @@ fn warn_about(cfg: &Config) {
     }
 }
 
+/// Clears a "job running" flag however the job ends, a panic included, so
+/// the job can be started again without a restart.
+pub struct ClearOnDrop<'a>(pub &'a std::sync::atomic::AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How long shutdown may take before torii exits anyway.
+const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The largest client message torii reads.
 const MAX_MESSAGE_BYTES: usize = net::MAX_EVENT_BYTES;
 
@@ -484,6 +497,16 @@ async fn main() -> anyhow::Result<()> {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        eprintln!("torii: shutting down");
+        // A second signal, or a shutdown that overruns, ends it at once.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = term.recv() => eprintln!("torii: second signal, exiting now"),
+                _ = tokio::signal::ctrl_c() => eprintln!("torii: second signal, exiting now"),
+                _ = tokio::time::sleep(SHUTDOWN_DEADLINE) => eprintln!("torii: shutdown took too long, exiting now"),
+            }
+            std::process::exit(1);
+        });
         // Save what's only written on a timer, so a restart loses nothing.
         let s = shutdown_state;
         tokio::task::block_in_place(|| {
@@ -492,5 +515,10 @@ async fn main() -> anyhow::Result<()> {
         });
     })
     .await?;
+    // Again, for what connections changed while they drained.
+    tokio::task::block_in_place(|| {
+        thread::flush(&state);
+        state.reputation.save();
+    });
     Ok(())
 }

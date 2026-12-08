@@ -37,7 +37,7 @@ function renderUpgrade(u){
   $('upgraded').hidden=!u; if(!u) return;
   const mb=Math.max(1,Math.round(u.oldBytes/1048576));
   if(u.done){
-    const skipped=u.expired+u.unreadable;
+    const skipped=u.expired+u.unreadable+(u.failed||0);
     $('upgraded-text').innerHTML='<b>Your events moved over from torii 0.38.</b> '+fmt(u.moved)+' events are in the new store'+(skipped?' ('+fmt(skipped)+' expired or unreadable ones were left behind)':'')+'. The old store ('+mb+' MB, in <code>'+esc(u.oldPath)+'</code>) is no longer used.';
     $('upgraded-delete').hidden=false;
   }else{

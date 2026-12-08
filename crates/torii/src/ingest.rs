@@ -555,6 +555,7 @@ impl Ingest {
         if !cfg.ingest.negentropy_sync || self.reconciling.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _reconciling = crate::ClearOnDrop(&self.reconciling);
         let routing = self.routing.lock().unwrap().clone();
         let tiers = kind_tiers(&cfg, &cfg.ingest.kinds);
         let now = Timestamp::now().as_secs();
@@ -610,7 +611,6 @@ impl Ingest {
             routing.len() - skipped,
             gained.load(Ordering::Relaxed)
         );
-        self.reconciling.store(false, Ordering::SeqCst);
     }
 
     /// Reconcile one filter with one relay and fetch what's missing. Returns

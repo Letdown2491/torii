@@ -279,7 +279,10 @@ mod tests {
     fn round_trips(ev: &Event, what: &str) {
         let got = decode(&encode(ev)).unwrap_or_else(|| panic!("{what}: didn't decode"));
         assert!(got.verify().is_ok(), "{what}: decoded wrong");
-        assert_eq!(got.content, ev.content, "{what}: content read from the wrong place");
+        assert_eq!(
+            got.content, ev.content,
+            "{what}: content read from the wrong place"
+        );
     }
 
     #[test]
@@ -323,5 +326,4 @@ mod tests {
         rec[TAGS + off] = 0;
         assert!(decode(&rec).is_none_or(|e| e.verify().is_err()));
     }
-
 }

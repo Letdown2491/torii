@@ -42,7 +42,17 @@ pub struct Progress {
     /// Why the last attempt stopped, if it failed partway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Events the new store refused one by one (not for lack of room).
+    #[serde(default)]
+    pub failed: u64,
+    /// The serial a read failed at, and how many starts in a row it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck: Option<(u32, u32)>,
 }
+
+/// Starts in a row a read may fail at one serial before that record is
+/// skipped (and counted as unreadable).
+const STUCK_STARTS: u32 = 3;
 
 fn progress_path(data_dir: &Path) -> PathBuf {
     data_dir.join(PROGRESS)
@@ -81,6 +91,7 @@ pub fn status(data_dir: &Path) -> Option<serde_json::Value> {
         "moved": p.moved,
         "expired": p.expired,
         "unreadable": p.unreadable,
+        "failed": p.failed,
         "shortOfDisk": p.short_of_disk,
         "lastError": p.last_error,
         "oldBytes": bytes,
@@ -150,18 +161,59 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
     let started = Instant::now();
     let mut last_report = Instant::now();
     loop {
-        let batch = legacy
-            .batch(p.next, BATCH)
-            .map_err(|e| format!("reading 0.38's store: {e}"))?;
+        let batch = match legacy.batch(p.next, BATCH) {
+            Ok(b) => {
+                p.stuck = None;
+                b
+            }
+            Err(e) => {
+                // The same record failing start after start would hold the
+                // move up for good: after a few, skip it and say so.
+                let tries = match p.stuck {
+                    Some((at, n)) if at == p.next => n + 1,
+                    _ => 1,
+                };
+                if tries >= STUCK_STARTS {
+                    eprintln!(
+                        "upgrade: WARNING skipping 0.38 record {} after {tries} failed reads ({e})",
+                        p.next
+                    );
+                    p.unreadable += 1;
+                    p.next += 1;
+                    p.stuck = None;
+                    save_progress(data_dir, &p)
+                        .map_err(|e| format!("saving upgrade progress: {e}"))?;
+                    continue;
+                }
+                p.stuck = Some((p.next, tries));
+                let _ = save_progress(data_dir, &p);
+                return Err(format!("reading 0.38's store at record {}: {e}", p.next));
+            }
+        };
         let now = Timestamp::now().as_secs();
         let (keep, gone): (Vec<_>, Vec<_>) = batch
             .events
             .into_iter()
             .partition(|ev| !torii_store::expired(ev, now));
-        store
-            .save_many(&keep)
-            .map_err(|e| format!("saving 0.38's events: {e}"))?;
-        p.moved += keep.len() as u64;
+        match store.save_many(&keep) {
+            Ok(_) => p.moved += keep.len() as u64,
+            // No room: stop, keep the place, and try again at the next start.
+            Err(e) if e.is_full() => return Err(format!("saving 0.38's events: {e}")),
+            // Something about one event: save them one by one, and count
+            // (and name) the ones the store won't take.
+            Err(_) => {
+                for ev in &keep {
+                    match store.save(ev) {
+                        Ok(_) => p.moved += 1,
+                        Err(e) if e.is_full() => return Err(format!("saving 0.38's events: {e}")),
+                        Err(e) => {
+                            eprintln!("upgrade: WARNING couldn't move event {}: {e}", ev.id);
+                            p.failed += 1;
+                        }
+                    }
+                }
+            }
+        }
         p.expired += gone.len() as u64;
         p.unreadable += batch.unreadable as u64;
         match batch.next {
@@ -179,11 +231,12 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
         }
     }
     eprintln!(
-        "upgrade: done in {:.0?}: {} events moved, {} expired ones left behind, {} unreadable. {} can be deleted.",
+        "upgrade: done in {:.0?}: {} events moved, {} expired ones left behind, {} unreadable, {} refused by the new store. {} can be deleted.",
         started.elapsed(),
         p.moved,
         p.expired,
         p.unreadable,
+        p.failed,
         old.display()
     );
     Ok(p)

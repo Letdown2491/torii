@@ -300,6 +300,25 @@ impl Torii {
             .success()
     }
 
+    /// Send torii a signal (SIGTERM, SIGINT…).
+    pub fn signal(&self, sig: i32) {
+        if let Some(pid) = self.child.as_ref().and_then(|c| c.id()) {
+            unsafe {
+                libc::kill(pid as i32, sig);
+            }
+        }
+    }
+
+    /// Wait up to `limit` for torii to exit. True if it did.
+    pub async fn wait_exit(&mut self, limit: Duration) -> bool {
+        let Some(child) = self.child.as_mut() else { return true };
+        let exited = tokio::time::timeout(limit, child.wait()).await.is_ok();
+        if exited {
+            self.child = None;
+        }
+        exited
+    }
+
     /// Stop torii (SIGTERM, then SIGKILL) without starting it again.
     pub async fn shut_down(&mut self) {
         self.stop().await;

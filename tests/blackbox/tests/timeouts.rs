@@ -70,3 +70,16 @@ async fn a_websocket_that_never_signs_in_is_closed() {
         Query::Closed(m) => panic!("the member's REQ was closed: {m}"),
     }
 }
+
+/// A second SIGTERM ends a shutdown that is still waiting for connections
+/// to close, instead of being ignored.
+#[tokio::test]
+async fn a_second_signal_ends_shutdown_at_once() {
+    let a = Keys::generate();
+    let mut t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let _held = t.authed(&a).await;
+    t.signal(libc::SIGTERM);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    t.signal(libc::SIGTERM);
+    assert!(t.wait_exit(std::time::Duration::from_secs(3)).await, "torii ignored the second signal");
+}
