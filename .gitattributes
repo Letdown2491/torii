@@ -1,0 +1,3 @@
+# Test fixtures are generated data, not source: keep them out of GitHub's
+# language statistics and collapse them in diffs.
+tests/blackbox/fixtures/** linguist-generated=true
