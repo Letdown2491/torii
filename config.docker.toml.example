@@ -12,7 +12,7 @@ max_conns_per_ip = 0
 
 [relay_info]
   name = "torii"
-  description = "private outbox aggregator"
+  description = "A private relay for you and people you trust."
   icon = ""
   contact = ""
 

@@ -2,7 +2,7 @@
 # Install: cp this to /etc/systemd/system/, put config at /etc/torii/config.toml,
 # then: systemctl enable --now torii
 [Unit]
-Description=torii — private outbox aggregator relay
+Description=torii: a private relay for you and people you trust
 After=network-online.target tor.service
 Wants=network-online.target
 

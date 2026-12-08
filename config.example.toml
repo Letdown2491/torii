@@ -1,4 +1,4 @@
-# torii: private outbox aggregator relay
+# torii: a private relay for you and people you trust
 # Copy to config.toml and edit. Run: torii -config config.toml
 
 # Bind address. Private by default (localhost only). Expose to your other
@@ -43,7 +43,7 @@ map_size_gb = 10
 
 [relay_info]
 name = "torii"
-description = "private outbox aggregator"
+description = "A private relay for you and people you trust."
 icon = ""
 contact = ""
 
