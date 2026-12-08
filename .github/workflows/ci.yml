@@ -62,3 +62,40 @@ jobs:
         env:
           TORII_BIN: ${{ runner.temp }}/torii-go
         run: cargo test
+
+  rust-port:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tests/blackbox
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit and store tests
+        run: cargo test --workspace --release
+
+      - name: Build torii (Rust)
+        run: cargo build --release -p torii
+
+      # The files the port covers so far; the rest need ingest and the outbox.
+      - name: Black-box suite against the Rust build
+        working-directory: tests/blackbox
+        env:
+          TORII_BIN: ${{ github.workspace }}/target/release/torii
+        run: cargo test --test info --test auth --test isolation --test nip01 --test nip86 -- --include-ignored
+

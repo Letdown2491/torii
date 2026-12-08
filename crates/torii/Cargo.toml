@@ -1,0 +1,23 @@
+[package]
+name = "torii"
+description = "A private nostr relay for a small group: the Rust port."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+futures-util = "0.3"
+hex = "0.4"
+negentropy = "0.5"
+nostr.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio-tungstenite = "0.28"
+toml = "0.9"
+torii-store = { path = "../torii-store" }

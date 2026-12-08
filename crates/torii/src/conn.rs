@@ -1,0 +1,326 @@
+//! One websocket connection: NIP-42 auth, the member gate, and REQ / EVENT /
+//! COUNT / NEG-* handling. All reads go through [`View`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::{SinkExt, StreamExt};
+use negentropy::{Id, Negentropy, NegentropyStorageVector};
+use nostr::prelude::*;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::AppState;
+use crate::scope::{Member, Saved, View};
+
+const AUTH_WINDOW_SECS: u64 = 600;
+
+struct Session {
+    challenge: String,
+    /// The URL this connection must sign NIP-42 AUTH for.
+    relay_url: String,
+    authed: Option<PublicKey>,
+    subs: HashMap<String, Vec<Filter>>,
+    neg: HashMap<String, Negentropy<'static, NegentropyStorageVector>>,
+}
+
+/// Why a gated action was refused.
+enum Gate {
+    AuthRequired,
+    Restricted,
+}
+
+impl Session {
+    /// The member token for this connection, re-checked against the live
+    /// allowlist so a ban applies to connections that are already open.
+    fn member(&self, view: &View) -> Result<Member, Gate> {
+        let pk = self.authed.ok_or(Gate::AuthRequired)?;
+        view.access().admit(pk).ok_or(Gate::Restricted)
+    }
+}
+
+fn gate_reason(g: &Gate, verb: &str) -> String {
+    match g {
+        Gate::AuthRequired => format!("auth-required: authenticate to {verb} this private relay"),
+        Gate::Restricted => "restricted: your key is not authorized on this relay".into(),
+    }
+}
+
+fn strip_scheme(u: &str) -> &str {
+    u.split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(u)
+        .trim_end_matches('/')
+}
+
+pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
+    let mut challenge = [0u8; 16];
+    getrandom(&mut challenge);
+    let mut s = Session {
+        challenge: hex::encode(challenge),
+        relay_url,
+        authed: None,
+        subs: HashMap::new(),
+        neg: HashMap::new(),
+    };
+    let (mut tx, mut rx) = ws.split();
+    let mut live = state.live.subscribe();
+    loop {
+        let out: Vec<Value> = tokio::select! {
+            msg = rx.next() => match msg {
+                // Store reads and writes block briefly (a write syncs to disk).
+                Some(Ok(Message::Text(t))) => tokio::task::block_in_place(|| handle(&mut s, &state, t.as_str())),
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            },
+            ev = live.recv() => match ev {
+                Ok(ev) => deliver(&s, &state.view, &ev),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            },
+        };
+        for m in out {
+            if tx.send(Message::text(m.to_string())).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Live delivery: matching subscriptions, filtered by entitlement.
+fn deliver(s: &Session, view: &View, ev: &Event) -> Vec<Value> {
+    let Ok(m) = s.member(view) else {
+        return Vec::new();
+    };
+    if !view.can_serve(&m, ev) {
+        return Vec::new();
+    }
+    s.subs
+        .iter()
+        .filter(|(_, fs)| {
+            fs.iter()
+                .any(|f| f.match_event(ev, MatchEventOptions::new()))
+        })
+        .map(|(id, _)| json!(["EVENT", id, ev]))
+        .collect()
+}
+
+fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
+    let view = &state.view;
+    let msg = match ClientMessage::from_json(text) {
+        Ok(m) => m,
+        Err(e) => {
+            return vec![json!([
+                "NOTICE",
+                format!("error: could not parse message: {e}")
+            ])];
+        }
+    };
+    let auth_msg = |s: &Session| json!(["AUTH", s.challenge]);
+    match msg {
+        ClientMessage::Auth(ev) => {
+            let ok = check_auth(s, &ev);
+            if ok.is_ok() {
+                s.authed = Some(ev.pubkey);
+            }
+            vec![json!([
+                "OK",
+                ev.id,
+                ok.is_ok(),
+                ok.err().unwrap_or_default()
+            ])]
+        }
+        ClientMessage::Event(ev) => {
+            if let Err(e) = ev.verify() {
+                return vec![json!(["OK", ev.id, false, format!("invalid: {e}")])];
+            }
+            let m = match s.member(view) {
+                Ok(m) => m,
+                Err(g) => {
+                    let mut out = vec![json!(["OK", ev.id, false, gate_reason(&g, "write to")])];
+                    if matches!(g, Gate::AuthRequired) {
+                        out.insert(0, auth_msg(s));
+                    }
+                    return out;
+                }
+            };
+            if ev.is_protected() && m.pubkey() != ev.pubkey {
+                return vec![json!([
+                    "OK",
+                    ev.id,
+                    false,
+                    "blocked: must be published by the event author"
+                ])];
+            }
+            match view.save(&m, &ev) {
+                Saved::New => {
+                    let _ = state.live.send(Arc::new(ev.as_ref().clone()));
+                    vec![json!(["OK", ev.id, true, ""])]
+                }
+                Saved::Duplicate(why) => vec![json!(["OK", ev.id, true, why])],
+                Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],
+                Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")])],
+            }
+        }
+        ClientMessage::Req {
+            subscription_id,
+            filters,
+        } => {
+            let sub = subscription_id.to_string();
+            let m = match s.member(view) {
+                Ok(m) => m,
+                Err(g) => return closed(s, &sub, &g, "read from"),
+            };
+            let mut out = Vec::new();
+            for f in &filters {
+                match view.read(&m, f) {
+                    Ok(evs) => out.extend(evs.into_iter().map(|ev| json!(["EVENT", sub, ev]))),
+                    Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")])],
+                }
+            }
+            out.push(json!(["EOSE", sub]));
+            // A pure by-id REQ needs no live listener.
+            let live: Vec<Filter> = filters
+                .into_iter()
+                .map(|f| f.into_owned())
+                .filter(|f| f.ids.as_ref().is_none_or(|i| i.is_empty()))
+                .collect();
+            if !live.is_empty() {
+                s.subs.insert(sub, live);
+            }
+            out
+        }
+        ClientMessage::Close(id) => {
+            s.subs.remove(&id.to_string());
+            Vec::new()
+        }
+        ClientMessage::Count {
+            subscription_id,
+            filter,
+        } => {
+            let sub = subscription_id.to_string();
+            match s.member(view) {
+                Ok(m) => match view.count(&m, &filter) {
+                    Ok(n) => vec![json!(["COUNT", sub, {"count": n}])],
+                    Err(e) => vec![json!(["CLOSED", sub, format!("error: {e}")])],
+                },
+                Err(g) => closed(s, &sub, &g, "count on"),
+            }
+        }
+        ClientMessage::NegOpen {
+            subscription_id,
+            filter,
+            initial_message,
+        } => {
+            let sub = subscription_id.to_string();
+            let m = match s.member(view) {
+                Ok(m) => m,
+                Err(g) => return closed(s, &sub, &g, "sync with"),
+            };
+            match neg_open(view, &m, &filter, &initial_message) {
+                Ok((neg, reply)) => {
+                    s.neg.insert(sub.clone(), neg);
+                    vec![json!(["NEG-MSG", sub, reply])]
+                }
+                Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
+            }
+        }
+        ClientMessage::NegMsg {
+            subscription_id,
+            message,
+        } => {
+            let sub = subscription_id.to_string();
+            // The session was opened by a member; re-check in case of a ban.
+            if let Err(g) = s.member(view) {
+                s.neg.remove(&sub);
+                return closed(s, &sub, &g, "sync with");
+            }
+            let Some(neg) = s.neg.get_mut(&sub) else {
+                return vec![json!([
+                    "NEG-ERR",
+                    sub,
+                    "closed: no such negentropy session"
+                ])];
+            };
+            match hex::decode(message.as_ref())
+                .map_err(|e| e.to_string())
+                .and_then(|b| neg.reconcile(&b).map_err(|e| format!("{e:?}")))
+            {
+                Ok(reply) => vec![json!(["NEG-MSG", sub, hex::encode(reply)])],
+                Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
+            }
+        }
+        ClientMessage::NegClose { subscription_id } => {
+            s.neg.remove(&subscription_id.to_string());
+            Vec::new()
+        }
+    }
+}
+
+fn closed(s: &Session, sub: &str, g: &Gate, verb: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    if matches!(g, Gate::AuthRequired) {
+        out.push(json!(["AUTH", s.challenge]));
+    }
+    out.push(json!(["CLOSED", sub, gate_reason(g, verb)]));
+    out
+}
+
+fn neg_open(
+    view: &View,
+    m: &Member,
+    filter: &Filter,
+    init_hex: &str,
+) -> Result<(Negentropy<'static, NegentropyStorageVector>, String), String> {
+    let mut storage = NegentropyStorageVector::new();
+    for (ts, id) in view
+        .negentropy_items(m, filter)
+        .map_err(|e| e.to_string())?
+    {
+        storage
+            .insert(ts, Id::from_byte_array(id))
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    storage.seal().map_err(|e| format!("{e:?}"))?;
+    let mut neg = Negentropy::owned(storage, 60_000).map_err(|e| format!("{e:?}"))?;
+    let init = hex::decode(init_hex).map_err(|e| e.to_string())?;
+    let reply = neg.reconcile(&init).map_err(|e| format!("{e:?}"))?;
+    Ok((neg, hex::encode(reply)))
+}
+
+/// NIP-42: kind 22242, fresh, signed, our challenge, our URL.
+fn check_auth(s: &Session, ev: &Event) -> Result<(), String> {
+    ev.verify().map_err(|e| format!("invalid: {e}"))?;
+    if ev.kind != Kind::Authentication {
+        return Err("invalid: not an AUTH event".into());
+    }
+    let now = Timestamp::now().as_secs();
+    if ev.created_at.as_secs().abs_diff(now) > AUTH_WINDOW_SECS {
+        return Err("invalid: AUTH event is too old or too far in the future".into());
+    }
+    let tag = |name: &str| {
+        ev.tags
+            .iter()
+            .find(|t| t.as_slice().first().map(String::as_str) == Some(name))
+            .and_then(|t| t.content().map(str::to_string))
+    };
+    if tag("challenge").as_deref() != Some(s.challenge.as_str()) {
+        return Err("invalid: challenge mismatch".into());
+    }
+    let relay = tag("relay").unwrap_or_default();
+    if strip_scheme(&relay).to_lowercase() != strip_scheme(&s.relay_url).to_lowercase() {
+        return Err(format!(
+            "invalid: AUTH is for {relay}, this relay is {}",
+            s.relay_url
+        ));
+    }
+    Ok(())
+}
+
+fn getrandom(buf: &mut [u8]) {
+    // A fresh keypair's secret is 32 bytes of OS randomness.
+    let k = Keys::generate();
+    let b = k.secret_key().to_secret_bytes();
+    buf.copy_from_slice(&b[..buf.len()]);
+}
