@@ -30,6 +30,9 @@ pub struct Dash {
     base: String,
     http: reqwest::Client,
     pub cookie: Option<String>,
+    /// The `Origin` header a browser would send: the dashboard's own, unless
+    /// a test plays another page.
+    pub origin: Option<String>,
 }
 
 impl Dash {
@@ -38,6 +41,7 @@ impl Dash {
             base: t.http_url(),
             http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
             cookie: None,
+            origin: Some(t.http_url()),
         }
     }
 
@@ -88,6 +92,9 @@ impl Dash {
     async fn send(&self, mut req: reqwest::RequestBuilder) -> Resp {
         if let Some(c) = &self.cookie {
             req = req.header("Cookie", c);
+        }
+        if let Some(o) = &self.origin {
+            req = req.header("Origin", o);
         }
         let r = req.send().await.expect("dashboard request");
         let status = r.status().as_u16();

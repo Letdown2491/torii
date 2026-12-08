@@ -301,3 +301,37 @@ async fn a_sign_in_signed_for_another_site_is_refused_whatever_the_host_header()
         .unwrap();
     assert_eq!(r.status().as_u16(), 401, "a sign-in for evil.example was accepted");
 }
+
+/// Another page on the same site (a service on another localhost port, whose
+/// requests carry torii's cookie because cookies ignore the port) can't
+/// change anything, and a settings body without members leaves them alone.
+#[tokio::test]
+async fn other_pages_on_the_same_site_cant_change_anything() {
+    let (owner, attacker) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let mut o = Dash::signed_in(&t, &owner).await;
+    let members = |c: &Value| c["members"].as_array().map(Vec::len);
+    let cfg = o.get("/api/config").await.json();
+    let mut evil = cfg.clone();
+    evil["members"] = json!([{"pubkey": pk(&attacker), "ingest": true}]);
+
+    let port = t.http_url().rsplit(':').next().unwrap().to_string();
+    let other = if port == "9999" { "http://localhost:9998" } else { "http://localhost:9999" };
+    for origin in [Some(other.to_string()), Some("null".to_string()), None] {
+        o.origin = origin.clone();
+        let r = o.post_raw("/api/config", evil.to_string()).await;
+        assert_eq!(r.status, 403, "a POST with Origin {origin:?} got {}: {}", r.status, r.text);
+        assert_eq!(o.post("/api/control?action=prune", &json!({})).await.status, 403);
+    }
+    o.origin = Some(t.http_url());
+    let after = o.get("/api/config").await.json();
+    assert_eq!(members(&after), Some(1), "{after}");
+    assert_eq!(after["members"][0]["pubkey"], pk(&owner));
+
+    // A body without members keeps them.
+    let mut partial = cfg.clone();
+    partial.as_object_mut().unwrap().remove("members");
+    let r = o.post("/api/config", &partial).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(members(&o.get("/api/config").await.json()), Some(1), "a body without members wiped them");
+}

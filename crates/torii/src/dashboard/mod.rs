@@ -102,7 +102,80 @@ pub fn router(app: Arc<AppState>) -> Router {
             "/api/import/file",
             any(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            same_origin_writes,
+        ))
         .with_state(d)
+}
+
+/// Refuse requests that change something unless they come from the
+/// dashboard's own page. `SameSite=Strict` alone lets any page on the same
+/// site through: another service on localhost (cookies ignore the port), or a
+/// sibling subdomain of a public instance, could post a form to /api/config
+/// and replace the members.
+///
+/// A browser always sends `Origin` on a POST, and a page can't forge it. It
+/// must match the `Host` the request came in on, or `service_url`'s host for
+/// a proxy that rewrites `Host`. Without `Origin`, the request is from no
+/// browser, and is let through only without a session cookie (signing in
+/// still needs a signed event).
+async fn same_origin_writes(
+    State(d): State<Arc<Dash>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let h = req.headers();
+    let refuse = |why: &str| text_error(StatusCode::FORBIDDEN, why);
+    match h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) => {
+            let host = h.get(header::HOST).and_then(|v| v.to_str().ok());
+            let public = crate::own::host_of(&d.app.cfg.service_url);
+            if !same_origin(origin, host, public.as_deref()) {
+                return refuse("cross-origin request refused");
+            }
+        }
+        None => {
+            let cross = h
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v != "same-origin" && v != "none");
+            if cross || session_token(h).is_some() {
+                return refuse("cross-origin request refused");
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// Is `origin` the page torii serves on `host` (the request's Host header),
+/// or on `public` (service_url's host)? Default ports are ignored.
+fn same_origin(origin: &str, host: Option<&str>, public: Option<&str>) -> bool {
+    let Ok(o) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(oh) = o.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let authority = match o.port() {
+        Some(p) => format!("{oh}:{p}"),
+        None => oh.clone(),
+    };
+    let strip = |h: &str| {
+        let h = h.to_ascii_lowercase();
+        h.strip_suffix(":80")
+            .or_else(|| h.strip_suffix(":443"))
+            .map(str::to_string)
+            .unwrap_or(h)
+    };
+    host.is_some_and(|h| strip(h) == authority)
+        || public.is_some_and(|p| {
+            p.trim_start_matches('[').trim_end_matches(']')
+                == oh.trim_start_matches('[').trim_end_matches(']')
+        })
 }
 
 /// The page shell. A fresh nonce per response lets its inline script run
@@ -806,8 +879,10 @@ fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
     };
     // A malformed key would write a config that fails to load on restart.
-    let members = p.members.unwrap_or_default();
-    for m in &members {
+    // No members in the body leaves them as they are; only a list replaces
+    // them.
+    let members = p.members;
+    for m in members.iter().flatten() {
         if let Err(e) = PublicKey::parse(&m.pubkey) {
             return text_error(
                 StatusCode::BAD_REQUEST,
@@ -823,20 +898,22 @@ fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
     let adv = &p.advanced;
     let edited = config::edit(&cfg.path, |doc| {
         use toml::Value as V;
-        doc.insert(
-            "members".into(),
-            V::Array(
-                members
-                    .iter()
-                    .map(|m| {
-                        let mut t = toml::Table::new();
-                        t.insert("pubkey".into(), V::String(m.pubkey.clone()));
-                        t.insert("ingest".into(), V::Boolean(m.ingest));
-                        V::Table(t)
-                    })
-                    .collect(),
-            ),
-        );
+        if let Some(members) = &members {
+            doc.insert(
+                "members".into(),
+                V::Array(
+                    members
+                        .iter()
+                        .map(|m| {
+                            let mut t = toml::Table::new();
+                            t.insert("pubkey".into(), V::String(m.pubkey.clone()));
+                            t.insert("ingest".into(), V::Boolean(m.ingest));
+                            V::Table(t)
+                        })
+                        .collect(),
+                ),
+            );
+        }
         let ing = config::table(doc, "ingest");
         let ingest_kinds: Vec<u16> = p
             .kinds
