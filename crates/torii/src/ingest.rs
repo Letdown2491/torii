@@ -384,6 +384,7 @@ impl Ingest {
         let this = self.clone();
         let (url, started) = (url.to_string(), std::time::Instant::now());
         let profiled = source == Source::Feed;
+        let members: HashSet<PublicKey> = this.conf().member_keys().into_iter().collect();
         tasks.spawn(pool::subscribe(
             url.clone(),
             f,
@@ -394,10 +395,21 @@ impl Ingest {
                     if profiled {
                         this.state.profiler.on_event(&url);
                     }
-                    // Fetch what feed and inbox events point at. (Gift
-                    // wraps are opaque.)
-                    if source != Source::Dms {
-                        this.state.hydrator.enqueue(&ev);
+                    // Fetch what feed and inbox events point at, and the
+                    // conversations members are in. (Gift wraps are opaque.)
+                    let state = &this.state;
+                    match source {
+                        Source::Feed => {
+                            state.hydrator.enqueue(&ev);
+                            if members.contains(&ev.pubkey) {
+                                state.threads.enqueue(state, ev.pubkey, &ev, true);
+                            }
+                        }
+                        Source::Inbox => {
+                            state.hydrator.enqueue(&ev);
+                            state.threads.enqueue_from(state, &ev, &members);
+                        }
+                        Source::Dms => {}
                     }
                 }
                 pool::Got::Eose if profiled => {

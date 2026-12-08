@@ -307,6 +307,13 @@ impl Outbox {
         ev.map(|ev| parse_relay_list(&ev)).unwrap_or_default()
     }
 
+    /// Someone's read relays (at most ten), from their kind:10002 as for
+    /// [`Self::write_relays`].
+    pub async fn read_relays(&self, pk: PublicKey) -> Vec<String> {
+        let (read, _) = self.relay_list(pk).await;
+        read.into_iter().take(MAX_WRITE_RELAYS).collect()
+    }
+
     /// A member's write relays (at most ten): their kind:10002, torii's copy
     /// or one fetched from the discovery relays.
     pub async fn write_relays(&self, pk: PublicKey) -> Vec<String> {

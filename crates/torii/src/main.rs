@@ -16,6 +16,7 @@ mod profile;
 mod retention;
 mod scope;
 mod stats;
+mod thread;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -59,6 +60,8 @@ pub struct AppState {
     pub reputation: Arc<profile::Reputation>,
     /// Fetches what ingested events point at.
     pub hydrator: Arc<hydrate::Hydrator>,
+    /// Fetches conversations members are in.
+    pub threads: Arc<thread::Threads>,
 }
 
 impl AppState {
@@ -211,6 +214,9 @@ async fn main() -> anyhow::Result<()> {
     if let Ok(b) = std::fs::read(personal.trust_path()) {
         view.load_trust(&b);
     }
+    if let Ok(b) = std::fs::read(personal.threads_path()) {
+        view.load_threads(&b);
+    }
     let outbox = Arc::new(outbox::Outbox::new(
         view.clone(),
         personal.clone(),
@@ -229,12 +235,14 @@ async fn main() -> anyhow::Result<()> {
         ingest_stats: Arc::default(),
         profiler: Arc::default(),
         hydrator: Arc::default(),
+        threads: Arc::default(),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),
     });
 
     hydrate::start(state.clone());
+    thread::start(state.clone());
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
     tokio::spawn(retention::run(state.clone()));
     tokio::spawn(retention::compact_loop(state.clone()));
@@ -257,6 +265,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    let shutdown_state = state.clone();
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     eprintln!(
         "torii {} listening on {}",
@@ -267,13 +276,19 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
+    .with_graceful_shutdown(async move {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        // Save what's only written on a timer, so a restart loses nothing.
+        let s = shutdown_state;
+        tokio::task::block_in_place(|| {
+            thread::flush(&s);
+            s.reputation.save();
+        });
     })
     .await?;
     Ok(())

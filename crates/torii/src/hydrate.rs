@@ -97,6 +97,11 @@ impl Hydrator {
         let _ = self.tx.try_send(ev.clone());
     }
 
+    /// Forget `key`, so a later reference tries again.
+    pub fn forget(&self, key: &str) {
+        self.seen.lock().unwrap().remove(key);
+    }
+
     /// True the first time `key` is seen (until the set starts over).
     pub fn first_time(&self, key: &str) -> bool {
         let mut s = self.seen.lock().unwrap();
@@ -239,7 +244,8 @@ pub async fn resolve(state: &AppState, p: Pointer) {
 /// relays (where profiles are looked up), the author's write relays, and
 /// any hints.
 async fn fetch_profile(state: &AppState, pk: PublicKey, hints: Vec<String>) {
-    if !state.hydrator.first_time(&format!("profile:{pk}")) {
+    let key = format!("profile:{pk}");
+    if !state.hydrator.first_time(&key) {
         return;
     }
     let view = state.view.clone();
@@ -248,13 +254,18 @@ async fn fetch_profile(state: &AppState, pk: PublicKey, hints: Vec<String>) {
     }
     let relays = relays_for(state, hints, Some(pk)).await;
     let f = Filter::new().author(pk).kind(Kind::Metadata);
-    if let Some(ev) = pool::fetch_many(&relays, &f, TIMEOUT)
+    let found = pool::fetch_many(&relays, &f, TIMEOUT)
         .await
         .into_iter()
-        .max_by_key(|e| e.created_at)
-        && tokio::task::block_in_place(|| view.ingest(&ev))
-    {
-        state.ingest_stats.record();
+        .max_by_key(|e| e.created_at);
+    match found {
+        Some(ev) => {
+            if tokio::task::block_in_place(|| view.ingest(&ev)) {
+                state.ingest_stats.record();
+            }
+        }
+        // Nothing (or no answer in time): let the next reference try again.
+        None => state.hydrator.forget(&key),
     }
 }
 

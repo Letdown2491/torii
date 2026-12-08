@@ -44,6 +44,10 @@ struct PrivateRefs {
 
 pub struct Personal {
     dir: PathBuf,
+    /// Comments kept as long as the article they're on: coordinate ->
+    /// comment id hex -> true (Go torii's protectedcomments.json).
+    comments: Mutex<HashMap<String, HashMap<String, bool>>>,
+    comments_dirty: std::sync::atomic::AtomicBool,
     /// member hex -> event id hex -> true
     dismissed: Mutex<HashMap<String, HashMap<String, bool>>>,
     private: Mutex<HashMap<String, PrivateRefs>>,
@@ -54,11 +58,17 @@ const DISMISSED: &str = "dismissed.json";
 const PRIVATE: &str = "privaterefs.json";
 const BLASTS: &str = "blasts.json";
 const TRUST: &str = "trustoverrides.json";
+const COMMENTS: &str = "protectedcomments.json";
+pub const THREADS: &str = "threads.json";
+/// Articles whose comments are kept, in all.
+const MAX_PROTECTED_COORDS: usize = 2000;
 
 impl Personal {
     pub fn load(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            comments: Mutex::new(load_json(&dir.join(COMMENTS))),
+            comments_dirty: std::sync::atomic::AtomicBool::new(false),
             dismissed: Mutex::new(load_json(&dir.join(DISMISSED))),
             private: Mutex::new(load_json(&dir.join(PRIVATE))),
             blasts: Mutex::new(load_json(&dir.join(BLASTS))),
@@ -121,6 +131,58 @@ impl Personal {
         }
     }
 
+    /// Keep `ids`, the current comments on the article at `coord`, from
+    /// retention. Replaces the article's set, so removed comments drop out.
+    pub fn protect_comments(&self, coord: &str, ids: &[EventId]) {
+        let mut c = self.comments.lock().unwrap();
+        if !c.contains_key(coord) && c.len() >= MAX_PROTECTED_COORDS {
+            eprintln!(
+                "comments: at the {MAX_PROTECTED_COORDS}-coordinate protection cap; {coord} not kept past pruning"
+            );
+            return;
+        }
+        if ids.is_empty() {
+            c.remove(coord);
+        } else {
+            c.insert(
+                coord.to_string(),
+                ids.iter().map(|i| (i.to_hex(), true)).collect(),
+            );
+        }
+        self.comments_dirty
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stop keeping comments on a member's articles that are gone.
+    pub fn forget_articles(&self, member: &PublicKey, live: &HashSet<String>) {
+        let hex = member.to_hex();
+        let mut c = self.comments.lock().unwrap();
+        let before = c.len();
+        c.retain(|coord, _| coord.split(':').nth(1) != Some(hex.as_str()) || live.contains(coord));
+        if c.len() != before {
+            self.comments_dirty
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Save the kept comments if they changed.
+    pub fn flush_comments(&self) {
+        if !self
+            .comments_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let bytes = serde_json::to_vec(&*self.comments.lock().unwrap());
+        if let Ok(b) = bytes {
+            save_atomic(&self.dir.join(COMMENTS), &b);
+        }
+    }
+
+    pub fn threads_path(&self) -> PathBuf {
+        self.dir.join(THREADS)
+    }
+
     /// Every member's private-list references, to fetch at startup.
     pub fn all_private_refs(&self) -> Vec<Vec<String>> {
         self.private
@@ -131,17 +193,28 @@ impl Personal {
             .collect()
     }
 
-    /// Every event id any member listed privately: retention keeps them.
-    /// Addressable (a) references are never age-pruned, so only e ones count.
+    /// Every event id retention must keep for members: those listed
+    /// privately (addressable `a` references are never age-pruned, so only
+    /// `e` ones count), and comments on members' articles.
     pub fn protected_ids(&self) -> HashSet<EventId> {
-        self.private
+        let mut out: HashSet<EventId> = self
+            .private
             .lock()
             .unwrap()
             .values()
             .flat_map(|r| r.tags.iter())
             .filter(|t| t[0] == "e")
             .filter_map(|t| EventId::from_hex(&t[1]).ok())
-            .collect()
+            .collect();
+        out.extend(
+            self.comments
+                .lock()
+                .unwrap()
+                .values()
+                .flat_map(|ids| ids.keys())
+                .filter_map(|h| EventId::from_hex(h).ok()),
+        );
+        out
     }
 
     /// Remember where a member's post was delivered.

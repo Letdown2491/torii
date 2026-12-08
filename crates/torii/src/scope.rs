@@ -140,7 +140,15 @@ pub struct View {
     wot: RwLock<HashMap<PublicKey, HashSet<u64>>>,
     /// Each member's own allow and block lists, refining the filter.
     trust: RwLock<HashMap<PublicKey, Trust>>,
+    /// Per member, replies and comments torii fetched for conversations the
+    /// member is in: readable by that member though not entitled. Replaced,
+    /// never changed in place, so a read takes one snapshot.
+    threads: RwLock<HashMap<PublicKey, std::sync::Arc<HashSet<EventId>>>>,
+    threads_dirty: std::sync::atomic::AtomicBool,
 }
+
+/// Thread-context ids kept per member, as in Go torii.
+const MAX_THREAD_IDS_PER_MEMBER: usize = 50_000;
 
 /// A member's manual overrides of the WoT inbox filter: an allowed key is
 /// always shown, a blocked one always hidden. They apply while the filter is
@@ -193,6 +201,8 @@ impl View {
             wot_inbox: AtomicBool::new(wot_inbox),
             wot: RwLock::default(),
             trust: RwLock::default(),
+            threads: RwLock::default(),
+            threads_dirty: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -222,6 +232,79 @@ impl View {
     }
 
     /// The overrides in Go torii's format, to save.
+    /// Load Go torii's threads.json: member hex -> event id hex -> true.
+    pub fn load_threads(&self, json: &[u8]) {
+        let Ok(raw) = serde_json::from_slice::<HashMap<String, HashMap<String, bool>>>(json) else {
+            return;
+        };
+        let mut t = self.threads.write().unwrap();
+        for (member, ids) in raw {
+            if let Ok(m) = PublicKey::from_hex(&member) {
+                let set: HashSet<EventId> = ids
+                    .keys()
+                    .filter_map(|h| EventId::from_hex(h).ok())
+                    .collect();
+                t.insert(m, std::sync::Arc::new(set));
+            }
+        }
+    }
+
+    /// The thread context to save, if it changed since the last call.
+    pub fn threads_json_if_changed(&self) -> Option<Vec<u8>> {
+        if !self
+            .threads_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        let raw: HashMap<String, HashMap<String, bool>> = self
+            .threads
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(m, ids)| (m.to_hex(), ids.iter().map(|i| (i.to_hex(), true)).collect()))
+            .collect();
+        serde_json::to_vec(&raw).ok()
+    }
+
+    /// Make `ids` readable to `member` as context of a conversation they're
+    /// in. Past the per-member cap, the rest stay unreadable.
+    pub fn allow_thread(&self, member: PublicKey, ids: &[EventId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut all = self.threads.write().unwrap();
+        let old = all.get(&member).cloned().unwrap_or_default();
+        let mut set: HashSet<EventId> = (*old).clone();
+        let mut capped = false;
+        for id in ids {
+            if set.len() >= MAX_THREAD_IDS_PER_MEMBER && !set.contains(id) {
+                capped = true;
+                break;
+            }
+            set.insert(*id);
+        }
+        if set.len() != old.len() {
+            all.insert(member, std::sync::Arc::new(set));
+            self.threads_dirty
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if capped {
+            eprintln!(
+                "thread: member {} at thread-context cap ({MAX_THREAD_IDS_PER_MEMBER}); older threads stay inbox-only",
+                &member.to_hex()[..8]
+            );
+        }
+    }
+
+    fn in_thread(&self, m: &Member, id: &EventId) -> bool {
+        self.threads
+            .read()
+            .unwrap()
+            .get(&m.pubkey())
+            .is_some_and(|s| s.contains(id))
+    }
+
     pub fn trust_json(&self) -> Vec<u8> {
         let hexes = |s: &HashSet<PublicKey>| {
             (!s.is_empty()).then(|| s.iter().map(|k| k.to_hex()).collect())
@@ -404,10 +487,16 @@ impl View {
         self.wot.write().unwrap().retain(|m, _| members.contains(m));
     }
 
-    /// Entitled, and not an inbox event the web-of-trust filter hides. Every
-    /// read path uses this, so REQ, live, COUNT and negentropy agree.
+    /// Entitled and not an inbox event the web-of-trust filter hides, or
+    /// fetched as context of a conversation the member is in. Every read
+    /// path uses this, so REQ, live, COUNT and negentropy agree.
     fn visible(&self, m: &Member, ev: &Event, lookup: impl Fn(&EventId) -> Option<Event>) -> bool {
-        self.entitled(m, ev) && !self.suppressed(m, ev, lookup)
+        if self.entitled(m, ev) {
+            return !self.suppressed(m, ev, lookup);
+        }
+        // Context of a conversation the member is in. They asked for this
+        // thread, so the WoT filter doesn't apply to it.
+        self.in_thread(m, &ev.id)
     }
 
     /// An inbox event from outside the member's web of trust, as in Go torii:
