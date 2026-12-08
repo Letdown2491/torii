@@ -9,20 +9,20 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
+base64 = "0.23"
 futures-util = "0.3"
 hex = "0.4"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 negentropy = "0.5"
 nostr.workspace = true
 rand.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "socks"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 url = "2"
-toml = "0.9"
+toml = "1"
 torii-store = { path = "../torii-store" }

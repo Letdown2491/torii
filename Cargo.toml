@@ -12,8 +12,11 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+# heed 0.21+ ties database handles to the environment's lifetime, which the
+# store's compaction swap would need restructuring for. 0.20 builds the same
+# LMDB (lmdb-master-sys 0.2.6), so it stays until that work is worth doing.
 heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
 nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
-sha2 = "0.10"
-rand = "0.8"
+sha2 = "0.11"
+rand = "0.10"
 tempfile = "3"

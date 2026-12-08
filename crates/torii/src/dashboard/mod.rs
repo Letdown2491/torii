@@ -210,9 +210,9 @@ async fn qr(method: Method, body: Bytes) -> Response {
 }
 
 pub fn random_hex<const N: usize>() -> String {
-    use rand::RngCore;
     let mut b = [0u8; N];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    // rand's thread generator: a CSPRNG seeded from the operating system.
+    rand::fill(&mut b);
     hex::encode(b)
 }
 

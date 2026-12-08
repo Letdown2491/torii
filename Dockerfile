@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- build (LMDB and aws-lc are C, so the image's C toolchain is needed) ----
-FROM rust:1-bookworm AS build
+FROM rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -14,7 +14,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir -p /out && cp target/release/torii /out/torii
 
 # ---- runtime (needs glibc; not scratch) ----
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # Match the container user to the host user (default 1000) so bind-mounted files
 # (the config the dashboard writes) and the data volume are writable without a chmod.
 ARG UID=1000

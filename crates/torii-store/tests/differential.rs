@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use nostr::prelude::*;
 use rand::rngs::StdRng;
-use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
+use rand::seq::IndexedRandom;
+use rand::{RngExt, SeedableRng};
 use torii_store::{Cursor, Saved, Store, expired};
 
 const KINDS: [u16; 10] = [0, 1, 3, 5, 6, 7, 1059, 1111, 10002, 30023];
@@ -71,7 +71,7 @@ fn random_event(rng: &mut StdRng, keys: &[Keys], ids: &[EventId]) -> Event {
     let mut tags = Vec::new();
     match kind {
         3 => {
-            for _ in 0..rng.gen_range(1..6) {
+            for _ in 0..rng.random_range(1..6) {
                 tags.push(Tag::public_key(pk(rng)));
             }
         }
@@ -79,30 +79,30 @@ fn random_event(rng: &mut StdRng, keys: &[Keys], ids: &[EventId]) -> Event {
             ["x", "y", ""].choose(rng).unwrap().to_string(),
         )),
         _ => {
-            if rng.gen_bool(0.5) {
+            if rng.random_bool(0.5) {
                 tags.push(Tag::public_key(pk(rng)));
             }
-            if rng.gen_bool(0.3) {
+            if rng.random_bool(0.3) {
                 // the same key twice must not confuse the index
                 let p = pk(rng);
                 tags.push(Tag::public_key(p));
                 tags.push(Tag::public_key(p));
             }
-            if rng.gen_bool(0.4) && !ids.is_empty() {
+            if rng.random_bool(0.4) && !ids.is_empty() {
                 tags.push(Tag::event(*ids.choose(rng).unwrap()));
             }
         }
     }
-    if rng.gen_bool(0.3) {
+    if rng.random_bool(0.3) {
         tags.push(Tag::hashtag(*["nostr", "rust", "Go"].choose(rng).unwrap()));
     }
-    if rng.gen_bool(0.05) {
+    if rng.random_bool(0.05) {
         tags.push(Tag::expiration(Timestamp::from(BASE)));
     }
-    if rng.gen_bool(0.05) {
+    if rng.random_bool(0.05) {
         tags.push(Tag::expiration(Timestamp::from(u64::MAX / 2)));
     }
-    let ts = BASE + rng.gen_range(0..300);
+    let ts = BASE + rng.random_range(0..300);
     EventBuilder::new(Kind::from(kind), "hi")
         .tags(tags)
         .custom_created_at(Timestamp::from(ts))
@@ -112,13 +112,13 @@ fn random_event(rng: &mut StdRng, keys: &[Keys], ids: &[EventId]) -> Event {
 
 fn random_filter(rng: &mut StdRng, keys: &[Keys], evs: &[Event]) -> Filter {
     let mut f = Filter::new();
-    if rng.gen_bool(0.1) {
+    if rng.random_bool(0.1) {
         // Ids sharing a timestamp, half the time, so the tie order is tested.
         let pick = evs.choose(rng).unwrap();
-        let mut ids: Vec<EventId> = (0..rng.gen_range(1..4))
+        let mut ids: Vec<EventId> = (0..rng.random_range(1..4))
             .map(|_| evs.choose(rng).unwrap().id)
             .collect();
-        if rng.gen_bool(0.5) {
+        if rng.random_bool(0.5) {
             ids.extend(
                 evs.iter()
                     .filter(|e| e.created_at == pick.created_at)
@@ -127,30 +127,30 @@ fn random_filter(rng: &mut StdRng, keys: &[Keys], evs: &[Event]) -> Filter {
         }
         f = f.ids(ids);
     }
-    if rng.gen_bool(0.4) {
-        let a: Vec<PublicKey> = (0..rng.gen_range(1..4))
+    if rng.random_bool(0.4) {
+        let a: Vec<PublicKey> = (0..rng.random_range(1..4))
             .map(|_| keys.choose(rng).unwrap().public_key())
             .collect();
         f = f.authors(a);
     }
-    if rng.gen_bool(0.5) {
-        let k: Vec<Kind> = (0..rng.gen_range(1..4))
+    if rng.random_bool(0.5) {
+        let k: Vec<Kind> = (0..rng.random_range(1..4))
             .map(|_| Kind::from(*KINDS.choose(rng).unwrap()))
             .collect();
         f = f.kinds(k);
-    } else if rng.gen_bool(0.05) {
+    } else if rng.random_bool(0.05) {
         f.kinds = Some(BTreeSet::new());
     }
-    if rng.gen_bool(0.3) {
-        let p: Vec<PublicKey> = (0..rng.gen_range(1..3))
+    if rng.random_bool(0.3) {
+        let p: Vec<PublicKey> = (0..rng.random_range(1..3))
             .map(|_| keys.choose(rng).unwrap().public_key())
             .collect();
         f = f.pubkeys(p);
     }
-    if rng.gen_bool(0.15) {
+    if rng.random_bool(0.15) {
         f = f.event(evs.choose(rng).unwrap().id);
     }
-    if rng.gen_bool(0.15) {
+    if rng.random_bool(0.15) {
         f = f.hashtag(
             ["nostr", "rust", "Go", "none"]
                 .choose(rng)
@@ -158,14 +158,14 @@ fn random_filter(rng: &mut StdRng, keys: &[Keys], evs: &[Event]) -> Filter {
                 .to_string(),
         );
     }
-    if rng.gen_bool(0.1) {
+    if rng.random_bool(0.1) {
         f = f.identifier(["x", "y", ""].choose(rng).unwrap().to_string());
     }
-    if rng.gen_bool(0.3) {
-        f = f.since(Timestamp::from(BASE + rng.gen_range(0..300)));
+    if rng.random_bool(0.3) {
+        f = f.since(Timestamp::from(BASE + rng.random_range(0..300)));
     }
-    if rng.gen_bool(0.3) {
-        f = f.until(Timestamp::from(BASE + rng.gen_range(0..300)));
+    if rng.random_bool(0.3) {
+        f = f.until(Timestamp::from(BASE + rng.random_range(0..300)));
     }
     f
 }
@@ -237,13 +237,13 @@ fn matches_the_model() {
         evs.push(ev);
     }
     // Re-saving is a duplicate (or superseded, if it was replaced since).
-    for ev in evs.choose_multiple(&mut rng, 50) {
+    for ev in evs.sample(&mut rng, 50) {
         assert_eq!(store.save(ev).unwrap(), model.save(ev));
     }
     check(&store, &model, &mut rng, &keys, &evs, 600);
 
     // Delete a fifth, including some ids that are already gone.
-    let doomed: Vec<EventId> = evs.choose_multiple(&mut rng, 300).map(|e| e.id).collect();
+    let doomed: Vec<EventId> = evs.sample(&mut rng, 300).map(|e| e.id).collect();
     let present = doomed
         .iter()
         .filter(|id| model.events.iter().any(|e| e.id == **id))
@@ -255,7 +255,7 @@ fn matches_the_model() {
     // The retention page agrees with a kind + until query.
     for _ in 0..50 {
         let kind = Kind::from(*KINDS.choose(&mut rng).unwrap());
-        let until = Timestamp::from(BASE + rng.gen_range(0..300));
+        let until = Timestamp::from(BASE + rng.random_range(0..300));
         let page = store.kind_page(kind, Cursor::Until(until), 25).unwrap();
         let mut want: Vec<&Event> = model
             .events
