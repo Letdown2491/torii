@@ -251,6 +251,27 @@ impl Torii {
         self.spawn().await;
     }
 
+    /// Run `torii -health -config <this config>` and return whether it
+    /// exited 0, as a container health check would.
+    pub async fn health_check(&self) -> bool {
+        Command::new(binary())
+            .arg("-health")
+            .arg("-config")
+            .arg(self.config_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("run torii -health")
+            .success()
+    }
+
+    /// Stop torii (SIGTERM, then SIGKILL) without starting it again.
+    pub async fn shut_down(&mut self) {
+        self.stop().await;
+    }
+
     async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             if let Some(pid) = child.id() {

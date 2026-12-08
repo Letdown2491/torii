@@ -93,19 +93,102 @@ impl AppState {
     }
 }
 
-fn config_path() -> PathBuf {
-    let args: Vec<String> = std::env::args().collect();
-    let mut it = args.iter().skip(1);
+/// Command-line flags, as Go torii takes them (`-config x`, `--config=x`).
+struct Args {
+    config: PathBuf,
+    /// Probe `/healthz` and exit 0 or 1, for container health checks.
+    health: bool,
+}
+
+fn args() -> Args {
+    let mut out = Args {
+        config: PathBuf::from("config.toml"),
+        health: false,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--config" || a == "-config" {
-            if let Some(p) = it.next() {
-                return PathBuf::from(p);
-            }
-        } else if let Some(p) = a.strip_prefix("--config=") {
-            return PathBuf::from(p);
+        let flag = a.trim_start_matches('-');
+        match flag.split_once('=') {
+            Some(("config", p)) => out.config = PathBuf::from(p),
+            _ => match flag {
+                "config" => {
+                    if let Some(p) = it.next() {
+                        out.config = PathBuf::from(p);
+                    }
+                }
+                "health" => out.health = true,
+                // Go's switch for its SDK's logs; nothing to quiet here.
+                "verbose" => {}
+                _ => {
+                    eprintln!("unknown flag {a}; usage: torii [-config path] [-health]");
+                    std::process::exit(2);
+                }
+            },
         }
     }
-    PathBuf::from("config.toml")
+    out
+}
+
+/// Ask a running torii's `/healthz` on `listen_addr`: 0 if it answers 200.
+async fn health_probe(listen_addr: &str) -> i32 {
+    let Some((host, port)) = listen_addr.rsplit_once(':') else {
+        return 1;
+    };
+    let host = match host.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" | "::" => "127.0.0.1",
+        h => h,
+    };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let url = format!("http://{host}:{port}/healthz");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build();
+    match client.map(|c| c.get(url)) {
+        Ok(req) => match req.send().await {
+            Ok(r) if r.status() == reqwest::StatusCode::OK => 0,
+            _ => 1,
+        },
+        Err(_) => 1,
+    }
+}
+
+/// Bound to every interface, or to an address other than loopback.
+fn non_loopback(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    match host.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" | "::" => true,
+        "localhost" => false,
+        h => h
+            .parse::<std::net::IpAddr>()
+            .map_or(true, |ip| !ip.is_loopback()),
+    }
+}
+
+/// Go torii's startup warnings about settings that quietly break things.
+fn warn_about(cfg: &Config) {
+    let tls = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
+    if !cfg.trusted_proxies.is_empty() && !tls {
+        eprintln!(
+            "WARNING: trusted_proxies is set (public TLS front) but service_url={:?} is not wss://; dashboard session cookies won't be Secure and NIP-98 login binding may not match. Set service_url to your public wss:// URL.",
+            cfg.service_url
+        );
+    }
+    if cfg.service_url.is_empty() && non_loopback(&cfg.listen_addr) {
+        eprintln!(
+            "WARNING: listen_addr={:?} is not loopback and service_url is unset. If torii is behind a TLS-terminating proxy, clients sign NIP-42 AUTH for wss://<public-host> while torii computes a different URL, so every AUTH is rejected and the relay is unreachable. Set service_url to your public wss:// URL.",
+            cfg.listen_addr
+        );
+    }
+    if cfg.member_keys().is_empty() {
+        eprintln!(
+            "WARNING: no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
+        );
+    }
 }
 
 /// The URL clients reach us at: service_url if set, else derived from Host.
@@ -177,10 +260,16 @@ async fn management(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let path = config_path();
+    let args = args();
+    let path = args.config;
     let cfg = Config::load(&path)?;
-    // rustls needs a crypto provider chosen before the first TLS dial.
+    // rustls needs a crypto provider chosen before any HTTP client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Probe only: the running torii holds the store.
+    if args.health {
+        std::process::exit(health_probe(&cfg.listen_addr).await);
+    }
+    warn_about(&cfg);
     if net::loopback_relays_allowed() {
         eprintln!(
             "WARNING: TORII_TEST_ALLOW_LOOPBACK_RELAYS=1: dialing relays on loopback IPs. Black-box suite only."

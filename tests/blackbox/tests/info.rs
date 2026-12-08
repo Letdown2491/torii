@@ -10,6 +10,17 @@ async fn healthz_answers_ok() {
     assert_eq!(healthz(&t).await, 200);
 }
 
+/// `torii -health` is the container health check: it asks the running
+/// relay's /healthz and exits 0, or 1 when nothing answers.
+#[tokio::test]
+async fn the_health_flag_probes_the_running_relay() {
+    let a = Keys::generate();
+    let mut t = Torii::start(ToriiConfig::members(&[&a])).await;
+    assert!(t.health_check().await, "-health failed against a running torii");
+    t.shut_down().await;
+    assert!(!t.health_check().await, "-health passed with torii stopped");
+}
+
 #[tokio::test]
 async fn nip11_advertises_a_private_relay() {
     let a = Keys::generate();

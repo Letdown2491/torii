@@ -643,6 +643,16 @@ impl Store {
             {
                 return Ok(None);
             }
+            // The copy (about the used size) sits beside the original until
+            // the swap: on a nearly full disk it would fail partway, or fill
+            // the disk for everything else. Wait for room, with a fifth to
+            // spare; if the free space can't be read, go ahead.
+            if let Some(avail) = available_bytes(&self.dir)
+                && avail < used + used / 5
+            {
+                eprintln!("store: compaction deferred: not enough free disk for the copy");
+                return Ok(None);
+            }
             i.copy_compact_to(&tmp)?;
             Ok(Some(file))
         });
@@ -854,4 +864,31 @@ pub fn expired(ev: &Event, now: u64) -> bool {
     tag_value(ev, "expiration")
         .and_then(|v| v.parse::<u64>().ok())
         .is_some_and(|exp| exp < now)
+}
+
+/// Bytes free to an unprivileged process on the filesystem holding `dir`.
+fn available_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a valid NUL-terminated string and `st` is written by
+    // statvfs before it is read, only when the call succeeds.
+    let st = unsafe {
+        if libc::statvfs(path.as_ptr(), st.as_mut_ptr()) != 0 {
+            return None;
+        }
+        st.assume_init()
+    };
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+#[cfg(test)]
+mod disk_tests {
+    #[test]
+    fn free_space_is_readable() {
+        let dir = std::env::temp_dir();
+        let free = super::available_bytes(&dir).expect("statvfs on the temp dir");
+        assert!(free > 0);
+        assert_eq!(super::available_bytes(&dir.join("no-such-dir-here")), None);
+    }
 }

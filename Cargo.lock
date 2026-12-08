@@ -1766,6 +1766,7 @@ name = "torii-store"
 version = "0.39.0-dev"
 dependencies = [
  "heed",
+ "libc",
  "nostr",
  "rand 0.8.8",
  "sha2",

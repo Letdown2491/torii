@@ -34,7 +34,7 @@ CI runs the suite against the Go build on every push and pull request.
 
 | File | Area |
 | --- | --- |
-| `info.rs` | NIP-11 document (private posture, NIP list, limits) and `/healthz` |
+| `info.rs` | NIP-11 document (private posture, NIP list, limits), `/healthz`, and the `-health` flag a container health check runs |
 | `auth.rs` | NIP-42 gating of REQ, EVENT and COUNT; forged and misdirected AUTH |
 | `isolation.rs` | Per-member scoping on REQ, live subscriptions, COUNT and negentropy |
 | `nip01.rs` | Replaceable and addressable events, deletion, expiration, protected events, ephemeral kinds, duplicates, invalid events, limits |
