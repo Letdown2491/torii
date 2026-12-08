@@ -499,13 +499,12 @@ impl Ingest {
 
     /// Normalized, deduplicated, dialable, and not torii itself.
     fn usable(&self, urls: Vec<String>) -> Vec<String> {
-        let self_host = self.state.outbox.self_host();
         let mut out: Vec<String> = Vec::new();
         for u in urls {
             if let Some(n) = net::normalize(&u)
                 && !out.contains(&n)
                 && net::plausible(&n)
-                && (self_host.is_empty() || !n.contains(self_host))
+                && !self.state.outbox.is_self(&n)
             {
                 out.push(n);
             }

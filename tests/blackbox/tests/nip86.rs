@@ -79,3 +79,29 @@ async fn auth_header_must_match_the_request() {
         .unwrap_or(json!({"error": "unparseable"}));
     assert!(is_error(&resp), "a NIP-98 header with the wrong payload hash was accepted: {resp}");
 }
+
+/// NIP-98 for another site, replayed here with that site's Host header.
+#[tokio::test]
+async fn auth_header_for_another_site_is_refused_whatever_the_host_header() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let body = json!({"method": "listallowedpubkeys", "params": []}).to_string();
+    let hash = hex::encode(sha2::Sha256::digest(body.as_bytes()));
+    let ev = event(&owner, 27235, "", &[&["u", "http://evil.example/"], &["method", "POST"], &["payload", &hash]]);
+    let token = base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(&ev).unwrap());
+    let resp: serde_json::Value = reqwest::Client::new()
+        .post(t.http_url())
+        .header("Host", "evil.example")
+        .header("Content-Type", "application/nostr+json+rpc")
+        .header("Authorization", format!("Nostr {token}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap_or(json!({"error": "unparseable"}));
+    assert!(is_error(&resp), "NIP-98 signed for evil.example was accepted: {resp}");
+}

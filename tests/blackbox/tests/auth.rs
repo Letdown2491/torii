@@ -169,3 +169,29 @@ async fn a_silent_connection_is_dropped() {
     })
     .await;
 }
+
+/// Whoever connects chooses the Host header, so torii must never take its own
+/// address from it: AUTH signed for the claimed host is refused, and the
+/// refusal doesn't name the addresses torii does answer to.
+#[tokio::test]
+async fn auth_for_the_host_the_connection_claims_is_rejected() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = Client::connect_with(&t.ws_url(), &[("Host", "evil.example")]).await.unwrap();
+    let challenge = c.challenge().await.unwrap();
+    let (ok, why) = c.auth_with(&a, "wss://evil.example", &challenge).await.unwrap();
+    assert!(!ok, "AUTH signed for the Host header's relay was accepted");
+    assert!(!why.contains("127.0.0.1"), "the refusal names torii's address: {why}");
+}
+
+#[tokio::test]
+async fn auth_for_a_private_host_is_accepted() {
+    let a = Keys::generate();
+    let mut cfg = ToriiConfig::members(&[&a]);
+    cfg.settings.push(r#"private_hosts = ["torii.lan"]"#.into());
+    let t = Torii::start(cfg).await;
+    let mut c = t.connect().await;
+    let challenge = c.challenge().await.unwrap();
+    let (ok, why) = c.auth_with(&a, "ws://torii.lan:3334", &challenge).await.unwrap();
+    assert!(ok, "AUTH for a private_hosts name was refused: {why}");
+}

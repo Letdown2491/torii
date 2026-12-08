@@ -173,10 +173,9 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
     let own = Filter::new().author(pk);
     let dms = Filter::new().kind(Kind::GiftWrap).pubkey(pk);
     let mut targets: Vec<(String, Filter)> = Vec::new();
-    let skip = app.outbox.self_host().to_string();
     let mut add = |urls: Vec<String>, f: &Filter| {
         for u in urls.into_iter().filter_map(|u| net::normalize(&u)) {
-            if (skip.is_empty() || !u.contains(&skip))
+            if !app.outbox.is_self(&u)
                 && net::plausible(&u)
                 && !targets.iter().any(|(t, tf)| *t == u && tf == f)
             {

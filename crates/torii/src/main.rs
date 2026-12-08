@@ -11,6 +11,7 @@ mod ingest;
 mod net;
 mod nip86;
 mod outbox;
+mod own;
 mod personal;
 mod pool;
 mod profile;
@@ -49,6 +50,8 @@ pub const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
 pub struct AppState {
     pub view: Arc<View>,
     pub outbox: Arc<outbox::Outbox>,
+    /// The addresses torii answers to (see own.rs).
+    pub own: Arc<own::OwnHosts>,
     pub live: broadcast::Sender<Arc<Event>>,
     pub config_path: PathBuf,
     /// The config at startup, for when the file can't be read later.
@@ -182,9 +185,10 @@ fn warn_about(cfg: &Config) {
             cfg.service_url
         );
     }
-    if cfg.service_url.is_empty() && non_loopback(&cfg.listen_addr) {
+    if cfg.service_url.is_empty() && cfg.private_hosts.is_empty() && non_loopback(&cfg.listen_addr)
+    {
         eprintln!(
-            "WARNING: listen_addr={:?} is not loopback and service_url is unset. If torii is behind a TLS-terminating proxy, clients sign NIP-42 AUTH for wss://<public-host> while torii computes a different URL, so every AUTH is rejected and the relay is unreachable. Set service_url to your public wss:// URL.",
+            "NOTE: listen_addr={:?} is not loopback, and neither service_url nor private_hosts is set. torii accepts sign-ins for localhost, its onion address and this machine's own addresses. If clients reach it by any other name (a LAN hostname, a MagicDNS name, a TLS proxy's domain, or the host's address when torii runs in Docker), add that to private_hosts, or set service_url to the public wss:// URL, or every AUTH will be refused.",
             cfg.listen_addr
         );
     }
@@ -193,18 +197,6 @@ fn warn_about(cfg: &Config) {
             "WARNING: no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
         );
     }
-}
-
-/// The URL clients reach us at: service_url if set, else derived from Host.
-fn base_url(state: &AppState, headers: &HeaderMap, scheme: &str) -> String {
-    if !state.cfg.service_url.is_empty() {
-        return state.cfg.service_url.clone();
-    }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or(&state.cfg.listen_addr);
-    format!("{scheme}://{host}")
 }
 
 /// The largest client message torii reads.
@@ -220,14 +212,13 @@ async fn root(
         let Some(slot) = state.conn_limit.acquire(peer.ip(), &headers) else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         };
-        let url = base_url(&state, &headers, "ws");
         // Go torii's (khatru's) cap: a bigger message ends the connection
         // before it is buffered, AUTH or not.
         return ws
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
-                conn::serve(socket, state, url).await;
+                conn::serve(socket, state).await;
                 drop(slot);
             });
     }
@@ -273,11 +264,12 @@ async fn root(
 
 async fn management(
     State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let url = base_url(&state, &headers, "http");
-    let (status, resp) = nip86::handle(state, headers, url, body.to_vec()).await;
+    let path = uri.path().to_string();
+    let (status, resp) = nip86::handle(state, headers, path, body.to_vec()).await;
     (
         status,
         [(header::CONTENT_TYPE, "application/nostr+json+rpc")],
@@ -398,16 +390,18 @@ async fn main() -> anyhow::Result<()> {
     if let Ok(b) = std::fs::read(personal.threads_path()) {
         view.load_threads(&b);
     }
+    let own = Arc::new(own::OwnHosts::new(&cfg));
     let outbox = Arc::new(outbox::Outbox::new(
         view.clone(),
         personal.clone(),
         discovery.clone(),
-        &cfg.service_url,
+        own.clone(),
     ));
     let (live, _) = broadcast::channel(4096);
     let state = Arc::new(AppState {
         view,
         outbox,
+        own,
         live,
         config_path: path,
         cfg: cfg.clone(),

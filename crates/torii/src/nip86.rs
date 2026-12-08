@@ -17,8 +17,14 @@ fn err(msg: impl Into<String>) -> Value {
     json!({"error": msg.into()})
 }
 
-/// Verify a NIP-98 Authorization header for a POST of `body` to `url`.
-fn nip98(headers: &HeaderMap, url: &str, body: &[u8]) -> Result<PublicKey, String> {
+/// Verify a NIP-98 Authorization header for a POST of `body` to `path` on
+/// one of torii's own addresses.
+fn nip98(
+    own: &crate::own::OwnHosts,
+    headers: &HeaderMap,
+    path: &str,
+    body: &[u8],
+) -> Result<PublicKey, String> {
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -41,14 +47,12 @@ fn nip98(headers: &HeaderMap, url: &str, body: &[u8]) -> Result<PublicKey, Strin
             .find(|t| t.as_slice().first().map(String::as_str) == Some(name))
             .and_then(|t| t.content().map(str::to_string))
     };
-    let strip = |u: &str| {
-        u.split_once("://")
-            .map(|(_, r)| r.to_string())
-            .unwrap_or(u.to_string())
-            .trim_end_matches('/')
-            .to_lowercase()
-    };
-    if strip(&tag("u").unwrap_or_default()) != strip(url) {
+    // The host must be torii's own (never the Host header, which the caller
+    // chooses), and the path this request's.
+    let u = tag("u").unwrap_or_default();
+    let same_path = url::Url::parse(&u)
+        .is_ok_and(|p| p.path().trim_end_matches('/') == path.trim_end_matches('/'));
+    if !own.is_own_url(&u) || !same_path {
         return Err("invalid \"u\" tag".into());
     }
     if !tag("method").is_some_and(|m| m.eq_ignore_ascii_case("POST")) {
@@ -65,10 +69,10 @@ fn nip98(headers: &HeaderMap, url: &str, body: &[u8]) -> Result<PublicKey, Strin
 pub async fn handle(
     state: Arc<AppState>,
     headers: HeaderMap,
-    url: String,
+    path: String,
     body: Vec<u8>,
 ) -> (StatusCode, Value) {
-    match nip98(&headers, &url, &body) {
+    match nip98(&state.own, &headers, &path, &body) {
         Ok(caller) => (StatusCode::OK, call(state, caller, body).await),
         Err(e) => (StatusCode::UNAUTHORIZED, err(e)),
     }

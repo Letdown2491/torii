@@ -281,12 +281,11 @@ async fn relays_for(
         all.extend(state.outbox.write_relays(a).await.into_iter().take(2));
     }
     all.extend(state.config().discovery_relays());
-    let self_host = state.outbox.self_host();
     let mut out: Vec<String> = Vec::new();
     for u in all {
         if let Some(n) = net::normalize(&u)
             && net::plausible(&n)
-            && (self_host.is_empty() || !n.contains(self_host))
+            && !state.outbox.is_self(&n)
             && !out.contains(&n)
         {
             out.push(n);

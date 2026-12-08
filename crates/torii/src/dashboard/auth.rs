@@ -176,23 +176,10 @@ pub fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
     }
 }
 
-/// The `u` tag's host and path. Host keeps any port, as Go's url.Parse does.
-fn host_and_path(u: &str) -> Option<(String, String)> {
-    let parsed = url::Url::parse(u).ok()?;
-    let rest = u.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    Some((host.to_string(), parsed.path().to_string()))
-}
-
 /// Check a NIP-98 sign-in event for this request: its kind, signature, age,
-/// method, and a `u` tag naming this host and path, used once.
-fn verify(
-    d: &Dash,
-    headers: &HeaderMap,
-    uri: &Uri,
-    body: &[u8],
-) -> std::result::Result<PublicKey, &'static str> {
+/// method, and a `u` tag naming one of torii's addresses and this path,
+/// used once.
+fn verify(d: &Dash, uri: &Uri, body: &[u8]) -> std::result::Result<PublicKey, &'static str> {
     if body.len() > LOGIN_BODY_MAX {
         return Err("malformed auth event");
     }
@@ -220,12 +207,11 @@ fn verify(
     let Some(u) = tag("u") else {
         return Err("auth event missing u tag");
     };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    match host_and_path(&u) {
-        Some((h, p)) if h == host && p == uri.path() => {}
+    // The host must be one of torii's own, never the request's Host header:
+    // a hostile site can ask an owner to sign in to it and replay the event
+    // here with its own Host.
+    match url::Url::parse(&u) {
+        Ok(p) if d.app.own.is_own_url(&u) && p.path() == uri.path() => {}
         _ => return Err("auth event was signed for a different endpoint"),
     }
     if !d.sessions.mark_fresh(ev.id) {
@@ -253,7 +239,7 @@ pub async fn login(
             "too many sign-in attempts, wait a minute",
         );
     }
-    let pk = match verify(&d, &headers, &uri, &body) {
+    let pk = match verify(&d, &uri, &body) {
         Ok(pk) => pk,
         Err(e) => {
             // One line per refusal, with the address, for fail2ban. Sign-ins
@@ -337,17 +323,5 @@ mod tests {
         );
         assert_eq!(client_ip(direct, &h, &trusted), direct);
         assert_eq!(client_ip(proxy, &h, &[]), proxy);
-    }
-
-    #[test]
-    fn u_tag_host_keeps_the_port() {
-        assert_eq!(
-            host_and_path("http://127.0.0.1:3334/api/login"),
-            Some(("127.0.0.1:3334".into(), "/api/login".into()))
-        );
-        assert_eq!(
-            host_and_path("https://u:p@relay.example/api/login?x").map(|x| x.0),
-            Some("relay.example".into())
-        );
     }
 }

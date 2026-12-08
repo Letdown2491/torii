@@ -91,13 +91,15 @@ async fn sign_in_maps_keys_to_roles() {
     assert!(s.get("pubkey").is_none(), "an anonymous session has a pubkey: {s}");
 }
 
+/// Ports aren't compared: an SSH tunnel or a Docker port mapping puts the
+/// dashboard on a port torii doesn't listen on, and the attack is another
+/// host, not another port of this one.
 #[tokio::test]
 async fn sign_in_refuses_bad_events() {
     let owner = Keys::generate();
     let t = Torii::start(ToriiConfig::members(&[&owner])).await;
     let mut d = Dash::new(&t);
     let login = format!("{}/api/login", t.http_url());
-    let other_port = "http://127.0.0.1:1/api/login".to_string();
     let wrong_path = format!("{}/api/logout", t.http_url());
 
     let mut tampered: Value = serde_json::from_str(&d.login_event(&owner)).unwrap();
@@ -106,7 +108,6 @@ async fn sign_in_refuses_bad_events() {
         ("a stale event", d.login_event_with(&owner, 27235, &login, "POST", now() - 300)),
         ("an event from the future", d.login_event_with(&owner, 27235, &login, "POST", now() + 300)),
         ("another host", d.login_event_with(&owner, 27235, "http://evil.test/api/login", "POST", now())),
-        ("another port", d.login_event_with(&owner, 27235, &other_port, "POST", now())),
         ("another endpoint", d.login_event_with(&owner, 27235, &wrong_path, "POST", now())),
         ("the wrong method", d.login_event_with(&owner, 27235, &login, "GET", now())),
         ("the wrong kind", d.login_event_with(&owner, 1, &login, "POST", now())),
@@ -274,4 +275,22 @@ async fn settings_save_apply_live_and_persist() {
     let o = Dash::signed_in(&t, &owner).await;
     check(&o.get("/api/config").await.json());
     assert!(can_read(&t, &newcomer).await, "a member added in settings lost access on restart");
+}
+
+/// A hostile site can ask the owner to sign in to it, then replay the event
+/// here with its own Host header. The `u` tag must name torii's own address.
+#[tokio::test]
+async fn a_sign_in_signed_for_another_site_is_refused_whatever_the_host_header() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let d = Dash::new(&t);
+    let body = d.login_event_with(&owner, 27235, "http://evil.example/api/login", "POST", now());
+    let r = reqwest::Client::new()
+        .post(format!("{}/api/login", t.http_url()))
+        .header("Host", "evil.example")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401, "a sign-in for evil.example was accepted");
 }

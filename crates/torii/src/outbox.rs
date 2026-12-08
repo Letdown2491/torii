@@ -112,8 +112,8 @@ pub struct Outbox {
     view: Arc<View>,
     personal: Arc<crate::personal::Personal>,
     discovery: Vec<String>,
-    /// torii's own host, never a target.
-    self_host: String,
+    /// torii's own addresses, never a target.
+    own: Arc<crate::own::OwnHosts>,
     sem: Semaphore,
     state: Mutex<State>,
 }
@@ -121,7 +121,7 @@ pub struct Outbox {
 /// Normalized, deduplicated relay URLs that pass the quick SSRF check and
 /// aren't torii itself.
 struct UrlSet<'a> {
-    self_host: &'a str,
+    own: &'a crate::own::OwnHosts,
     out: Vec<String>,
 }
 
@@ -131,10 +131,7 @@ impl UrlSet<'_> {
             let Some(n) = net::normalize(&u) else {
                 continue;
             };
-            if self.out.contains(&n)
-                || (!self.self_host.is_empty() && n.contains(self.self_host))
-                || !net::plausible(&n)
-            {
+            if self.out.contains(&n) || self.own.is_self_target(&n) || !net::plausible(&n) {
                 continue;
             }
             self.out.push(n);
@@ -147,18 +144,13 @@ impl Outbox {
         view: Arc<View>,
         personal: Arc<crate::personal::Personal>,
         discovery: Vec<String>,
-        service_url: &str,
+        own: Arc<crate::own::OwnHosts>,
     ) -> Self {
-        let self_host = service_url
-            .trim_start_matches("wss://")
-            .trim_start_matches("ws://")
-            .trim_end_matches('/')
-            .to_lowercase();
         Self {
             view,
             personal,
             discovery,
-            self_host,
+            own,
             sem: Semaphore::new(MAX_CONCURRENT_BLASTS),
             state: Mutex::default(),
         }
@@ -254,7 +246,7 @@ impl Outbox {
     /// kinds that notify.
     async fn blast_targets(&self, ev: &Event) -> Vec<String> {
         let mut set = UrlSet {
-            self_host: &self.self_host,
+            own: &self.own,
             out: Vec::new(),
         };
         let (_, write) = self.relay_list(ev.pubkey).await;
@@ -277,7 +269,7 @@ impl Outbox {
             return;
         };
         let mut set = UrlSet {
-            self_host: &self.self_host,
+            own: &self.own,
             out: Vec::new(),
         };
         for pk in tagged(&ev).into_iter().take(MAX_RECIPIENTS) {
@@ -329,7 +321,7 @@ impl Outbox {
         announce: bool,
     ) -> (Vec<String>, Vec<String>) {
         let mut set = UrlSet {
-            self_host: &self.self_host,
+            own: &self.own,
             out: Vec::new(),
         };
         set.add(relays);
@@ -343,9 +335,9 @@ impl Outbox {
         }
     }
 
-    /// torii's own host (from service_url), never a target.
-    pub fn self_host(&self) -> &str {
-        &self.self_host
+    /// Is this relay URL torii itself? Never a target.
+    pub fn is_self(&self, url: &str) -> bool {
+        self.own.is_self_target(url)
     }
 
     /// Someone's kind:10050 DM relays. Empty if they haven't opted in.

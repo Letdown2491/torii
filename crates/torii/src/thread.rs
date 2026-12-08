@@ -337,12 +337,11 @@ async fn relays_for(state: &AppState, member: PublicKey) -> Vec<String> {
     if urls.is_empty() {
         urls = state.config().discovery_relays();
     }
-    let self_host = state.outbox.self_host();
     let mut out: Vec<String> = Vec::new();
     for u in urls {
         if let Some(n) = net::normalize(&u)
             && net::plausible(&n)
-            && (self_host.is_empty() || !n.contains(self_host))
+            && !state.outbox.is_self(&n)
             && !out.contains(&n)
         {
             out.push(n);

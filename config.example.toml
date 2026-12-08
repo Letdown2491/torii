@@ -9,13 +9,19 @@ listen_addr = "127.0.0.1:3334"
 data_dir = "./data"
 
 # The public URL clients connect to, when a TLS proxy fronts torii. Clients sign
-# their NIP-42 AUTH for the URL they used, and torii checks it against this. Left
-# empty, torii takes the URL from each request, which is right whenever clients
-# reach torii directly: on localhost, your LAN, Tailscale or a Tor onion address.
-# Behind a TLS proxy it isn't, so every AUTH would be refused and the relay would
-# look empty. Setting it also makes the dashboard's session cookie Secure.
+# their NIP-42 AUTH (and the dashboard its sign-in) for the address they used,
+# and torii only accepts addresses it knows are its own: this one, localhost,
+# its Tor onion address, this machine's own IP addresses, and private_hosts
+# below. It never takes the address from the request, which whoever connects
+# chooses. Setting this also makes the dashboard's session cookie Secure.
 #   service_url = "wss://relay.yourdomain"
 service_url = ""
+
+# Other names and addresses clients use to reach torii, which it can't discover
+# itself: a LAN hostname, a Tailscale MagicDNS name, or the host's address when
+# torii runs in Docker. Hosts only; ports and paths are ignored.
+#   private_hosts = ["torii.lan", "myhost.tailnet-name.ts.net", "100.101.102.103"]
+private_hosts = []
 
 # Reverse proxies whose X-Forwarded-For torii should trust for the real client
 # IP (per-IP rate limiting). Leave empty for a directly exposed relay: XFF is

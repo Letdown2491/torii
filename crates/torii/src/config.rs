@@ -13,6 +13,11 @@ pub struct Config {
     pub listen_addr: String,
     #[serde(default)]
     pub service_url: String,
+    /// Names and addresses torii also answers to that it can't discover: a
+    /// LAN hostname, a MagicDNS name, the host's address under Docker. NIP-42
+    /// AUTH and dashboard sign-ins signed for them are accepted. See own.rs.
+    #[serde(default)]
+    pub private_hosts: Vec<String>,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     #[serde(default = "default_limit")]

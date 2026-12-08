@@ -31,8 +31,6 @@ const MAX_SAVING: usize = 32;
 
 struct Session {
     challenge: String,
-    /// The URL this connection must sign NIP-42 AUTH for.
-    relay_url: String,
     /// Every key this connection authenticated as, in order.
     authed: Vec<PublicKey>,
     subs: HashMap<String, Vec<Filter>>,
@@ -72,19 +70,11 @@ fn gate_reason(g: &Gate, verb: &str) -> String {
     }
 }
 
-fn strip_scheme(u: &str) -> &str {
-    u.split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(u)
-        .trim_end_matches('/')
-}
-
-pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
+pub async fn serve(ws: WebSocket, state: Arc<AppState>) {
     let mut challenge = [0u8; 16];
     getrandom(&mut challenge);
     let mut s = Session {
         challenge: hex::encode(challenge),
-        relay_url,
         authed: Vec::new(),
         subs: HashMap::new(),
         neg: HashMap::new(),
@@ -215,7 +205,7 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
     let view = &state.view;
     match msg {
         ClientMessage::Auth(ev) => {
-            let ok = check_auth(s, &ev);
+            let ok = check_auth(s, &state.own, &ev);
             let ok = ok.and_then(|()| {
                 if !s.authed.contains(&ev.pubkey) && s.authed.len() >= MAX_AUTHED {
                     return Err(format!(
@@ -455,7 +445,7 @@ fn neg_open(
 }
 
 /// NIP-42: kind 22242, fresh, signed, our challenge, our URL.
-fn check_auth(s: &Session, ev: &Event) -> Result<(), String> {
+fn check_auth(s: &Session, own: &crate::own::OwnHosts, ev: &Event) -> Result<(), String> {
     ev.verify().map_err(|e| format!("invalid: {e}"))?;
     if ev.kind != Kind::Authentication {
         return Err("invalid: not an AUTH event".into());
@@ -473,11 +463,12 @@ fn check_auth(s: &Session, ev: &Event) -> Result<(), String> {
     if tag("challenge").as_deref() != Some(s.challenge.as_str()) {
         return Err("invalid: challenge mismatch".into());
     }
+    // Never the Host header: whoever connects chooses that. The refusal
+    // doesn't list the addresses torii does answer to.
     let relay = tag("relay").unwrap_or_default();
-    if strip_scheme(&relay).to_lowercase() != strip_scheme(&s.relay_url).to_lowercase() {
+    if !own.is_own_url(&relay) {
         return Err(format!(
-            "invalid: AUTH is for {relay}, this relay is {}",
-            s.relay_url
+            "invalid: this relay doesn't answer to {relay:?} (its operator can add the host to private_hosts)"
         ));
     }
     Ok(())

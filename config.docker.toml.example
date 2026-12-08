@@ -1,6 +1,10 @@
 listen_addr = "0.0.0.0:3334"
 data_dir = "/data"
 service_url = ""
+# Inside Docker torii can't see the host's addresses or names. List the ones
+# your clients use (LAN IP, LAN hostname, Tailscale name) so their sign-ins are
+# accepted; localhost and the onion address work without this.
+private_hosts = []
 max_query_limit = 500
 map_size_gb = 10
 # Proxies whose X-Forwarded-For to trust for the real client IP (public instances
