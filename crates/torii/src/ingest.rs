@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::{net, pool};
+use crate::{net, pool, scope};
 
 /// Kinds where a p-tag means "addressed to you", collected for the inbox.
 pub const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
@@ -41,6 +41,9 @@ const PREFETCH_CHUNK: usize = 500;
 const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKFILL_PAGE_TIMEOUT: Duration = Duration::from_secs(90);
 const BACKFILL_CONCURRENCY: usize = 8;
+const WOT_REFRESH: Duration = Duration::from_secs(3600);
+/// Follows per follow-list query when loading a web of trust.
+const WOT_FETCH_CHUNK: usize = 200;
 
 pub struct Ingest {
     state: Arc<AppState>,
@@ -84,6 +87,7 @@ impl Ingest {
     pub async fn run(self: Arc<Self>) {
         let authors = self.resolve_authors().await;
         self.clone().start(authors, false).await;
+        tokio::spawn(self.clone().wot_loop());
         loop {
             let every = Duration::from_secs(self.conf().ingest.refresh_minutes * 60);
             let forced = tokio::select! {
@@ -138,6 +142,66 @@ impl Ingest {
             }
         }
         union
+    }
+
+    /// Load members' webs of trust now, then hourly: they change slowly.
+    async fn wot_loop(self: Arc<Self>) {
+        loop {
+            if self.conf().ingest.wot_inbox != Some(false) {
+                self.load_wot().await;
+            }
+            tokio::time::sleep(WOT_REFRESH).await;
+        }
+    }
+
+    /// Each member's follows and their follows' follows. Follow lists come
+    /// from the store, topped up from the discovery relays.
+    async fn load_wot(&self) {
+        let cfg = self.conf();
+        let disc = plausible(&self.discovery(&cfg));
+        let members = cfg.member_keys();
+        for m in &members {
+            let follows: Vec<PublicKey> =
+                tokio::task::block_in_place(|| self.state.view.latest(*m, Kind::ContactList))
+                    .map(|l| l.tags.public_keys().take(MAX_FOLLOWS_PER_MEMBER).collect())
+                    .unwrap_or_default();
+            for chunk in follows.chunks(WOT_FETCH_CHUNK) {
+                let f = Filter::new()
+                    .authors(chunk.to_vec())
+                    .kind(Kind::ContactList);
+                for ev in pool::fetch_many(&disc, &f, PREFETCH_TIMEOUT).await {
+                    self.keep_quietly(&ev);
+                }
+            }
+            // Not the member: they're never filtered, and someone who follows
+            // nobody gets an empty set, which hides nothing (as in Go).
+            let mut set: HashSet<u64> = HashSet::new();
+            for f in &follows {
+                set.insert(scope::wot_key(f));
+                if let Some(list) =
+                    tokio::task::block_in_place(|| self.state.view.latest(*f, Kind::ContactList))
+                {
+                    set.extend(
+                        list.tags
+                            .public_keys()
+                            .take(MAX_FOLLOWS_PER_MEMBER)
+                            .map(|p| scope::wot_key(&p)),
+                    );
+                }
+            }
+            let size = set.len();
+            if !self.state.view.set_wot(*m, set) {
+                eprintln!(
+                    "wot: kept the previous web of trust for {} (new load had {size})",
+                    &m.to_hex()[..8]
+                );
+            }
+        }
+        self.state.view.retain_wot(&members);
+        eprintln!(
+            "wot: refreshed web-of-trust filters for {} member(s)",
+            members.len()
+        );
     }
 
     /// Store an ingested event; send it live if it's new.

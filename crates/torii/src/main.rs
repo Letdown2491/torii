@@ -135,7 +135,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
-    let view = View::new(store, Access::new(cfg.member_keys()), cfg.max_query_limit);
+    let view = View::new(
+        store,
+        Access::new(cfg.member_keys()),
+        cfg.max_query_limit,
+        cfg.ingest.wot_inbox != Some(false),
+    );
     view.load_follows();
     let view = Arc::new(view);
     let discovery: Vec<String> = if cfg.discovery.relays.is_empty() {

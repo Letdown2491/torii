@@ -90,16 +90,94 @@ pub struct View {
     follows: RwLock<HashMap<PublicKey, (Timestamp, HashSet<PublicKey>)>>,
     access: Access,
     max_limit: usize,
+    /// `[ingest] wot_inbox`: hide inbox events from outside a member's web of
+    /// trust.
+    wot_inbox: bool,
+    /// Each member's web of trust (follows and follows of follows), as the
+    /// first 8 bytes of each key: compact, and a false match is vanishingly
+    /// unlikely. Absent or empty means not loaded yet, which hides nothing.
+    wot: RwLock<HashMap<PublicKey, HashSet<u64>>>,
+}
+
+/// The key prefix the web-of-trust sets hold.
+pub fn wot_key(pk: &PublicKey) -> u64 {
+    u64::from_be_bytes(pk.to_bytes()[..8].try_into().unwrap())
 }
 
 impl View {
-    pub fn new(store: Store, access: Access, max_limit: usize) -> Self {
+    pub fn new(store: Store, access: Access, max_limit: usize, wot_inbox: bool) -> Self {
         Self {
             store,
             follows: RwLock::default(),
             access,
             max_limit,
+            wot_inbox,
+            wot: RwLock::default(),
         }
+    }
+
+    /// Install a member's freshly loaded web of trust, unless it looks like a
+    /// failed load: empty, or under half the size of the one it would replace
+    /// (most likely follow lists that timed out, not real unfollowing). Hiding
+    /// someone real is worse than letting a stranger through for an hour.
+    pub fn set_wot(&self, member: PublicKey, set: HashSet<u64>) -> bool {
+        let mut wot = self.wot.write().unwrap();
+        let old = wot.get(&member).map_or(0, HashSet::len);
+        if set.is_empty() || set.len() < old / 2 {
+            return false;
+        }
+        wot.insert(member, set);
+        true
+    }
+
+    /// Drop the sets of people who are no longer members.
+    pub fn retain_wot(&self, members: &[PublicKey]) {
+        self.wot.write().unwrap().retain(|m, _| members.contains(m));
+    }
+
+    /// Entitled, and not an inbox event the web-of-trust filter hides. Every
+    /// read path uses this, so REQ, live, COUNT and negentropy agree.
+    fn visible(&self, m: &Member, ev: &Event) -> bool {
+        self.entitled(m, ev) && !self.suppressed(m, ev)
+    }
+
+    /// An inbox event from outside the member's web of trust, as in Go torii:
+    /// not from the member, a follow, or a follow of a follow, unless it is a
+    /// direct reply to one of the member's own notes.
+    fn suppressed(&self, m: &Member, ev: &Event) -> bool {
+        let me = m.pubkey();
+        if !self.wot_inbox || !INBOX_KINDS.contains(&ev.kind.as_u16()) || ev.pubkey == me {
+            return false;
+        }
+        if self
+            .follows
+            .read()
+            .unwrap()
+            .get(&me)
+            .is_some_and(|(_, f)| f.contains(&ev.pubkey))
+        {
+            return false;
+        }
+        let trusted = match self.wot.read().unwrap().get(&me) {
+            None => return false,
+            Some(set) => set.is_empty() || set.contains(&wot_key(&ev.pubkey)),
+        };
+        !trusted && !self.replies_to_own_note(me, ev)
+    }
+
+    /// A note or comment whose e-tags name one of `me`'s notes or comments.
+    fn replies_to_own_note(&self, me: PublicKey, ev: &Event) -> bool {
+        if !matches!(ev.kind.as_u16(), 1 | 1111) {
+            return false;
+        }
+        ev.tags
+            .iter()
+            .filter(|t| t.kind() == "e")
+            .filter_map(|t| t.content().and_then(|v| EventId::from_hex(v).ok()))
+            .any(|id| {
+                matches!(self.store.get(&id), Ok(Some(parent))
+                    if parent.pubkey == me && matches!(parent.kind.as_u16(), 1 | 1111))
+            })
     }
 
     pub fn access(&self) -> &Access {
@@ -129,9 +207,9 @@ impl View {
         ev.tags.public_keys().any(|p| p == me)
     }
 
-    /// Live delivery check: the same rule, plus NIP-40.
+    /// Live delivery check: the same rules, plus NIP-40.
     pub fn can_serve(&self, m: &Member, ev: &Event) -> bool {
-        !torii_store::expired(ev, Timestamp::now().as_secs()) && self.entitled(m, ev)
+        !torii_store::expired(ev, Timestamp::now().as_secs()) && self.visible(m, ev)
     }
 
     /// REQ. A pure by-id lookup passes through: the caller already holds the
@@ -140,20 +218,20 @@ impl View {
         let limit = filter.limit.unwrap_or(self.max_limit).min(self.max_limit);
         let by_id = filter.ids.as_ref().is_some_and(|ids| !ids.is_empty());
         self.store
-            .query(filter, limit, |e| by_id || self.entitled(m, e))
+            .query(filter, limit, |e| by_id || self.visible(m, e))
     }
 
     /// COUNT: exactly how many events a REQ would let this member see, so it
     /// can never reveal anything a REQ wouldn't.
     pub fn count(&self, m: &Member, filter: &Filter) -> Result<usize> {
-        self.store.count(filter, |e| self.entitled(m, e))
+        self.store.count(filter, |e| self.visible(m, e))
     }
 
     /// NIP-77 items: the member's scoped view, unlimited.
     pub fn negentropy_items(&self, m: &Member, filter: &Filter) -> Result<Vec<(u64, [u8; 32])>> {
         Ok(self
             .store
-            .query(filter, usize::MAX, |e| self.entitled(m, e))?
+            .query(filter, usize::MAX, |e| self.visible(m, e))?
             .into_iter()
             .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
             .collect())
@@ -325,5 +403,41 @@ impl View {
         }
         let set: HashSet<PublicKey> = ev.tags.public_keys().collect();
         f.insert(ev.pubkey, (ev.created_at, set));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> (View, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "torii-scope-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let store = Store::open(&dir, 1 << 24).unwrap();
+        (View::new(store, Access::default(), 500, true), dir)
+    }
+
+    #[test]
+    fn a_failed_wot_load_keeps_the_last_good_one() {
+        let (v, dir) = view();
+        let m = Keys::generate().public_key();
+        let set = |n: u64| (0..n).collect::<HashSet<u64>>();
+        assert!(
+            !v.set_wot(m, set(0)),
+            "an empty load replaced nothing and should be refused"
+        );
+        assert!(v.set_wot(m, set(100)));
+        assert!(
+            !v.set_wot(m, set(49)),
+            "a load under half the old size is refused"
+        );
+        assert!(v.set_wot(m, set(50)));
+        assert_eq!(v.wot.read().unwrap()[&m].len(), 50);
+        v.retain_wot(&[]);
+        assert!(v.wot.read().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
