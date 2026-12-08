@@ -31,6 +31,8 @@ struct State {
     reqs: Vec<Value>,
     /// Websocket connections accepted.
     connections: usize,
+    /// Websocket connections open now.
+    open: usize,
     /// Whether NEG-OPEN is answered (NIP-77) or refused.
     negentropy: bool,
     /// NEG-OPEN requests received.
@@ -76,8 +78,13 @@ impl FakeRelay {
                     let live = live.clone();
                     tokio::spawn(async move {
                         if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
-                            state.lock().unwrap().connections += 1;
-                            serve(ws, state, live).await;
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.connections += 1;
+                                s.open += 1;
+                            }
+                            serve(ws, state.clone(), live).await;
+                            state.lock().unwrap().open -= 1;
                         }
                     });
                 }
@@ -114,6 +121,11 @@ impl FakeRelay {
     /// How many websocket connections torii has opened to this relay.
     pub fn connections(&self) -> usize {
         self.state.lock().unwrap().connections
+    }
+
+    /// How many websocket connections are open now.
+    pub fn open_connections(&self) -> usize {
+        self.state.lock().unwrap().open
     }
 
     /// How many negentropy syncs torii has opened here.

@@ -95,6 +95,7 @@ impl AppState {
         // Tor can be switched on live; switching it off needs a restart.
         if cfg.tor.enabled && net::tor_proxy().is_none() {
             net::enable_tor(&cfg.tor.socks5);
+            tokio::spawn(pool::close_direct());
             eprintln!(
                 "tor: outbound routing enabled via settings ({})",
                 cfg.tor.socks5
@@ -158,6 +159,7 @@ async fn health_probe(listen_addr: &str) -> i32 {
     };
     let url = format!("http://{host}:{port}/healthz");
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(3))
         .build();
     match client.map(|c| c.get(url)) {

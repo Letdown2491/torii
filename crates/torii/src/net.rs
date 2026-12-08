@@ -267,6 +267,13 @@ pub async fn connect(url: &str) -> Result<Ws, String> {
             if host.eq_ignore_ascii_case("localhost") {
                 return Err("refused: localhost".to_string());
             }
+            // Over Tor, a cleartext websocket to a clearnet host crosses the
+            // exit node unencrypted, REQs full of members' keys included.
+            if u.scheme() == "ws" && !host.to_ascii_lowercase().ends_with(".onion") {
+                return Err(
+                    "refused: ws:// to a clearnet host isn't sent over Tor; use wss://".to_string(),
+                );
+            }
             if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
                 && is_private_ip(ip)
             {

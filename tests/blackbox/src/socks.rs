@@ -1,5 +1,5 @@
 //! A fake SOCKS5 proxy standing in for Tor. It records every host torii asks
-//! it to reach. Hosts ending in `.test` exist only here: they are connected to
+//! it to reach. Hosts ending in `.onion` exist only here: they are connected to
 //! the fake relays on 127.0.0.2 at the requested port, so a torii that
 //! resolved them itself would fail to reach them. Any other host gets a
 //! successful reply and is then hung up on, which is enough for a circuit
@@ -47,10 +47,12 @@ impl FakeSocks {
     }
 }
 
-/// `ws://<name>.test:<port>` for a fake relay: reachable only through the proxy.
+/// `ws://<name>.onion:<port>` for a fake relay: reachable only through the
+/// proxy (which maps every name to loopback), and, being an onion, allowed
+/// without TLS.
 pub fn onion_style(relay_url: &str, name: &str) -> String {
     let port = relay_url.rsplit(':').next().unwrap();
-    format!("ws://{name}.test:{port}")
+    format!("ws://{name}.onion:{port}")
 }
 
 async fn serve(mut s: TcpStream, asked: Arc<Mutex<Vec<String>>>) -> std::io::Result<()> {
@@ -85,7 +87,7 @@ async fn serve(mut s: TcpStream, asked: Arc<Mutex<Vec<String>>>) -> std::io::Res
     let port = u16::from_be_bytes(port);
     asked.lock().unwrap().push(format!("{host}:{port}"));
     let ok = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    if !host.ends_with(".test") {
+    if !host.ends_with(".onion") {
         return s.write_all(&ok).await;
     }
     let Ok(mut up) = TcpStream::connect(("127.0.0.2", port)).await else {

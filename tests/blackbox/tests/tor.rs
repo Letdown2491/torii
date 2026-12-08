@@ -1,9 +1,10 @@
 //! Tor: with `[tor] enabled`, torii reaches every relay through the SOCKS
-//! proxy and lets the proxy resolve names. The relays here have `.test`
+//! proxy and lets the proxy resolve names. The relays here have `.onion`
 //! names only the fake proxy can resolve, so a torii that looked a name up
 //! itself, or dialed directly, would never reach them.
 
 use serde_json::json;
+use torii_blackbox::dashboard::Dash;
 use torii_blackbox::socks::{onion_style, FakeSocks};
 use torii_blackbox::*;
 
@@ -16,7 +17,8 @@ async fn every_relay_is_reached_through_the_proxy() {
         (onion_style(&disc.url, "disc"), onion_style(&f_write.url, "feed"), onion_style(&a_write.url, "out"));
     disc.seed(&follow_list(&a, &[&f]));
     disc.seed(&relay_list(&f, &[&feed_u], &[]));
-    disc.seed(&relay_list(&a, &[&out_u], &[]));
+    // A cleartext relay on a clearnet name: never dialled over Tor.
+    disc.seed(&relay_list(&a, &[&out_u, "ws://plain.example:7000"], &[]));
     let note = event(&f, 1, "hello through tor", &[]);
     f_write.seed(&note);
 
@@ -31,8 +33,40 @@ async fn every_relay_is_reached_through_the_proxy() {
     eventually(ROUTE, "A's note at A's write relay, over the proxy", || async { a_write.got(&mid).then_some(()) }).await;
 
     let asked = socks.asked();
+    assert!(!asked.iter().any(|h| h.starts_with("plain.example")), "a ws:// clearnet relay was dialled over Tor: {asked:?}");
     for u in [&disc_u, &feed_u, &out_u] {
         let host = u.trim_start_matches("ws://");
         assert!(asked.iter().any(|h| h == host), "never asked the proxy for {host}: {asked:?}");
     }
+}
+
+/// Switching Tor on in Settings closes the direct connections torii already
+/// has, instead of going on talking to relays from its own address.
+#[tokio::test]
+async fn turning_tor_on_closes_direct_connections() {
+    let (a, f) = (Keys::generate(), Keys::generate());
+    let socks = FakeSocks::start().await;
+    let (disc, f_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&follow_list(&a, &[&f]));
+    disc.seed(&relay_list(&f, &[&f_write.url], &[]));
+    let note = event(&f, 1, "direct for now", &[]);
+    f_write.seed(&note);
+    let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc.url])).await;
+    let mut ca = t.authed(&a).await;
+    let nid = note.id.to_hex();
+    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "F's note, ingested directly", |got| has_id(got, &nid)).await;
+    assert!(f_write.open_connections() > 0, "no feed connection to begin with");
+
+    let o = Dash::signed_in(&t, &a).await;
+    let mut c = o.get("/api/config").await.json();
+    c["tor"] = json!({"enabled": true, "socks5": socks.addr});
+    assert_eq!(o.post("/api/config", &c).await.status, 200);
+    eventually(ROUTE, "the direct feed connection closed", || async {
+        (f_write.open_connections() == 0).then_some(())
+    })
+    .await;
+    // Over Tor these loopback relays are refused, so nothing may reconnect.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(f_write.open_connections(), 0, "torii reconnected directly");
+    assert_eq!(disc.open_connections(), 0, "the discovery relay is still connected directly");
 }

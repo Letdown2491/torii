@@ -52,7 +52,10 @@ impl Dash {
 /// The dashboard's routes. They sit on the relay port, or on their own
 /// listener when `[dashboard] listen_addr` is set.
 pub fn router(app: Arc<AppState>) -> Router {
+    // no_proxy: an HTTP(S)_PROXY in the environment would otherwise resolve
+    // names itself, past the PublicOnly check.
     let avatars = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(12))
         .dns_resolver(Arc::new(PublicOnly))

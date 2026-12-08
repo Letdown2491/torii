@@ -44,6 +44,9 @@ struct Pool {
 #[derive(Clone)]
 struct Conn {
     tx: mpsc::UnboundedSender<Cmd>,
+    /// Dialled through Tor. A direct connection is never handed out once
+    /// Tor is on.
+    tor: bool,
 }
 
 enum Cmd {
@@ -56,6 +59,8 @@ enum Cmd {
     Close { id: String, verb: &'static str },
     /// A follow-up message on an open subscription.
     Send(String),
+    /// Close the connection: its subscriptions end and redial.
+    Shutdown,
     Publish {
         id: String,
         msg: String,
@@ -85,10 +90,14 @@ async fn conn(url: &str) -> Result<Conn, String> {
         .or_default()
         .clone();
     let mut slot = slot.lock().await;
+    let tor = net::tor_proxy().is_some();
     if let Some(c) = slot.as_ref()
         && !c.tx.is_closed()
     {
-        return Ok(c.clone());
+        if c.tor == tor {
+            return Ok(c.clone());
+        }
+        let _ = c.tx.send(Cmd::Shutdown);
     }
     if let Some((_, until)) = POOL.penalty.lock().unwrap().get(&key)
         && *until > Instant::now()
@@ -99,7 +108,7 @@ async fn conn(url: &str) -> Result<Conn, String> {
     match net::connect(url).await {
         Ok(ws) => {
             POOL.penalty.lock().unwrap().remove(&key);
-            let c = run_conn(ws);
+            let c = run_conn(ws, tor);
             *slot = Some(c.clone());
             Ok(c)
         }
@@ -125,7 +134,27 @@ const NEG_NEED_MAX: usize = 50_000;
 /// back to them by subscription id or event id. Ends when the relay hangs up
 /// or nothing has used it for [`IDLE`]; every waiting caller then sees its
 /// channel close.
-fn run_conn(ws: net::Ws) -> Conn {
+/// Close every connection that doesn't go through Tor, now that it is on.
+/// Their subscriptions end, and redial through the proxy.
+pub async fn close_direct() {
+    let slots: Vec<_> = POOL.conns.lock().unwrap().values().cloned().collect();
+    let mut n = 0;
+    for slot in slots {
+        // Waits for a dial in progress, so it can't slip through.
+        let mut g = slot.lock().await;
+        if g.as_ref().is_some_and(|c| !c.tor) {
+            if let Some(c) = g.take() {
+                let _ = c.tx.send(Cmd::Shutdown);
+            }
+            n += 1;
+        }
+    }
+    if n > 0 {
+        eprintln!("tor: closed {n} direct relay connections; they reconnect through Tor");
+    }
+}
+
+fn run_conn(ws: net::Ws, tor: bool) -> Conn {
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     tokio::spawn(async move {
         let (mut sink, mut stream) = ws.split();
@@ -135,7 +164,7 @@ fn run_conn(ws: net::Ws) -> Conn {
             tokio::select! {
                 cmd = rx.recv() => {
                     let sent = match cmd {
-                        None => break,
+                        None | Some(Cmd::Shutdown) => break,
                         Some(Cmd::Req { id, msg, out }) => {
                             subs.insert(id, out);
                             sink.send(Message::text(msg)).await
@@ -221,7 +250,7 @@ fn run_conn(ws: net::Ws) -> Conn {
         }
         let _ = sink.close().await;
     });
-    Conn { tx }
+    Conn { tx, tor }
 }
 
 /// An open REQ or negentropy session. Dropping it closes it.
