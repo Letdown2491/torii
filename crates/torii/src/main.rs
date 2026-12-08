@@ -17,6 +17,7 @@ mod pool;
 mod profile;
 mod retention;
 mod scope;
+mod serve;
 mod stats;
 mod thread;
 mod upgrade;
@@ -69,6 +70,9 @@ pub struct AppState {
     pub threads: Arc<thread::Threads>,
     /// Caps websocket connections per client address.
     pub conn_limit: Arc<connlimit::ConnLimiter>,
+    /// Admits every TCP connection, on the relay's and the dashboard's
+    /// listeners alike.
+    pub gate: Arc<serve::Gate>,
 }
 
 impl AppState {
@@ -208,10 +212,12 @@ const MAX_MESSAGE_BYTES: usize = net::MAX_EVENT_BYTES;
 async fn root(
     State(state): State<Arc<AppState>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    ticket: Option<axum::Extension<Arc<serve::Ticket>>>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     if let Ok(ws) = ws {
+        let ticket = ticket.map(|axum::Extension(t)| t);
         let Some(slot) = state.conn_limit.acquire(peer.ip(), &headers) else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         };
@@ -221,7 +227,7 @@ async fn root(
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
-                conn::serve(socket, state).await;
+                conn::serve(socket, state, ticket).await;
                 drop(slot);
             });
     }
@@ -302,8 +308,9 @@ fn cors() -> [(header::HeaderName, &'static str); 3] {
 async fn upgrade_from_0_38(
     store: torii_store::Store,
     cfg: &Config,
+    gate: Arc<serve::Gate>,
 ) -> anyhow::Result<torii_store::Store> {
-    let listener = net::nodelay(tokio::net::TcpListener::bind(&cfg.listen_addr).await?);
+    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     let waiting = Router::new()
         .route(
             "/healthz",
@@ -318,11 +325,10 @@ async fn upgrade_from_0_38(
         });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        axum::serve(listener, waiting)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
+        serve::serve(listener, waiting, gate, async {
+            let _ = stopped.await;
+        })
+        .await
     });
     let data_dir = cfg.data_dir.clone();
     let store = tokio::task::spawn_blocking(move || {
@@ -366,9 +372,14 @@ async fn main() -> anyhow::Result<()> {
             cfg.tor.socks5
         );
     }
+    let gate = serve::Gate::new(
+        cfg.max_conns_per_ip as usize,
+        serve::connection_budget(),
+        cfg.trusted_proxies.clone(),
+    );
     let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
     if upgrade::pending(&cfg.data_dir) {
-        store = upgrade_from_0_38(store, &cfg).await?;
+        store = upgrade_from_0_38(store, &cfg, gate.clone()).await?;
     }
     let view = View::new(
         store,
@@ -414,6 +425,7 @@ async fn main() -> anyhow::Result<()> {
         profiler: Arc::default(),
         hydrator: Arc::default(),
         threads: Arc::default(),
+        gate: gate.clone(),
         conn_limit: connlimit::ConnLimiter::new(
             cfg.max_conns_per_ip as usize,
             cfg.trusted_proxies.clone(),
@@ -448,17 +460,13 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let shutdown_state = state.clone();
-    let listener = net::nodelay(tokio::net::TcpListener::bind(&cfg.listen_addr).await?);
+    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     eprintln!(
         "torii {} listening on {}",
         env!("CARGO_PKG_VERSION"),
         cfg.listen_addr
     );
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    serve::serve(listener, app, gate, async move {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {

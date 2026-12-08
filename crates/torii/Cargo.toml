@@ -12,6 +12,8 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 futures-util = "0.3"
 hex = "0.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "service"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 negentropy = "0.5"
 nostr.workspace = true
@@ -26,4 +28,5 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 url = "2"
 libc = "0.2"
 toml = "1"
+tower = { version = "0.5", features = ["util"] }
 torii-store = { path = "../torii-store" }

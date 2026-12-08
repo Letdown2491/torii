@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 
 use crate::AppState;
 use crate::scope::{Member, Saved, View, matches_nothing};
+use crate::serve::Ticket;
 
 const AUTH_WINDOW_SECS: u64 = 600;
 /// How many keys one connection may authenticate as (NIP-42 allows several).
@@ -24,6 +25,17 @@ const MAX_AUTHED: usize = 16;
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(60);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a connection may stay without signing in as a member. Clients
+/// answer the challenge at once; a socket that never does only holds a
+/// descriptor.
+fn sign_in_deadline() -> Duration {
+    if std::env::var_os("TORII_TEST_SHORT_TIMEOUTS").is_some() {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(120)
+    }
+}
 /// How many EVENTs one connection may have saving at once. Saves from all
 /// connections share disk commits, so a client that publishes without
 /// waiting for each OK gets its events stored in a few commits, not one each.
@@ -70,7 +82,7 @@ fn gate_reason(g: &Gate, verb: &str) -> String {
     }
 }
 
-pub async fn serve(ws: WebSocket, state: Arc<AppState>) {
+pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticket>>) {
     let mut challenge = [0u8; 16];
     getrandom(&mut challenge);
     let mut s = Session {
@@ -94,8 +106,29 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>) {
     // EVENTs being saved off this task, and where their replies come back.
     let (saved_tx, mut saved_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
     let mut saving = 0usize;
+    let deadline = tokio::time::sleep(sign_in_deadline());
+    tokio::pin!(deadline);
+    let mut member = false;
+    let evicted = async {
+        match &ticket {
+            Some(t) => t.evicted().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(evicted);
     loop {
+        if !member && s.members(&state.view).is_ok() {
+            member = true;
+            if let Some(t) = &ticket {
+                t.signed_in();
+            }
+        }
         let out: Vec<Message> = tokio::select! {
+            _ = &mut deadline, if !member => {
+                let _ = tokio::time::timeout(WRITE_WAIT, tx.send(Message::Close(None))).await;
+                return;
+            },
+            _ = &mut evicted => return,
             msg = rx.next() => {
                 heard = Instant::now();
                 let t = match msg {

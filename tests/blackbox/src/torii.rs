@@ -54,6 +54,9 @@ pub struct ToriiConfig {
     pub settings: Vec<String>,
     /// Extra `[relay_info]` lines, such as `contact = "..."`.
     pub relay_info: Vec<String>,
+    /// `TORII_TEST_SHORT_TIMEOUTS`: a 2 s header timeout and a 3 s sign-in
+    /// deadline, for the tests about them.
+    pub short_timeouts: bool,
 }
 
 impl Default for ToriiConfig {
@@ -74,6 +77,7 @@ impl Default for ToriiConfig {
             negentropy_sync: false,
             thread_completion: false,
             comment_backfill: false,
+            short_timeouts: false,
         }
     }
 }
@@ -125,6 +129,11 @@ impl ToriiConfig {
     }
 
     /// Add a top-level config line, as written in config.toml.
+    pub fn short_timeouts(mut self) -> Self {
+        self.short_timeouts = true;
+        self
+    }
+
     pub fn setting(mut self, line: &str) -> Self {
         self.settings.push(line.to_string());
         self
@@ -232,7 +241,11 @@ impl Torii {
             }
         }
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.log_path()).unwrap();
-        let child = Command::new(binary())
+        let mut cmd = Command::new(binary());
+        if self.config.short_timeouts {
+            cmd.env("TORII_TEST_SHORT_TIMEOUTS", "1");
+        }
+        let child = cmd
             .arg("--config")
             .arg(self.config_path())
             .env("TORII_TEST_ALLOW_LOOPBACK_RELAYS", "1")

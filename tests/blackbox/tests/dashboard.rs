@@ -133,16 +133,23 @@ async fn sign_in_refuses_bad_events() {
 
 #[tokio::test]
 async fn sign_in_is_rate_limited() {
-    let t = Torii::start(ToriiConfig::members(&[&Keys::generate()])).await;
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
     let mut d = Dash::new(&t);
     for _ in 0..20 {
         assert_eq!(d.post_login("{}".into()).await.status, 401);
     }
     let r = d.post_login("{}".into()).await;
-    assert_eq!(r.status, 429, "the 21st sign-in attempt in a minute got {}", r.status);
-    // A good event is refused too until the window passes.
-    let good = d.login_event(&Keys::generate());
-    assert_eq!(d.post_login(good).await.status, 429);
+    assert_eq!(r.status, 429, "the 21st failed sign-in in a minute got {}", r.status);
+    // A stranger's well-signed event is refused too until the window passes.
+    let stranger = d.login_event(&Keys::generate());
+    assert_eq!(d.post_login(stranger).await.status, 429);
+    // But a member still gets in: many clients can share one address (every
+    // onion visitor comes from the Tor sidecar's), and one of them mustn't
+    // lock the rest out.
+    let good = d.login_event(&owner);
+    let r = d.post_login(good).await;
+    assert_eq!(r.status, 200, "a member was locked out by others' failures: {}", r.text);
 }
 
 #[tokio::test]

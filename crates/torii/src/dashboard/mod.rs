@@ -10,7 +10,6 @@ mod import;
 mod member;
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1009,15 +1008,12 @@ fn set_env_var(path: &str, key: &str, value: &str) -> std::io::Result<()> {
 
 /// Serve the dashboard on its own address (`[dashboard] listen_addr`).
 pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()> {
+    let gate = app.gate.clone();
     let router = router(app).route("/", axum::routing::get(|| async { index() }));
-    let listener = crate::net::nodelay(tokio::net::TcpListener::bind(&addr).await?);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!(
         "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
     );
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    crate::serve::serve(listener, router, gate, std::future::pending()).await?;
     Ok(())
 }

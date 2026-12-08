@@ -69,16 +69,28 @@ struct Inner {
 pub struct Sessions(Mutex<Inner>);
 
 impl Sessions {
-    /// Rate-limit sign-in attempts per client IP, so an unauthenticated caller
-    /// can't make torii verify signatures without end.
-    fn allow_login(&self, ip: IpAddr) -> bool {
+    /// Has this client address (IPv6 by /64) failed to sign in too often
+    /// lately? Only failures count, so a stranger's junk can't use up a
+    /// member's attempts; and past the limit a sign-in from a member's key
+    /// is still checked (see [`login`]), so one shared address, like the Tor
+    /// sidecar's, can't be locked out by one visitor.
+    fn too_many_failures(&self, ip: IpAddr) -> bool {
         let mut s = self.0.lock().unwrap();
         let now = Instant::now();
         s.login
             .retain(|_, (start, _)| now.duration_since(*start) <= LOGIN_RATE_WINDOW);
-        let w = s.login.entry(ip).or_insert((now, 0));
+        s.login
+            .get(&crate::serve::bucket(ip))
+            .is_some_and(|w| w.1 >= LOGIN_RATE_MAX)
+    }
+
+    fn failed_login(&self, ip: IpAddr) {
+        let mut s = self.0.lock().unwrap();
+        let w = s
+            .login
+            .entry(crate::serve::bucket(ip))
+            .or_insert((Instant::now(), 0));
         w.1 += 1;
-        w.1 <= LOGIN_RATE_MAX
     }
 
     fn create(&self, pk: PublicKey) -> String {
@@ -179,13 +191,23 @@ pub fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
 /// Check a NIP-98 sign-in event for this request: its kind, signature, age,
 /// method, and a `u` tag naming one of torii's addresses and this path,
 /// used once.
-fn verify(d: &Dash, uri: &Uri, body: &[u8]) -> std::result::Result<PublicKey, &'static str> {
+/// Check a sign-in event. With `members_only`, an event from a key that isn't
+/// a member is refused before its signature is checked.
+fn verify(
+    d: &Dash,
+    uri: &Uri,
+    body: &[u8],
+    members_only: bool,
+) -> std::result::Result<PublicKey, &'static str> {
     if body.len() > LOGIN_BODY_MAX {
         return Err("malformed auth event");
     }
     let ev: Event = serde_json::from_slice(body).map_err(|_| "malformed auth event")?;
     if ev.kind != Kind::from(NIP98_KIND) {
         return Err("not a NIP-98 auth event");
+    }
+    if members_only && Role::of(&d.config(), &ev.pubkey) == Role::None {
+        return Err("too many sign-in attempts, wait a minute");
     }
     if ev.verify().is_err() {
         return Err("invalid signature");
@@ -233,18 +255,21 @@ pub async fn login(
     }
     let cfg = d.config();
     let ip = client_ip(peer.ip(), &headers, &cfg.trusted_proxies);
-    if !d.sessions.allow_login(ip) {
-        return text_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many sign-in attempts, wait a minute",
-        );
-    }
-    let pk = match verify(&d, &uri, &body) {
+    let throttled = d.sessions.too_many_failures(ip);
+    let pk = match verify(&d, &uri, &body, throttled) {
         Ok(pk) => pk,
+        Err(e) if throttled => {
+            d.sessions.failed_login(ip);
+            return text_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("sign-in failed: {e}"),
+            );
+        }
         Err(e) => {
-            // One line per refusal, with the address, for fail2ban. Sign-ins
-            // are capped per address above, so this can't flood the log.
+            // One line per refusal, with the address, for fail2ban. Until
+            // the address is throttled; then this would flood the log.
             eprintln!("dashboard: sign-in refused from {ip}: {e}");
+            d.sessions.failed_login(ip);
             return text_error(StatusCode::UNAUTHORIZED, &format!("sign-in failed: {e}"));
         }
     };
@@ -254,6 +279,7 @@ pub async fn login(
             "dashboard: sign-in refused from {ip}: {} is not a member",
             pk.to_hex()
         );
+        d.sessions.failed_login(ip);
         return text_error(
             StatusCode::FORBIDDEN,
             "your key is not a member of this relay",

@@ -1,11 +1,10 @@
-//! A cap on websocket connections per client address, as Go torii's
-//! ConnLimiter. Reads and writes already need NIP-42 AUTH, so on a public
-//! instance the abuse left to an anonymous client is opening many sockets and
-//! never authenticating; this bounds it.
+//! A cap on websocket connections per client behind a trusted proxy, counted
+//! by the address the proxy forwards (IPv6 by /64). Direct clients are
+//! counted by the TCP gate in `serve.rs` instead, which sees their address
+//! before any request.
 //!
-//! Loopback and trusted proxies are never capped: they stand for many real
-//! clients (localhost, Tor, an onion, or a proxy that didn't forward
-//! X-Forwarded-For).
+//! A proxy that didn't forward X-Forwarded-For stands for many clients, and
+//! isn't capped.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -61,13 +60,15 @@ impl ConnLimiter {
     /// and the count are one step, so a burst can't all pass before any of
     /// it is counted.
     pub fn acquire(self: &Arc<Self>, peer: IpAddr, headers: &HeaderMap) -> Option<Slot> {
-        let ip = crate::dashboard::auth::client_ip(peer, headers, &self.trusted);
-        let exempt = self.max == 0
-            || ip.is_loopback()
-            || self
-                .trusted
+        let peer = peer.to_canonical();
+        let trusted = |ip: IpAddr| {
+            self.trusted
                 .iter()
-                .any(|p| crate::dashboard::auth::in_prefix(ip, p));
+                .any(|p| crate::dashboard::auth::in_prefix(ip, p))
+        };
+        let ip = crate::dashboard::auth::client_ip(peer, headers, &self.trusted);
+        let exempt = self.max == 0 || !trusted(peer) || ip.is_loopback() || trusted(ip);
+        let ip = crate::serve::bucket(ip);
         if exempt {
             return Some(Slot {
                 limiter: self.clone(),
