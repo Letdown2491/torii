@@ -116,20 +116,54 @@ pub fn loopback_relays_allowed() -> bool {
     *ALLOWED.get_or_init(|| std::env::var(LOOPBACK_RELAYS_ENV).as_deref() == Ok("1"))
 }
 
-/// Addresses torii must never dial.
+/// Addresses torii must never dial: anything that isn't the public
+/// internet. That includes carrier-grade NAT (100.64.0.0/10, which Tailscale
+/// uses for every node), the reserved, benchmarking and documentation
+/// ranges, multicast, and the IPv6 forms that carry an IPv4 address (NAT64,
+/// 6to4, IPv4-compatible), which are judged by the address inside.
 pub fn is_private_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
+        IpAddr::V4(v4) => private_v4(v4),
         IpAddr::V6(v6) => {
-            let s0 = v6.segments()[0];
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+            };
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (s0 & 0xfe00) == 0xfc00 // unique local
-                || (s0 & 0xffc0) == 0xfe80 // link-local
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local
+                || (s[0] & 0xffc0) == 0xfe80 // link-local
+                || (s[0] & 0xffc0) == 0xfec0 // site-local, deprecated
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo
+                || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // discard
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1) // local-use NAT64
+                // NAT64 well-known prefix, 64:ff9b::/96
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && private_v4(embedded(s[6], s[7])))
+                // 6to4, 2002::/16, with the IPv4 address in bits 16 to 48
+                || (s[0] == 0x2002 && private_v4(embedded(s[1], s[2])))
+                // IPv4-compatible, ::a.b.c.d (deprecated)
+                || (s[..6] == [0; 6] && private_v4(embedded(s[6], s[7])))
         }
     }
+}
+
+fn private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || a == 0 // "this network"
+        || (a == 100 && (b & 0xc0) == 64) // carrier-grade NAT, Tailscale
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // documentation
+        || (a == 198 && (b & 0xfe) == 18) // benchmarking
+        || (a == 198 && b == 51 && c == 100) // documentation
+        || (a == 203 && b == 0 && c == 113) // documentation
+        || a >= 240 // reserved
 }
 
 /// Normalize a relay URL: ws or wss only, lowercase host, no trailing slash.
@@ -286,10 +320,40 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:192.168.1.1",
+            "100.64.0.1",
+            "100.101.102.103",
+            "100.127.255.254",
+            "0.1.2.3",
+            "198.18.0.1",
+            "198.19.255.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "203.0.113.9",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:c0a8:0101::1",
+            "2002:6440:0001::1",
+            "::c0a8:101",
+            "ff02::1",
+            "fec0::1",
+            "2001:db8::1",
+            "2001:0:4136:e378::1",
         ] {
             assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "2606:4700::1111", "::ffff:1.1.1.1"] {
+        for ip in [
+            "8.8.8.8",
+            "2606:4700::1111",
+            "::ffff:1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "198.20.0.1",
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
+        ] {
             assert!(!is_private_ip(ip.parse().unwrap()), "{ip}");
         }
     }
