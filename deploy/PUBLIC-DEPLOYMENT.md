@@ -1,130 +1,99 @@
 # Running a public torii instance
 
-torii is private-first: by default it binds to localhost and is meant to be
-reached over Tailscale or a Tor hidden service. A public instance is **supported,
-but hardened**: you put a TLS reverse proxy in front and keep the control plane
-off the open internet. Exposing torii's relay port directly, with no proxy, is
-not a supported configuration. See [SECURITY.md](../SECURITY.md) for the security
-model.
+torii is private first: by default it listens on localhost only, and you reach it over Tailscale or a Tor onion address. A public instance is supported, as long as a TLS reverse proxy sits in front and the dashboard stays off the open internet. Exposing torii's port directly, with no proxy, is not supported. [SECURITY.md](../SECURITY.md) describes the security model.
 
 ## What changes when you go public
 
-Access control does not change: reads, counts, and writes are all NIP-42
-AUTH-gated to your member allowlist, and the dashboard is NIP-98 + role gated. So
-going public does not expose your data. What changes is that **anonymous
-attackers can now touch the socket**, so the work below is about surviving that
-(TLS, timeouts, real client IPs, connection limits) rather than access control.
+Access doesn't change. Reads, counts and writes still need a member's NIP-42 sign-in, and the dashboard still needs a member's NIP-98 sign-in, so going public doesn't expose anyone's data. What changes is that strangers can now open connections, so the steps below are about coping with that: TLS, timeouts, seeing each client's real address, and limiting connections.
 
 ## Steps
 
-### 1. Bind torii to localhost
+### 1. Listen on localhost only
 
-The reverse proxy should be the only public listener. In `config.toml`:
+The reverse proxy should be the only thing listening publicly. In `config.toml`:
 
 ```toml
 listen_addr = "127.0.0.1:3334"
 ```
 
-Do not also publish `:3334` on a public interface.
+Don't also publish port 3334 on a public interface.
 
-### 2. Front it with a TLS reverse proxy
+### 2. Put a TLS reverse proxy in front
 
-Copy [`deploy/Caddyfile.example`](Caddyfile.example) and set your domain. Caddy
-gives you automatic HTTPS (so `wss://`), a header-read timeout, a request-body
-cap, and transparent websocket proxying. nginx works too (`proxy_pass` with the
-upgrade headers); the Caddyfile comments note the equivalents.
+Copy [`Caddyfile.example`](Caddyfile.example) and set your domain. Caddy gets you automatic HTTPS (so `wss://`), a time limit on reading request headers, a cap on request bodies, and websocket proxying with no extra setup. nginx works too, with `proxy_pass` and the upgrade headers; the Caddyfile's comments note the equivalents.
 
-### 3. Set `service_url` to your public `wss://` URL
+### 3. Set `service_url` to your public `wss://` address
 
 ```toml
 service_url = "wss://relay.example.com"
 ```
 
-This is load-bearing for the dashboard: session cookies only get the `Secure`
-flag, and NIP-98 login binding only matches, when `service_url` is your public
-`wss://`/`https://` origin. If you set `trusted_proxies` (below) but leave
-`service_url` non-`wss://`, torii logs a startup warning, because sign-in over TLS
-will break.
+torii needs this behind a proxy. Clients sign their NIP-42 sign-in for this address, so without it every sign-in is refused and the relay looks empty. The dashboard needs it too: its session cookie is only marked `Secure`, and its NIP-98 sign-in only matches, when `service_url` is your public `wss://` or `https://` address. torii warns at startup if `trusted_proxies` is set but `service_url` isn't `wss://`.
 
-### 4. Trust the proxy's forwarded client IP
+### 4. Trust the proxy's forwarded client address
 
 ```toml
 trusted_proxies = ["127.0.0.1", "::1"]
 ```
 
-Without this, torii ignores `X-Forwarded-For` (so a directly connected client
-cannot spoof its IP), which means per-IP limits behind a proxy would bucket
-everyone under the proxy's address. Set it to the proxy's address so the login
-throttle and connection cap see real clients.
+Without this, torii ignores `X-Forwarded-For`, so a client connecting directly can't fake its address. Behind a proxy, though, every client would then count as the proxy's address. Set this to the proxy's address so the sign-in limit and the connection cap see real clients.
 
-### 5. Optionally cap connections per IP
+### 5. Keep the connection cap on
 
 ```toml
 max_conns_per_ip = 32
 ```
 
-An anonymous flood of never-authenticating sockets is the main abuse vector left.
-`0` disables it. Loopback and trusted-proxy sources are exempt, so localhost and
-Tor deployments are never throttled.
+A flood of connections that never sign in is the main abuse left. The cap is on by default at 32 connections per address (if this is unset or 0); a negative value turns it off. Localhost and your trusted proxies are exempt, so local and Tor setups are never limited.
 
 ### 6. Keep the dashboard private
 
-The strongest option is to not expose the control plane at all:
+The safest choice is not to expose the dashboard at all:
 
 ```toml
 [dashboard]
-  listen_addr = "127.0.0.1:3335"
+listen_addr = "127.0.0.1:3335"
 ```
 
-The dashboard then binds to its own address (reach it over SSH port-forward or
-Tailscale) while the relay stays public. `/healthz` remains on the relay port for
-monitoring. Alternatively, restrict `/api/*` to your admin IPs at the proxy (see
-the commented block in the Caddyfile), though the separate listener is cleaner.
+The dashboard then listens on its own private address, which you reach over an SSH tunnel or Tailscale, while the relay stays public. `/healthz` stays on the relay's port for monitoring. Alternatively, restrict `/api/*` to your own addresses at the proxy (see the commented block in the Caddyfile), but a separate listener is cleaner.
 
 ### 7. Firewall
 
-Allow only `443` (and `80` for the ACME challenge). Block direct access to
-`3334` and to the dashboard's `listen_addr` from anything but your admin path.
+Allow only port 443, plus 80 for the certificate challenge. Block direct access to 3334 and to the dashboard's address from anywhere but your own admin path.
 
-### 8. Raise the file-descriptor limit
+### 8. Raise the open-file limit
 
-A connection flood can exhaust file descriptors before torii's own caps bite.
-For the systemd unit:
+A flood of connections can run out of file descriptors before torii's own limits kick in. For the systemd unit:
 
 ```ini
 [Service]
 LimitNOFILE=65536
 ```
 
-### 9. Watch the auth-failure logs
+### 9. Ban repeat offenders
 
-torii logs sign-in failures and rejected connections. Point fail2ban (or your
-equivalent) at them to ban repeat offenders at the firewall.
+torii logs each refused dashboard sign-in, as `dashboard: sign-in refused from <address>`, and each connection refused by the per-address cap, as `conn: rejecting connections from <address>`. Point fail2ban, or something like it, at those lines to block repeat offenders at the firewall.
 
-### 10. Monitor
+### 10. Monitor it
 
-`/healthz` on the relay port returns `{"status":"ok"}` for container and uptime
-checks. Watch connection counts and error rates so a flood or a wedged relay is
-visible.
+`/healthz` on the relay's port answers `{"status":"ok"}`, for container and uptime checks. Watch connection counts and error rates, so a flood or a stuck relay shows up.
 
-## Minimal public `config.toml`
+## A minimal public `config.toml`
 
 ```toml
-listen_addr    = "127.0.0.1:3334"
-service_url    = "wss://relay.example.com"
+listen_addr = "127.0.0.1:3334"
+service_url = "wss://relay.example.com"
 trusted_proxies = ["127.0.0.1", "::1"]
 max_conns_per_ip = 32
 
 [dashboard]
-  listen_addr = "127.0.0.1:3335"
+listen_addr = "127.0.0.1:3335"
 ```
 
-## Verify before you open the firewall
+## Check before you open the firewall
 
-- `curl -s https://relay.example.com/healthz` returns `{"status":"ok"}`.
-- The startup log shows **no** `service_url` warning.
-- A NIP-11 fetch works: `curl -s -H 'Accept: application/nostr+json' https://relay.example.com/ | jq`.
-- Sign in to the dashboard over its private address and confirm the session
-  sticks (a working `Secure` cookie + NIP-98 binding).
-- From another host, confirm `:3334` and the dashboard port are **not** reachable;
-  only `443` is.
+- `curl -s https://relay.example.com/healthz` answers `{"status":"ok"}`.
+- torii's startup log has no `service_url` warning.
+- The relay information document loads: `curl -s -H 'Accept: application/nostr+json' https://relay.example.com/ | jq`.
+- Signing in to the dashboard over its private address works, and you stay signed in.
+- From another machine, ports 3334 and the dashboard's port can't be reached; only 443 can.

@@ -25,7 +25,7 @@ CI runs the whole suite on every push and pull request.
 ## What a binary must do to be tested
 
 - Start as `$TORII_BIN --config <path>`, reading the TOML format of `config.example.toml`.
-- Answer `GET /healthz` with 200 once it is ready.
+- Answer `GET /healthz` with 200 and `{"status": "ok"}` once it is ready. While a binary is still getting ready (moving a 0.38 store, say) it may answer anything else, and the harness keeps waiting.
 - Shut down cleanly on SIGTERM and keep its data dir for the next start.
 - With `TORII_TEST_ALLOW_LOOPBACK_RELAYS=1`, dial relays on literal loopback IPs. torii's SSRF guard blocks them otherwise, and the suite's fake upstream relays live on `127.0.0.2` (nostr libraries drop `localhost` and `127.0.0.1` relay URLs from outbox routing). Hostnames and other private ranges stay blocked.
 

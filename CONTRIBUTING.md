@@ -1,57 +1,51 @@
 # Contributing to torii
 
-Thanks for your interest. torii is a small, deliberately thin codebase, a private
-outbox-model nostr relay. Contributions are welcome; this doc covers how to build,
-test, and propose changes.
+Thanks for your interest. torii is a small, deliberately plain codebase, and contributions are welcome. This covers how to build and test it, and how to send a change.
 
-## Prerequisites
+## What you need
 
-- **Rust** (stable) and a C compiler, for LMDB and the TLS library.
-- Optionally **Docker** + Docker Compose for the containerized run (with a Tor
-  sidecar).
+- Rust (stable) and a C compiler, for LMDB and the TLS library.
+- Node 22 or later, for the dashboard signer's tests.
+- Optionally Docker, or Podman, to run torii with its Tor sidecar, or to run the test suite in a container without installing the rest.
 
-## Build & test
+## Build and test
 
 ```sh
 cargo fmt --all --check
+cargo fmt --manifest-path tests/blackbox/Cargo.toml --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 cargo build --release -p torii
+TORII_BIN=$PWD/target/release/torii cargo test --manifest-path tests/blackbox/Cargo.toml
 ```
 
-The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. It is where most of torii's behaviour is tested, and CI runs all of it, so a change in behaviour should come with a test there. See [its README](tests/blackbox/README.md) for how to run it, including in a container.
+The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. Most of torii's behaviour is tested there, and CI runs all of it, so a change in behaviour should come with a test there. [Its README](tests/blackbox/README.md) explains how to run it, including in a container with `tests/blackbox/run.sh`.
 
-Run locally from source:
+The suite's crate has its own `rustfmt.toml`, with wider lines than the rest, so format it with its own command as above.
+
+To run torii from source:
 
 ```sh
-cp config.example.toml config.toml   # then edit: add your npub as a member
+cp config.example.toml config.toml   # then add your npub under [[members]]
 cargo run --release -p torii -- -config config.toml
 ```
 
-The dashboard is served at `http://127.0.0.1:3334/`; nostr clients get NIP-11 +
-websockets at the same URL.
+The dashboard is at `http://127.0.0.1:3334/`, and nostr clients reach the relay at the same address.
 
 ## Guidelines
 
-- **Keep it thin and boring.** torii favors simple, durable mechanisms over
-  cleverness, and reuses the existing engine machinery rather than adding parallel
-  systems. New dependencies should earn their place.
-- **Match the surrounding code.** Follow the existing naming, error-handling,
-  logging (`subsystem:` prefixes), and doc-comment conventions.
-- **Respect the core invariants** (see [SECURITY.md](SECURITY.md)): NIP-42 access
-  gating, per-member isolation, blind DM transport, and the private (unadvertised)
-  posture. Changes that touch these should say how they preserve them.
-- **Tests.** Add tests for isolation/security-sensitive logic and for anything with
-  non-obvious behavior. Keep CI green: formatting, Clippy, unit tests and the black-box suite.
-- **Commits.** Write a clear message explaining the *why*, not just the *what*.
+- **Keep it plain.** torii prefers simple, durable mechanisms to clever ones, and extends what's there rather than adding a parallel system. A new dependency should earn its place.
+- **Match the code around you:** its naming, error handling, log lines (prefixed with the subsystem, such as `ingest:`) and doc comments.
+- **Keep the core promises** that [SECURITY.md](SECURITY.md) lists: NIP-42 gating, members kept apart, DMs carried blind, and torii never announcing itself. A change that touches one should say how it keeps it.
+- **Test what matters.** Add tests for anything to do with access, isolation or abuse, and for anything that behaves in a way you wouldn't guess. Keep CI green.
+- **Write commit messages that explain why,** not only what changed.
 
-## Proposing changes
+## Sending a change
 
-For anything beyond a small fix, open an issue first to discuss the approach.
-Security issues should **not** be filed as public issues, see
-[SECURITY.md](SECURITY.md).
+For anything bigger than a small fix, open an issue first so we can agree on the approach. Don't file security problems as public issues: see [SECURITY.md](SECURITY.md).
+
+Add a line to the next release in [CHANGELOG.md](CHANGELOG.md) for anything a user or operator would notice.
 
 ## Versioning
 
-torii uses semver: MINOR for a new capability/zone, PATCH for fixes and polish.
-`1.0.0` is reserved for a complete, stable personal relay.
+torii follows semver: a minor version for new capabilities, a patch version for fixes and polish. 1.0.0 is kept for when torii is a complete, stable personal relay.

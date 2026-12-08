@@ -1,59 +1,34 @@
-# Security Policy
+# Security policy
 
-torii is **experimental software** (0.x). It's designed to be run privately (bound
-to localhost and reached over Tailscale or a Tor hidden service, gated to a trusted
-allowlist via NIP-42 AUTH) and is **not** hardened to be exposed on the open
-internet. Please deploy it accordingly.
+torii is beta software (0.x). It's designed to run privately: bound to localhost, reached over Tailscale or a Tor onion address, and open only to its members through NIP-42 sign-in. A public instance is supported behind a TLS reverse proxy, as [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md) describes. Exposing torii's port directly to the internet, with no proxy, is not.
 
 ## Reporting a vulnerability
 
-Please report suspected vulnerabilities **privately**; do not open a public issue.
+Please report vulnerabilities privately, not as a public issue. Use GitHub's private reporting: **Security**, then **Report a vulnerability**, on this repository. Include:
 
-Use GitHub's private reporting: **Security → Report a vulnerability** on this
-repository (Security Advisories). Include:
+- what the problem is and what it lets someone do;
+- how to reproduce it, with a proof of concept if you have one;
+- the version or commit, and how you run torii (Docker or from source, Tor on or off).
 
-- a description of the issue and its impact,
-- steps to reproduce (a proof-of-concept if you have one),
-- affected version/commit and your deployment (Docker / source, Tor on/off).
+You can expect a first reply within a few days. torii is a small project run on a best-effort basis, so there's no formal response time, but security reports come first.
 
-You can expect an initial acknowledgement within a few days. As a small,
-best-effort project there is no formal SLA, but security reports are prioritized.
+## What's in scope
 
-## Scope
+torii's security rests on a few promises. Anything that breaks one is in scope:
 
-torii's security model rests on a few properties; issues that break these are
-in scope:
-
-- **Access control**: all reads/writes are gated by NIP-42 AUTH to the configured
-  member allowlist. Unauthenticated access to events, counts, or metadata is a bug.
-- **Per-member isolation**: each member is an isolated tenant; one member reading
-  another's feed, inbox, archive, or DMs is a bug.
-- **Blind DM transport**: torii never decrypts NIP-17 DMs and never stores a gift
-  wrap addressed to a non-member. Any path that violates this is a bug.
-- **Keyless**: torii never holds or receives a member's private key. Private
-  (encrypted) NIP-51 list entries are decrypted by the member's own signer in the
-  dashboard; torii receives only the resulting reference tags. A path that needs a
-  member's key to function is a bug.
-- **Private posture**: torii never advertises itself and must not appear in a
-  member's published relay lists.
-- **SSRF / resource abuse**: a member-supplied relay list should not be able to
-  aim torii's outbound connections at internal hosts, nor turn it into a spam
-  amplifier.
+- **Members only.** Every read, write and count needs NIP-42 sign-in by a member. Anyone else getting at events, counts or metadata is a bug.
+- **Members kept apart.** One member reading another's feed, notifications, archive, DMs, app data or drafts is a bug.
+- **DMs carried blind.** torii never decrypts NIP-17 DMs, serves each gift wrap only to its recipient, and never stores one addressed to someone who isn't a member. Any way around that is a bug.
+- **No keys.** torii never holds or receives a member's private key. Private NIP-51 list entries are decrypted by the member's own signer in the dashboard, and torii only receives the resulting references. Anything that needs a member's key to work is a bug.
+- **Never announced.** torii never advertises itself, and must never appear in a member's published relay lists.
+- **No outbound abuse.** A relay list a member publishes must not be able to point torii's outbound connections at internal hosts, or turn torii into a spam amplifier.
 
 ## Public instances
 
-A public deployment is supported, but hardened: put a TLS reverse proxy in front
-(see `deploy/Caddyfile.example`), set `trusted_proxies` so per-IP limits see real
-clients, optionally cap connections with `max_conns_per_ip`, and keep the control
-plane private by binding it to its own address with `dashboard.listen_addr`
-(reached over SSH/Tailscale). Exposing the relay port directly, with no proxy, is
-still not a supported configuration.
+Put a TLS reverse proxy in front (`deploy/Caddyfile.example` is a starting point), set `trusted_proxies` so per-address limits see real clients, keep `max_conns_per_ip` on, and keep the dashboard off the public address with `[dashboard] listen_addr`, reached over SSH or Tailscale. The deployment guide goes through each step.
 
 ## Out of scope
 
-- Exposing torii's relay port directly on the public internet with no reverse
-  proxy (unsupported deployment).
-- Attacks that require a **trusted member's** cooperation beyond the isolation and
-  anti-abuse guarantees above; members are, by definition, trusted.
-- Vulnerabilities in upstream dependencies (report those upstream), though we're
-  glad to hear about them.
+- Running torii's port directly on the internet with no reverse proxy.
+- Attacks that need a member's cooperation, beyond the isolation and abuse promises above. Members are trusted by definition.
+- Vulnerabilities in dependencies: please report those upstream, though we're glad to hear about them too.

@@ -1,92 +1,53 @@
 # torii
 
-A private, outbox-model nostr relay for you and a trusted group. Point your
-client at **one** relay and torii runs both directions of the outbox model on
-your behalf:
+torii is a private nostr relay for you and people you trust. Point your client at it as your only relay, and torii does the outbox model's legwork for you: it gathers your follows' notes from wherever they publish, sends your notes to your own relays and to the people you reply to, and collects what's addressed to you. It never holds your key.
 
-- **Feed in**: ingests everyone you follow (from their NIP-65 write relays) into
-  a local store: one complete, fresh, deduplicated feed, no per-follow fan-out.
-- **Notes out**: re-publishes your signed events to your own write relays and
-  routes replies/mentions to the tagged recipients' read relays. Keyless: torii
-  never holds your key.
-- **Inbox**: collects the replies and mentions addressed to you from your read
-  relays, privately.
-- **Archive**: keeps your own events indefinitely (import your history; nothing
-  of yours is auto-pruned) while everyone else's stays age-bounded.
+## What it does
 
-Each member is an isolated tenant; nobody sees another's feed, inbox, or archive.
-Not a public relay: reads and writes are gated to a trusted set of npubs via
-NIP-42 AUTH, and torii never advertises itself or appears in your public relay list.
+- **Your feed in one place.** torii reads everyone you follow from the relays they publish to (their NIP-65 write relays) and keeps a local copy, so your client gets one complete, deduplicated feed from a single connection.
+- **Your notes go where they belong.** When you publish, torii passes your signed event on to your own write relays, and sends replies and mentions to the read relays of the people they tag.
+- **Notifications from your circle.** torii collects the replies, comments, mentions, reposts, reactions and zaps addressed to you from your read relays. It holds back the ones from accounts outside your web of trust (the people you follow and the people they follow), except direct replies to your own notes, and you can review what it held back.
+- **Private messages.** torii collects your NIP-17 DMs from your DM relays and delivers the ones you send to your recipients' DM relays. It can't read them, and it serves each one only to the person it's addressed to.
+- **Your archive.** Your own events stay until you delete them, while everyone else's age out on a schedule you choose. You can pull in your history from your relays, and export everything as JSONL.
+- **Several people, kept apart.** Each member sees only their own feed, notifications, archive and DMs.
+- **Private by design.** Reading and writing need a member's NIP-42 sign-in. torii never announces itself or appears in anyone's public relay list.
 
-> ⚠️ **Status: beta (0.x).** torii is in daily use and has been through security,
-> resilience, and performance audits, but it is still pre-1.0: expect occasional
-> rough edges and breaking changes. It is designed to run
-> **privately** (bound to localhost and reached over Tailscale or a Tor hidden
-> service). A public instance is supported but hardened, behind a TLS reverse
-> proxy (see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md));
-> exposing the relay port directly with no proxy is not. See [SECURITY.md](SECURITY.md).
+torii is in beta (0.x). It's in daily use and has been through security, resilience and performance reviews, but expect rough edges and the occasional breaking change. It's meant to run privately, on your own machine or server, reached over Tailscale or a Tor onion address. A public instance is supported behind a TLS reverse proxy: see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md) and [SECURITY.md](SECURITY.md).
 
-## Stack
+## Run it with Docker
 
-- **Rust**: [axum](https://github.com/tokio-rs/axum) for HTTP and websockets, [`nostr`](https://crates.io/crates/nostr) for events and signatures, [`negentropy`](https://crates.io/crates/negentropy) for NIP-77
-- **LMDB** event store (`crates/torii-store`, through [heed](https://crates.io/crates/heed))
-- A black-box test suite (`tests/blackbox`) that drives the binary only as clients and relays do
-- Thin, dependency-light; server-rendered dashboard (no npm)
-
-torii was written in Go up to 0.38. From 0.39 it is a Rust program that keeps the same config, dashboard, state files and behaviour. See [Upgrading from 0.38](#upgrading-from-038).
-
-## Run with Docker (recommended)
-
-Brings up torii plus a Tor sidecar that provides both an outbound SOCKS5 proxy
-and an inbound `.onion` hidden service, no manual Tor setup.
+The compose file starts torii with a Tor sidecar. The sidecar gives torii an onion address and carries all its connections to other relays over Tor, with no Tor setup on your side.
 
 ```sh
-# create your config + env from the templates, then add your npub as a member:
-cp config.docker.toml.example config.docker.toml   # then edit: add your npub
-cp .env.example .env                                # optional: UID/GID, bind addr
-
+cp config.docker.toml.example config.docker.toml   # then add your npub under [[members]]
+cp .env.example .env                                # optional: your UID and GID, and where to publish the port
+docker network create nostr-shared                  # once; see below
 docker compose up -d --build
-
-# your relay's onion address (reachable over Tor):
-docker compose exec tor cat /var/lib/tor/torii/hostname
-
-# dashboard (localhost): http://127.0.0.1:3334/
 ```
 
-(`config.docker.toml` and `.env` are gitignored, they're your live, editable
-config; the `.example` files are the checked-in templates.)
+The dashboard is then at `http://127.0.0.1:3334/`, and so is the relay for clients on the same machine. The dashboard's Overview shows your onion address once Tor has published it; give it to the people you trust, or add it to clients on other devices. To reach torii over your LAN or Tailscale instead, set `TORII_BIND` in `.env`.
 
-The dashboard and local clients reach it on `127.0.0.1:3334`; anyone you trust
-reaches it over the `.onion`. Add its URL to your client (e.g. Satori), it's a
-plain nostr relay.
+`config.docker.toml` and `.env` are yours to edit, and git ignores them. The dashboard's Settings write to `config.docker.toml` too.
 
-## Run from source
+`nostr-shared` is a Docker network for other containers on the same host, such as a nostr client, to reach torii at `ws://torii:3334` without publishing it anywhere. Create it once even if you don't use it, or remove it from `docker-compose.yml`.
+
+## Run it from source
+
+Building needs Rust (stable) and a C compiler, for LMDB and the TLS library.
 
 ```sh
 cargo build --release -p torii
-cp config.example.toml config.toml   # then edit (add your npub as a member)
+cp config.example.toml config.toml   # then add your npub under [[members]]
 ./target/release/torii -config config.toml
 ```
 
-Building needs a Rust toolchain and a C compiler (LMDB and the TLS library are C).
-
-Then open the dashboard at `http://127.0.0.1:3334/` in a browser and sign in with
-your nostr extension (NIP-07) or a remote signer (NIP-46) to configure and monitor the relay, and point your
-nostr client (e.g. Satori) at the same URL. If you leave `owner` blank, the first
-member to sign in becomes owner.
-
-Check the NIP-11 document:
+Open `http://127.0.0.1:3334/` to reach the dashboard, and point your nostr client at `ws://127.0.0.1:3334`. To check that it's serving:
 
 ```sh
 curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 ```
 
-A bare-metal systemd unit is in `deploy/torii.service`. To run torii on a public
-address, follow [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md) (TLS
-proxy, private dashboard, per-IP limits). A future
-[Start9](https://start9.com) package fits naturally: StartOS provides Tor per
-service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
-`/healthz`), so the packaging is mostly a manifest.
+`deploy/torii.service` is a systemd unit for running it as a service.
 
 ## Upgrading from 0.38
 
@@ -98,96 +59,62 @@ The move needs about as much free disk as the old store takes. If there isn't en
 
 Once it's done, the owner's dashboard says how many events moved, and offers to delete the old store. You can also delete `data_dir/events` yourself. Members don't see any of this.
 
-## Dashboard
+## The dashboard
 
-Served at the relay URL in a browser (`http://127.0.0.1:3334/`); nostr clients
-get NIP-11 + websockets there, browsers get the dashboard. Sign in with your
-nostr key, through a NIP-07 browser extension or a NIP-46 remote signer: paste a `bunker://` URI, or scan the page's QR code with a phone signer such as Amber. Your key never reaches torii. The owner sees everything; other members get a view scoped to
-only their own data.
+Open torii's address in a browser to get the dashboard; nostr clients get the relay at the same address. Sign in with a browser extension (NIP-07) or a remote signer (NIP-46): paste a `bunker://` URI, or scan the page's QR code with a phone signer such as Amber. Your key never reaches torii.
 
-- **Overview**: relay identity, addresses, and at-a-glance stats (yours, or the
-  relay aggregate for the owner).
-- **Notifications**: replies, mentions, reactions and zaps collected for you
-  (searchable, paged), filtered to your web of trust; remove items you don't want,
-  or toggle the filter to see everything.
-- **Archive**: your event archive (searchable, paged) with per-event delivery
-  status. Import your history here, and delete your own events (signed NIP-09,
-  propagated to your write relays).
-- **Sources** *(owner)*: the source-relay fleet, kind breakdown, and manual
-  controls (backfill / reconcile / re-resolve / prune).
-- **WoT**: your web of trust, in three tabs. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists the accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, with an allow/block list.
-- **Settings** *(owner, in the account menu)*: NIP-65 relay list, aggregation
-  config, retention, Tor, and network access; most changes apply live (hot-reload).
+Every member gets:
+
+- **Overview:** the relay's addresses and your own numbers. Hover over a number to see what it counts.
+- **Notifications:** what torii collected for you, searchable and paged. Remove what you don't want, or switch the web-of-trust filter off to see everything.
+- **Archive:** your own events, with whether each reached your relays. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
+- **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
+- **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in.
+
+The owner also gets:
+
+- **Sources:** every relay torii reads from and how much each delivers, what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now.
+- **Settings** (in the account menu): your relay lists (NIP-65 and NIP-17), which kinds torii gathers, retention, network access, and the switches for the web-of-trust filter, thread completion and the rest. Most changes apply straight away.
+
+The owner is the key set as `owner` under `[dashboard]` in the config, or the first member listed if that's empty.
 
 ## Using torii with a client
 
-torii is not a general public relay, and it behaves differently from one on
-purpose. Point a normal nostr client at it, but know what to expect:
+torii isn't a general public relay, and on purpose it behaves differently from one:
 
-- **Use it as your primary (ideally only) relay.** torii serves a curated mirror
-  of your world: your own events, your follows' events, and your inbox. Added as
-  one relay among many, its scoped results merge confusingly with other relays'
-  full results. It never lists itself in your NIP-65, so it stays your private
-  back-end.
-- **Your client must speak NIP-42.** All reads require auth; a client that can't
-  authenticate sees an empty relay (Damus, Amethyst, Primal, nostrudel, Coracle
-  all handle it automatically).
-- **A "global" / "explore" feed will be empty**, and a stranger's profile you
-  don't follow won't resolve. That's the design: torii mirrors your follow graph
-  and inbox, not the whole network. Fetching a specific note or profile by id
-  still works.
-- **Notifications are filtered to your web of trust** (people you follow plus
-  their follows). A mention, reaction, or zap from a brand-new account outside that
-  graph is held back; review and rescue it from the WoT tab in the dashboard, or
-  toggle the filter off in Settings if you'd rather see everything. One exception:
-  a **direct reply to one of your own notes always comes through**, even from
-  outside your web of trust, so an answer to something you posted is never silently
-  dropped. An account you have explicitly blocked stays blocked regardless.
-- **Engagement (reactions, zaps) reflects your circle.** torii aggregates your
-  follows' reactions and zaps, so like/zap counts show your network's engagement,
-  not the whole network's.
+- **Use it as your only relay, or at least your main one.** torii serves a curated mirror of your world: your events, your follows' events and your notifications. Added as one relay among many, its scoped results mix confusingly with other relays' full ones. It never appears in your NIP-65 relay list, so it stays your private back end.
+- **Your client must support NIP-42.** Every read needs a member's sign-in, so a client that can't authenticate sees an empty relay. Most current clients sign in automatically.
+- **A global or explore feed will be empty**, and the profile of a stranger you don't follow won't load. torii mirrors your follow graph and your notifications, not the whole network. A note torii already holds can still be fetched by its id.
+- **Notifications are filtered to your web of trust.** A mention, reaction or zap from an account outside it is held back; review it on the WoT tab, or switch the filter off in Settings. A direct reply to one of your notes always comes through, and an account you've blocked stays blocked.
+- **Reaction and zap counts reflect your circle**, since torii gathers your follows' reactions and zaps, not everyone's.
 
-## NIP compliance
+## Supported NIPs
 
-torii is a *relay*, so it speaks the relay wire protocol strictly and stores
-everything else type-agnostically.
+torii speaks the relay protocol strictly and stores every kind of event as it is.
 
-- **Serve to spec:** NIP-01 (incl. replaceable/addressable keep-newest, and empty filter lists matching nothing), NIP-11 (with CORS), NIP-42 (auth, challenged on connect, several keys per connection), NIP-09 (author-only deletes), NIP-40 (expiration), NIP-45 (count), NIP-67 (`finish` on EOSE when nothing was left out), NIP-70 (protected), NIP-77 (negentropy).
-- **Private by kind:** DMs (NIP-17/59 gift wraps, including ephemeral kind 21059) go only to their recipient, and app data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) only to their author, even to a member who has the event's id.
-- **Consume for routing/discovery (not served/advertised):** NIP-65 (relay lists), NIP-02 (follows).
-- **Admin:** NIP-86 management API (owner-only HTTP control plane).
-- **Store type-agnostically:** every content kind (notes, comments, articles,
-  pictures, videos, highlights, wiki, calendar, code, lists, zaps, …).
-- **Deliberately not:** announcing via NIP-66; public/open writes.
+- **Served to spec:** NIP-01 (including replaceable and addressable events, and empty filter lists matching nothing), NIP-09 (deletions, by the author only), NIP-11 (with CORS), NIP-40 (expiration), NIP-42 (sign-in, challenged on connect, with several keys on one connection), NIP-45 (counts), NIP-67 (a `finish` hint on EOSE when nothing was left out), NIP-70 (protected events) and NIP-77 (negentropy).
+- **Private by kind:** DMs (NIP-17 and NIP-59 gift wraps, including ephemeral ones, kind 21059) go only to their recipient. App data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) go only to their author, even to a member who has the event's id.
+- **Used for routing:** NIP-65 relay lists, NIP-02 follow lists and NIP-17 DM relay lists.
+- **Management:** the NIP-86 API, for the owner only, signed with NIP-98.
+- **Dashboard sign-in:** NIP-07 and NIP-46, signed with NIP-98.
+- **Deliberately not:** announcing itself through NIP-66, or open writes.
 
-Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`.
+NIP-11 advertises `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`.
 
-## Build plan
+## Building and testing
 
-| Phase | Delivers |
-|------:|----------|
-| **0** | Scaffold, config, khatru + LMDB serving NIP-11 · **done ✓** |
-| **1** | NIP-42 AUTH + trusted-group allowlist · **done ✓** |
-| **2** | Follow-graph resolver + relay-grouped live ingestion + replace-aware dedup · **done ✓** |
-| **3** | Backfill (until-cursor) + kind-tiered retention/GC · **done ✓** |
-| **4** | Relay profiler + seen-relays + operational dashboard · **done ✓** |
-| **5** | Negentropy (NIP-77): serve to clients + gap-fill from sources · **done ✓** |
-| **6** | Docker + Tor sidecar (in/out) + write-mirror + healthz/ops · **done ✓** |
-| **7** | Dashboard redesign + live data/sparkline + controls + settings · **done ✓** |
-| **7b** | NIP-86 management API + settings hot-reload · **done ✓** |
-| **8** | Outbox proxy, re-publish your signed notes to your NIP-65 write relays + route replies to the recipients' inbox relays · **done ✓** |
-| **9** | Inbox aggregation, collect your mentions from your read relays (private, backfilled) · **done ✓** |
-| **10** | Per-member read isolation, each member an isolated tenant (feed / inbox / archive) · **done ✓** |
-| **11** | Personal archive, member events kept indefinitely + on-demand history import · **done ✓** |
-| **12** | Delete, signed NIP-09 for your own events + local inbox remove · **done ✓** |
-| **13** | NIP-17/59 encrypted DM zone, blind transport (collect + route gift wraps), kind:10050 management, DM history import · **done ✓** |
-| **14** | Web-of-Trust inbox filter (degree≤2), on by default, with a WoT dashboard tab (filtered-account review, allow/block, circle follow suggestions) · **done ✓** |
-| **15** | Rewrite in Rust, checked against the Go build by a shared black-box suite · **done ✓** |
-|  | *(deferred)* NIP-50 full-text search; NIP-66 source discovery |
+torii is written in Rust: [axum](https://github.com/tokio-rs/axum) for HTTP and websockets, [nostr](https://crates.io/crates/nostr) for events and signatures, and LMDB (through [heed](https://crates.io/crates/heed)) for the event store. The dashboard is plain HTML, CSS and JavaScript served by torii itself, with no build step. torii was written in Go up to 0.38.
 
-## Contributing & license
+- `crates/torii`: the relay, ingest, the outbox, retention and the dashboard.
+- `crates/torii-store`: the event store and its indexes, and the reader for 0.38's store.
+- `tests/blackbox`: the test suite, which starts the built binary and talks to it only as clients and relays do. See [its README](tests/blackbox/README.md).
+- `deploy/`: the systemd unit, a Caddy config and the guide for public instances.
+- `tor/`: the Tor sidecar's image.
 
-Contributions welcome, see [CONTRIBUTING.md](CONTRIBUTING.md) for build/test/PR
-guidance, and [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and sending changes, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each release, including the next one.
 
-Licensed under the [MIT License](LICENSE).
+## Security and license
+
+Please report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
+torii is MIT licensed; see [LICENSE](LICENSE).

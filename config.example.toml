@@ -8,15 +8,13 @@ listen_addr = "127.0.0.1:3334"
 # Where the LMDB event store is written.
 data_dir = "./data"
 
-# The exact ws:// or wss:// URL clients connect to. torii uses it to build NIP-42
-# AUTH challenges, and the URL a client SIGNS must match what torii computes, or
-# every AUTH is rejected -- and since reads are AUTH-gated, the relay then looks
-# empty even though it's running. Leave empty ONLY for a localhost or Tailscale
-# setup, where torii derives the right URL from the request. Set it when a
-# TLS-terminating proxy fronts the relay, or for a Tor hidden service (the bind is
-# non-loopback and URL derivation is fragile there):
-#   service_url = "wss://relay.yourdomain"   # behind a TLS proxy
-#   service_url = "ws://<hash>.onion"        # Tor hidden service (self-authenticating)
+# The public URL clients connect to, when a TLS proxy fronts torii. Clients sign
+# their NIP-42 AUTH for the URL they used, and torii checks it against this. Left
+# empty, torii takes the URL from each request, which is right whenever clients
+# reach torii directly: on localhost, your LAN, Tailscale or a Tor onion address.
+# Behind a TLS proxy it isn't, so every AUTH would be refused and the relay would
+# look empty. Setting it also makes the dashboard's session cookie Secure.
+#   service_url = "wss://relay.yourdomain"
 service_url = ""
 
 # Reverse proxies whose X-Forwarded-For torii should trust for the real client
@@ -127,7 +125,7 @@ backfill_page_size = 200
 backfill_max_pages = 20
 # NIP-77 negentropy: efficiently gap-fill from capable (strfry) source relays by
 # set reconciliation instead of re-fetching. Non-capable relays fall back to the
-# REQ backfill above. Runs on startup and every reconcile_hours.
+# REQ backfill above. Runs shortly after startup, then every reconcile_hours.
 negentropy_sync = true
 reconcile_hours = 3
 # Split a relay's author batch into sub-queries of at most this many authors, so a
@@ -155,12 +153,12 @@ max_authors_per_req = 50
 # avoid_dead_relays = false
 
 [dashboard]
-# The operational dashboard is served at http://<listen_addr>/ in a browser
-# (nostr clients still get NIP-11 / websockets at the same URL). It's localhost-
-# only by default via listen_addr. Access is gated by nostr sign-in (NIP-07):
-# the owner gets full control, other members are read-only, non-members are
-# rejected. Leave owner blank to let the first member become owner, or set it to
-# pin/transfer ownership (npub or 64-char hex).
+# The dashboard is served at http://<listen_addr>/ in a browser (nostr clients
+# still get NIP-11 and websockets at the same URL). Members sign in with a NIP-07
+# extension or a NIP-46 remote signer. The owner gets Sources and Settings; other
+# members see and manage only their own data; anyone else is refused. Leave owner
+# blank to make the first member listed above the owner, or set it (npub or hex)
+# to choose or transfer ownership.
 # owner = "npub1..."
 # On a public instance, bind the dashboard to its own private address so the
 # relay is public but the login/settings control plane is not. Reach it over
