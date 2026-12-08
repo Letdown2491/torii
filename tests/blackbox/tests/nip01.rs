@@ -215,3 +215,25 @@ async fn an_oversized_message_closes_the_connection() {
     let mut c = t.authed(&a).await;
     c.publish_ok(&event(&a, 1, "small enough", &[])).await;
 }
+
+/// NIP-01: a REQ with an id already in use replaces that subscription, even
+/// when the new one has nothing live (a by-id lookup).
+#[tokio::test]
+async fn a_reused_subscription_id_replaces_the_old_filters() {
+    let (t, a) = one_member().await;
+    let mut c = t.authed(&a).await;
+    c.send(json!(["REQ", "s1", {"kinds": [1]}])).await.unwrap();
+    c.wait_for(Duration::from_secs(5), |v| v[0] == "EOSE" && v[1] == "s1").await.unwrap();
+    let held = event(&a, 1, "held", &[]);
+    c.publish_ok(&held).await;
+    assert!(c.live_has("s1", &held.id.to_hex(), Duration::from_secs(5)).await, "the first REQ wasn't live");
+
+    c.send(json!(["REQ", "s1", {"ids": [held.id.to_hex()]}])).await.unwrap();
+    c.wait_for(Duration::from_secs(5), |v| v[0] == "EOSE" && v[1] == "s1").await.unwrap();
+    let later = event(&a, 1, "later", &[]);
+    c.publish_ok(&later).await;
+    assert!(
+        !c.live_has("s1", &later.id.to_hex(), Duration::from_secs(1)).await,
+        "the replaced subscription's kind-1 filter still delivered"
+    );
+}

@@ -180,7 +180,21 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                     .into_iter()
                     .map(|m| Message::text(m.to_string()))
                     .collect(),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // Fell so far behind that live events were dropped: say so
+                // on every live subscription, so clients re-request with
+                // `since` rather than believe their feed is complete.
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    lagged(n);
+                    std::mem::take(&mut s.subs)
+                        .into_keys()
+                        .map(|sub| {
+                            Message::text(
+                                json!(["CLOSED", sub, "error: this connection fell behind and missed live events; resubscribe"])
+                                    .to_string(),
+                            )
+                        })
+                        .collect()
+                }
                 Err(_) => return,
             },
             _ = ping.tick() => {
@@ -196,6 +210,26 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                 _ => return,
             }
         }
+    }
+}
+
+/// Log dropped live events, at most once a minute across all connections.
+fn lagged(n: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let missed = MISSED.fetch_add(n, Ordering::Relaxed) + n;
+    let now = Timestamp::now().as_secs();
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 60
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        MISSED.fetch_sub(missed, Ordering::Relaxed);
+        eprintln!(
+            "live: slow connections missed {missed} live events; their subscriptions were closed so they resubscribe"
+        );
     }
 }
 
@@ -264,6 +298,9 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
             filters,
         } => {
             let sub = subscription_id.to_string();
+            // NIP-01: a REQ replaces any subscription with the same id,
+            // whatever becomes of the new one.
+            s.subs.remove(&sub);
             let ms = match s.members(view) {
                 Ok(ms) => ms,
                 Err(g) => return closed(s, &sub, &g, "read from"),
