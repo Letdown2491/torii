@@ -308,7 +308,7 @@ async fn upgrade_from_0_38(
     store: torii_store::Store,
     cfg: &Config,
 ) -> anyhow::Result<torii_store::Store> {
-    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
+    let listener = net::nodelay(tokio::net::TcpListener::bind(&cfg.listen_addr).await?);
     let waiting = Router::new()
         .route(
             "/healthz",
@@ -451,7 +451,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let shutdown_state = state.clone();
-    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
+    let listener = net::nodelay(tokio::net::TcpListener::bind(&cfg.listen_addr).await?);
     eprintln!(
         "torii {} listening on {}",
         env!("CARGO_PKG_VERSION"),

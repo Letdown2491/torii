@@ -250,6 +250,21 @@ pub async fn connect(url: &str) -> Result<Ws, String> {
         .map_err(|_| "timed out".to_string())?
 }
 
+/// Turn Nagle's algorithm off on every connection a listener accepts.
+///
+/// torii writes each EVENT, EOSE and OK as its own small frame, and with
+/// Nagle on each one can wait for the client's delayed ACK: about 40 ms per
+/// reply. Go set `TCP_NODELAY` on every connection by default; tokio doesn't.
+pub fn nodelay(
+    listener: tokio::net::TcpListener,
+) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut TcpStream)> {
+    use axum::serve::ListenerExt;
+    fn set(tcp: &mut TcpStream) {
+        let _ = tcp.set_nodelay(true);
+    }
+    listener.tap_io(set as fn(&mut TcpStream))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

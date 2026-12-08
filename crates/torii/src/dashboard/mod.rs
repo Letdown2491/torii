@@ -1000,7 +1000,7 @@ fn set_env_var(path: &str, key: &str, value: &str) -> std::io::Result<()> {
 /// Serve the dashboard on its own address (`[dashboard] listen_addr`).
 pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()> {
     let router = router(app).route("/", axum::routing::get(|| async { index() }));
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = crate::net::nodelay(tokio::net::TcpListener::bind(&addr).await?);
     eprintln!(
         "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
     );
