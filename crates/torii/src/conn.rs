@@ -474,10 +474,13 @@ fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
             vec![json!(["OK", id, true, ""])]
         }
         // Already held here doesn't mean it reached the member's
-        // other relays: send it on again.
+        // other relays: send it on again. Only the author's own re-send,
+        // and never a version that has since been replaced.
         Saved::Duplicate(why) => {
             let id = ev.id;
-            state.outbox.on_member_publish(m.pubkey(), ev);
+            if ev.pubkey == m.pubkey() && why != crate::scope::SUPERSEDED {
+                state.outbox.on_member_publish(m.pubkey(), ev);
+            }
             vec![json!(["OK", id, true, why])]
         }
         Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],

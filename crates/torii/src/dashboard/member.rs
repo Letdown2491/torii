@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
@@ -82,6 +83,13 @@ struct RelayEntry {
     write: bool,
 }
 
+/// The least time between two relay-list saves by one member.
+const RELAY_POST_GAP: Duration = Duration::from_secs(10);
+/// The most write relays a saved relay list is sent to.
+const MAX_RELAY_LIST_TARGETS: usize = 20;
+/// The most private-list references one sync fetches.
+const MAX_PRIVATE_FETCH: usize = 2_000;
+
 /// GET: the member's NIP-65 relay list, one row per relay. POST: a signed
 /// kind:10002, stored, sent to the relays it lists for writing and to the
 /// discovery relays, and applied to ingest at once.
@@ -97,6 +105,17 @@ pub async fn relays(
     };
     let pk = m.pubkey();
     if method == Method::POST {
+        // Each save reaches every listed relay and re-resolves the feed.
+        {
+            let mut last = d.relay_posts.lock().unwrap();
+            if last.get(&pk).is_some_and(|t| t.elapsed() < RELAY_POST_GAP) {
+                return text_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "relay list saved moments ago; try again in a few seconds",
+                );
+            }
+            last.insert(pk, Instant::now());
+        }
         let ev = match signed_event(&body, pk, 10002) {
             Ok(ev) => ev,
             Err(r) => return r,
@@ -105,6 +124,7 @@ pub async fn relays(
             return r;
         }
         let (_, write) = parse_relay_list(&ev);
+        let write = write.into_iter().take(MAX_RELAY_LIST_TARGETS).collect();
         let (ok, failed) = d.app.outbox.publish_to(&ev, write, true).await;
         d.app.wake.resolve.notify_one();
         return json_ok(json!({
@@ -288,6 +308,7 @@ pub async fn private_lists(
         .tags
         .iter()
         .filter_map(|t| crate::hydrate::pointer_from_tag(t))
+        .take(MAX_PRIVATE_FETCH)
         .collect();
     if let Err(e) = d.app.personal.set_private_refs(&m.pubkey(), b.tags) {
         return text_error(
@@ -295,8 +316,12 @@ pub async fn private_lists(
             &format!("couldn't save: {e}"),
         );
     }
-    // Fetch what they point at, in the background.
-    tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
+    // Fetch what they point at, in the background; a newer sync replaces
+    // one still running, so syncs can't pile up.
+    let job = tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
+    if let Some(old) = d.private_fetches.lock().unwrap().insert(m.pubkey(), job) {
+        old.abort();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

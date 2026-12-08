@@ -9,7 +9,7 @@ pub mod auth;
 mod import;
 mod member;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,10 @@ pub struct Dash {
     /// Members with a file import running.
     file_imports: Mutex<HashSet<PublicKey>>,
     imports: import::Jobs,
+    /// When each member last published a relay list from the dashboard.
+    relay_posts: Mutex<HashMap<PublicKey, Instant>>,
+    /// Each member's private-list fetch; a new sync replaces the old one.
+    private_fetches: Mutex<HashMap<PublicKey, tokio::task::JoinHandle<()>>>,
 }
 
 impl Dash {
@@ -67,6 +71,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         kind_counts: Mutex::new(None),
         avatars,
         file_imports: Mutex::default(),
+        relay_posts: Mutex::default(),
+        private_fetches: Mutex::default(),
         imports: Mutex::default(),
     });
     Router::new()

@@ -190,3 +190,57 @@ async fn relay_lists_naming_torii_privately_are_not_forwarded() {
     })
     .await;
 }
+
+/// One member re-sending another's stored post doesn't blast it again (it
+/// would spend the author's budget and could push stale versions).
+#[tokio::test]
+async fn a_members_resend_of_someone_elses_post_isnt_blasted() {
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let (disc, a_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&relay_list(&a, &[&a_write.url], &[]));
+    let t = Torii::start(ToriiConfig::members(&[&a, &b]).discovery(&[&disc.url])).await;
+    let mut ca = t.authed(&a).await;
+    let note = event(&a, 1, "mine", &[]);
+    ca.publish_ok(&note).await;
+    let id = note.id.to_hex();
+    arrives(&a_write, &id, "A's note on A's write relay").await;
+    let mut cb = t.authed(&b).await;
+    for _ in 0..3 {
+        cb.publish_ok(&note).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+    let copies = a_write.received().iter().filter(|e| id_of(e) == id).count();
+    assert_eq!(copies, 1, "B's re-sends of A's note were blasted");
+}
+
+/// NIP-59 wraps have one recipient; one naming several isn't routed.
+#[tokio::test]
+async fn a_gift_wrap_naming_several_recipients_isnt_routed() {
+    let w = world().await;
+    let (y, x_dm, y_dm) = (Keys::generate(), FakeRelay::start().await, FakeRelay::start().await);
+    let mut a = w.t.authed(&w.a).await;
+    a.publish_ok(&dm_relay_list(&w.x, &[&x_dm.url])).await;
+    a.publish_ok(&dm_relay_list(&y, &[&y_dm.url])).await;
+    let wrap = event(&Keys::generate(), 1059, "opaque", &[&["p", &pk(&w.x)], &["p", &pk(&y)]]);
+    a.publish_ok(&wrap).await;
+    tokio::time::sleep(SETTLE).await;
+    let id = wrap.id.to_hex();
+    assert!(!x_dm.got(&id) && !y_dm.got(&id), "a wrap with two recipients was routed");
+}
+
+/// Past the blast rate, posts wait their turn instead of being dropped.
+#[tokio::test]
+async fn posts_over_the_blast_rate_are_sent_late_not_dropped() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let notes: Vec<_> = (0..65).map(|i| event(&w.a, 1, &format!("burst {i}"), &[])).collect();
+    for n in &notes {
+        a.publish_ok(n).await;
+    }
+    // The budget is 60 a minute, so the last five go out a minute later.
+    let wait = std::time::Duration::from_secs(100);
+    for n in &notes {
+        let id = n.id.to_hex();
+        eventually(wait, "every note of the burst", || async { w.a_write.got(&id).then_some(()) }).await;
+    }
+}

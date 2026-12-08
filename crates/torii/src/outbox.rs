@@ -16,6 +16,7 @@ use crate::scope::View;
 use crate::{net, pool};
 
 const BLAST_RATE_MAX: usize = 60; // events a member may fan out per window
+const BLAST_QUEUE_MAX: usize = 1_000; // blasts a member may have waiting
 const DM_RATE_MAX: usize = 120; // gift wraps a member may send per window
 
 /// What [`Outbox::forward_dm`] decided.
@@ -100,6 +101,9 @@ impl Rate {
 #[derive(Default)]
 struct State {
     blast_rate: Rate,
+    /// Blasts over a member's rate, waiting their turn, and whether a task
+    /// is draining that member's queue.
+    queued: HashMap<PublicKey, (VecDeque<Event>, bool)>,
     dm_rate: Rate,
     /// Gift wraps already routed: a wrap for a non-member isn't stored, so
     /// the store can't catch a replay.
@@ -206,20 +210,58 @@ impl Outbox {
         if !self.blastable(&ev) {
             return;
         }
-        if !self
-            .state
-            .lock()
-            .unwrap()
-            .blast_rate
-            .allow(ev.pubkey, BLAST_RATE_MAX)
-        {
-            eprintln!(
-                "outbox: rate-limited blasts for {}",
-                &ev.pubkey.to_hex()[..8]
-            );
+        // The budget is the publishing member's, whoever wrote the event:
+        // one member re-sending another's posts spends their own.
+        let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
+        let (queue, draining) = st.queued.entry(who).or_default();
+        if queue.is_empty() && st.blast_rate.allow(who, BLAST_RATE_MAX) {
+            tokio::spawn(async move { this.blast(ev).await });
             return;
         }
-        tokio::spawn(async move { this.blast(ev).await });
+        // Over the rate: wait, in order, rather than drop.
+        if queue.len() >= BLAST_QUEUE_MAX {
+            eprintln!(
+                "outbox: {} has {BLAST_QUEUE_MAX} posts waiting to be sent on; not sending {}",
+                &who.to_hex()[..8],
+                &ev.id.to_hex()[..8]
+            );
+            self.personal.record_blast(&ev, &[], &[]);
+            return;
+        }
+        queue.push_back(ev);
+        if !*draining {
+            *draining = true;
+            tokio::spawn(async move { this.drain(who).await });
+        }
+    }
+
+    /// Send a member's queued blasts as their rate allows.
+    async fn drain(self: Arc<Self>, who: PublicKey) {
+        let step = RATE_WINDOW / BLAST_RATE_MAX as u32;
+        loop {
+            tokio::time::sleep(step).await;
+            let next = {
+                let mut st = self.state.lock().unwrap();
+                let st = &mut *st;
+                let Some((queue, draining)) = st.queued.get_mut(&who) else {
+                    return;
+                };
+                if queue.is_empty() {
+                    *draining = false;
+                    st.queued.remove(&who);
+                    return;
+                }
+                if !st.blast_rate.allow(who, BLAST_RATE_MAX) {
+                    continue;
+                }
+                queue.pop_front()
+            };
+            if let Some(ev) = next {
+                let this = self.clone();
+                tokio::spawn(async move { this.blast(ev).await });
+            }
+        }
     }
 
     /// Only events a member wrote, and not ephemeral, DM or author-only
@@ -304,7 +346,18 @@ impl Outbox {
             own: &self.own,
             out: Vec::new(),
         };
-        for pk in tagged(&ev).into_iter().take(MAX_RECIPIENTS) {
+        // NIP-59: a wrap has one recipient. One with more is routed to none,
+        // since each would multiply what one DM costs.
+        let to = tagged(&ev);
+        if to.len() != 1 {
+            eprintln!(
+                "dm: gift wrap {} names {} recipients, not routed",
+                &ev.id.to_hex()[..8],
+                to.len()
+            );
+            return;
+        }
+        for pk in to {
             let relays = self.dm_relays(pk).await;
             set.add(relays.into_iter().take(MAX_DM_RELAYS));
         }

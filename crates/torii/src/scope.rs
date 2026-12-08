@@ -93,6 +93,9 @@ impl Access {
     }
 }
 
+/// The duplicate reason for a replaceable event older than the stored one.
+pub const SUPERSEDED: &str = "duplicate: a newer version is stored";
+
 /// What [`View::ingest_outcome`] did with an event.
 pub enum Ingested {
     New,
@@ -1083,9 +1086,7 @@ impl View {
                 Saved::New
             }
             torii_store::Saved::Duplicate => Saved::Duplicate("duplicate: already have this event"),
-            torii_store::Saved::Superseded => {
-                Saved::Duplicate("duplicate: a newer version is stored")
-            }
+            torii_store::Saved::Superseded => Saved::Duplicate(SUPERSEDED),
             torii_store::Saved::Deleted => Saved::Rejected("blocked: deleted by its author".into()),
         })
     }
