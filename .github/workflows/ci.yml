@@ -92,10 +92,10 @@ jobs:
       - name: Build torii (Rust)
         run: cargo build --release -p torii
 
-      # The files the port covers so far; the rest need ingest and retention.
+      # The files the port covers so far; wot and retention are still to port.
       - name: Black-box suite against the Rust build
         working-directory: tests/blackbox
         env:
           TORII_BIN: ${{ github.workspace }}/target/release/torii
-        run: cargo test --test info --test auth --test isolation --test nip01 --test nip86 --test outbox -- --include-ignored
+        run: cargo test --test info --test auth --test isolation --test nip01 --test nip86 --test outbox --test ingest -- --include-ignored
 

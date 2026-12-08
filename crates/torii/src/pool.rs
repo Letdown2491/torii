@@ -111,3 +111,87 @@ pub async fn fetch_many(urls: &[String], filter: &Filter, timeout: Duration) -> 
         .filter(|e| seen.insert(e.id))
         .collect()
 }
+
+/// Bounds how many subscriptions connect at once. A subscription holds a
+/// slot until its first EOSE, or [`DIAL_HOLD`] at most.
+pub type DialGate = std::sync::Arc<tokio::sync::Semaphore>;
+
+pub const DIAL_HOLD: Duration = Duration::from_secs(10);
+const RETRY_MIN: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+/// A connection that has been quiet this long is checked with a ping.
+const IDLE: Duration = Duration::from_secs(120);
+
+/// Keep a subscription open on one relay until the task is dropped: stored
+/// events first, then live ones. Reconnects with back-off, asking only for
+/// what it may have missed. Events must verify and match `filter`; anything
+/// else a relay sends is dropped.
+pub async fn subscribe(
+    url: String,
+    mut filter: Filter,
+    gate: DialGate,
+    mut on_event: impl FnMut(Event),
+) {
+    let mut wait = RETRY_MIN;
+    loop {
+        let started = Timestamp::now();
+        let mut slot = tokio::time::timeout(DIAL_HOLD, gate.clone().acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let mut got_any = false;
+        if let Ok(mut ws) = net::connect(&url).await {
+            let req = json!(["REQ", "torii", filter]).to_string();
+            if ws.send(Message::text(req)).await.is_ok() {
+                let held = tokio::time::Instant::now();
+                loop {
+                    let next = tokio::time::timeout(IDLE, ws.next()).await;
+                    if slot.is_some() && held.elapsed() > DIAL_HOLD {
+                        slot = None;
+                    }
+                    let msg = match next {
+                        Err(_) => {
+                            // Quiet: make sure the connection is still there.
+                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(Some(Ok(m))) => m,
+                        Ok(_) => break,
+                    };
+                    let Message::Text(t) = msg else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
+                        continue;
+                    };
+                    match v[0].as_str() {
+                        Some("EVENT") => {
+                            if let Ok(ev) = serde_json::from_value::<Event>(v[2].clone())
+                                && filter.match_event(&ev, MatchEventOptions::new())
+                                && ev.verify().is_ok()
+                            {
+                                got_any = true;
+                                on_event(ev);
+                            }
+                        }
+                        Some("EOSE") => slot = None,
+                        Some("CLOSED") => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        drop(slot);
+        // A connection that delivered resets the back-off.
+        if got_any {
+            wait = RETRY_MIN;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(RETRY_MAX);
+        // Only ask for what may have been missed since this connection began.
+        let resume = Timestamp::from(started.as_secs().saturating_sub(60));
+        if filter.since.is_none_or(|s| s < resume) {
+            filter.since = Some(resume);
+        }
+    }
+}

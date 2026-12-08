@@ -58,6 +58,24 @@ fn tagged(ev: &Event) -> Vec<PublicKey> {
         .collect()
 }
 
+/// (read, write) relays from a kind:10002. An `r` tag without a marker is both.
+pub fn parse_relay_list(ev: &Event) -> (Vec<String>, Vec<String>) {
+    let (mut read, mut write) = (Vec::new(), Vec::new());
+    for t in ev.tags.iter().filter(|t| t.kind() == "r") {
+        let s = t.as_slice();
+        let Some(url) = s.get(1) else { continue };
+        match s.get(2).map(String::as_str) {
+            Some("read") => read.push(url.clone()),
+            Some("write") => write.push(url.clone()),
+            _ => {
+                read.push(url.clone());
+                write.push(url.clone());
+            }
+        }
+    }
+    (read, write)
+}
+
 /// A sliding-window count per member.
 #[derive(Default)]
 struct Rate(HashMap<PublicKey, VecDeque<Instant>>);
@@ -277,28 +295,17 @@ impl Outbox {
     /// (read, write) relays from someone's kind:10002: torii's copy, else one
     /// fetched from the discovery relays (and kept).
     async fn relay_list(&self, pk: PublicKey) -> (Vec<String>, Vec<String>) {
-        let parse = |ev: Event| {
-            let (mut read, mut write) = (Vec::new(), Vec::new());
-            for t in ev.tags.iter().filter(|t| t.kind() == "r") {
-                let s = t.as_slice();
-                let Some(url) = s.get(1) else { continue };
-                match s.get(2).map(String::as_str) {
-                    Some("read") => read.push(url.clone()),
-                    Some("write") => write.push(url.clone()),
-                    _ => {
-                        read.push(url.clone());
-                        write.push(url.clone());
-                    }
-                }
-            }
-            (read, write)
-        };
         let ev = self.list(pk, Kind::RelayList, &self.discovery).await;
-        ev.map(parse).unwrap_or_default()
+        ev.map(|ev| parse_relay_list(&ev)).unwrap_or_default()
+    }
+
+    /// torii's own host (from service_url), never a target.
+    pub fn self_host(&self) -> &str {
+        &self.self_host
     }
 
     /// Someone's kind:10050 DM relays. Empty if they haven't opted in.
-    async fn dm_relays(&self, pk: PublicKey) -> Vec<String> {
+    pub async fn dm_relays(&self, pk: PublicKey) -> Vec<String> {
         let indexers: Vec<String> = DM_LIST_INDEXERS.iter().map(|s| s.to_string()).collect();
         let Some(ev) = self.list(pk, Kind::from(10050), &indexers).await else {
             return Vec::new();

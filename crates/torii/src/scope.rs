@@ -173,13 +173,19 @@ impl View {
         }
     }
 
-    /// Save an event fetched from another relay (already verified).
-    pub fn ingest(&self, ev: &Event) {
+    /// Save an event fetched from another relay (already verified). True if
+    /// it is new here, so live subscribers should get it.
+    pub fn ingest(&self, ev: &Event) -> bool {
         if ev.kind.is_ephemeral() || torii_store::expired(ev, Timestamp::now().as_secs()) {
-            return;
+            return false;
         }
-        if let Err(e) = self.store_event(ev) {
-            eprintln!("store: saving {}: {e}", ev.id);
+        match self.store_event(ev) {
+            Ok(Saved::New) => true,
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!("store: saving {}: {e}", ev.id);
+                false
+            }
         }
     }
 

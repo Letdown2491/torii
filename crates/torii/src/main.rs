@@ -4,7 +4,7 @@
 
 mod config;
 mod conn;
-mod follows;
+mod ingest;
 mod net;
 mod nip86;
 mod outbox;
@@ -30,7 +30,7 @@ use crate::scope::{Access, View};
 
 /// Where relay lists and follow lists are looked up when `[discovery] relays`
 /// is empty, as in Go torii.
-const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
+pub const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
     "wss://purplepag.es",
     "wss://nos.lol",
     "wss://relay.primal.net",
@@ -160,7 +160,7 @@ async fn main() -> anyhow::Result<()> {
         cfg: cfg.clone(),
     });
 
-    tokio::spawn(follows::fetch_member_follows(state.clone(), discovery));
+    tokio::spawn(ingest::Ingest::new(state.clone()).run());
 
     let app = Router::new()
         .route("/", get(root).post(management))

@@ -1,0 +1,430 @@
+//! Ingest: pull members' follows' events in from wherever those follows
+//! publish (their NIP-65 write relays), and members' mentions and DMs from the
+//! members' own read and kind:10050 relays. Everything lands in the store;
+//! anything new also goes to live subscribers, who see it if scoping lets them.
+//!
+//! One resolve builds a generation: the author set (ingesting members plus
+//! their follows), relay lists for all of them, a routing table (relay to
+//! authors), and one subscription per relay and chunk of authors. A refresh
+//! re-resolves and replaces the generation if the author set changed.
+//!
+//! TODO(port), from Go's ingest: relay reputation and dead-relay avoidance,
+//! the per-relay profiler, negentropy reconcile, reference hydration, thread
+//! and comment backfill, history import, own-notes for the WoT exception.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nostr::prelude::*;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
+
+use crate::AppState;
+use crate::config::Config;
+use crate::{net, pool};
+
+/// Kinds where a p-tag means "addressed to you", collected for the inbox.
+pub const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
+const GIFT_WRAP: u16 = 1059;
+/// Gift wraps' created_at is randomized up to two days back (NIP-59), so the
+/// live window for them must reach further.
+const DM_LOOKBACK: Duration = Duration::from_secs(72 * 3600);
+
+const MAX_FOLLOWS_PER_MEMBER: usize = 100_000;
+const MAX_CONCURRENT_DIALS: usize = 24;
+const RELAYS_PER_AUTHOR: usize = 2;
+const MAX_READ_RELAYS: usize = 10;
+const MAX_DM_RELAYS: usize = 8;
+/// Authors per relay-list prefetch query.
+const PREFETCH_CHUNK: usize = 500;
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const BACKFILL_PAGE_TIMEOUT: Duration = Duration::from_secs(90);
+const BACKFILL_CONCURRENCY: usize = 8;
+
+pub struct Ingest {
+    state: Arc<AppState>,
+    /// The running generation's tasks; replacing it aborts them.
+    generation: Mutex<JoinSet<()>>,
+    current: Mutex<BTreeSet<PublicKey>>,
+    /// TODO(port): the dashboard notifies this when a member's follow or
+    /// relay list changes there, as Go's TriggerResolve does.
+    resolve_now: Notify,
+}
+
+/// relay URL -> who to ask it about
+type Routing = HashMap<String, Vec<PublicKey>>;
+
+impl Ingest {
+    pub fn new(state: Arc<AppState>) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            generation: Mutex::new(JoinSet::new()),
+            current: Mutex::default(),
+            resolve_now: Notify::new(),
+        })
+    }
+
+    /// The config as it is on disk now: NIP-86 changes members there.
+    fn conf(&self) -> Config {
+        Config::load(&self.state.config_path).unwrap_or_else(|_| self.state.cfg.clone())
+    }
+
+    fn discovery(&self, cfg: &Config) -> Vec<String> {
+        if cfg.discovery.relays.is_empty() {
+            crate::DEFAULT_DISCOVERY_RELAYS
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            cfg.discovery.relays.clone()
+        }
+    }
+
+    pub async fn run(self: Arc<Self>) {
+        let authors = self.resolve_authors().await;
+        self.clone().start(authors, false).await;
+        loop {
+            let every = Duration::from_secs(self.conf().ingest.refresh_minutes * 60);
+            let forced = tokio::select! {
+                _ = tokio::time::sleep(every) => false,
+                _ = self.resolve_now.notified() => true,
+            };
+            let authors = self.resolve_authors().await;
+            if authors.is_empty() {
+                eprintln!("ingest: no authors resolved yet (follow lists not found)");
+                continue;
+            }
+            if forced || *self.current.lock().unwrap() != authors {
+                self.clone().start(authors, true).await;
+            }
+        }
+    }
+
+    /// Members' follow lists (from the discovery relays and the store), and
+    /// the union of ingesting members and their follows.
+    async fn resolve_authors(&self) -> BTreeSet<PublicKey> {
+        let cfg = self.conf();
+        let members = cfg.member_keys();
+        if members.is_empty() {
+            return BTreeSet::new();
+        }
+        let disc = self.discovery(&cfg);
+        let filter = Filter::new()
+            .authors(members.clone())
+            .kind(Kind::ContactList);
+        for ev in pool::fetch_many(&plausible(&disc), &filter, PREFETCH_TIMEOUT).await {
+            self.keep(&ev);
+        }
+        let ingesting: HashSet<PublicKey> = cfg.ingest_keys().into_iter().collect();
+        let mut union = BTreeSet::new();
+        for m in members {
+            if !ingesting.contains(&m) {
+                continue;
+            }
+            union.insert(m);
+            if let Some(list) =
+                tokio::task::block_in_place(|| self.state.view.latest(m, Kind::ContactList))
+            {
+                let follows: Vec<PublicKey> = list.tags.public_keys().collect();
+                if follows.len() > MAX_FOLLOWS_PER_MEMBER {
+                    eprintln!(
+                        "ingest: member {} follows {} accounts; ingesting the first {MAX_FOLLOWS_PER_MEMBER}",
+                        &m.to_hex()[..8],
+                        follows.len()
+                    );
+                }
+                union.extend(follows.into_iter().take(MAX_FOLLOWS_PER_MEMBER));
+            }
+        }
+        union
+    }
+
+    /// Store an ingested event; send it live if it's new.
+    fn keep(&self, ev: &Event) -> bool {
+        let new = tokio::task::block_in_place(|| self.state.view.ingest(ev));
+        if new {
+            let _ = self.state.live.send(Arc::new(ev.clone()));
+        }
+        new
+    }
+
+    /// Store only: history shouldn't look like it just happened.
+    fn keep_quietly(&self, ev: &Event) -> bool {
+        tokio::task::block_in_place(|| self.state.view.ingest(ev))
+    }
+
+    /// Start a new generation for `authors`, replacing the running one.
+    async fn start(self: Arc<Self>, authors: BTreeSet<PublicKey>, backfill: bool) {
+        let cfg = self.conf();
+        let disc = self.discovery(&cfg);
+        let members = cfg.member_keys();
+
+        // Relay lists and profiles in a few batched queries, so routing can
+        // use everyone's declared write relays.
+        let wanted: Vec<PublicKey> = authors
+            .iter()
+            .chain(members.iter())
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut fetched = 0;
+        for chunk in wanted.chunks(PREFETCH_CHUNK) {
+            let f = Filter::new()
+                .authors(chunk.to_vec())
+                .kinds([Kind::RelayList, Kind::Metadata]);
+            for ev in pool::fetch_many(&plausible(&disc), &f, PREFETCH_TIMEOUT).await {
+                self.keep(&ev);
+                fetched += 1;
+            }
+        }
+        eprintln!("ingest: prefetched {fetched} relay-list and profile events");
+
+        let feed = self.feed_routing(&authors, &disc);
+        let inbox = self.member_routing(&members, |pk| {
+            let (read, _) = self.relay_list(pk);
+            read.into_iter().take(MAX_READ_RELAYS).collect()
+        });
+        let mut dm_lists = HashMap::new();
+        for m in &members {
+            dm_lists.insert(*m, self.state.outbox.dm_relays(*m).await);
+        }
+        let dms = self.member_routing(&members, |pk| {
+            dm_lists
+                .get(&pk)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .take(MAX_DM_RELAYS)
+                .collect()
+        });
+
+        let now = Timestamp::now().as_secs();
+        let since = Timestamp::from(now.saturating_sub(cfg.ingest.initial_lookback_hours * 3600));
+        let dm_since = Timestamp::from(now.saturating_sub(DM_LOOKBACK.as_secs()));
+        let kinds: Vec<Kind> = cfg.ingest.kinds.iter().map(|k| Kind::from(*k)).collect();
+        let gate: pool::DialGate = Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS));
+
+        let mut tasks = JoinSet::new();
+        let mut subs = 0;
+        for (url, batch) in &feed {
+            for chunk in batch.chunks(cfg.ingest.max_authors_per_req) {
+                let f = Filter::new()
+                    .authors(chunk.to_vec())
+                    .kinds(kinds.clone())
+                    .since(since);
+                self.spawn_sub(&mut tasks, url, f, &gate);
+                subs += 1;
+            }
+        }
+        for (url, mems) in &inbox {
+            let f = Filter::new()
+                .pubkeys(mems.clone())
+                .kinds(INBOX_KINDS.map(Kind::from))
+                .since(since);
+            self.spawn_sub(&mut tasks, url, f, &gate);
+        }
+        for (url, mems) in &dms {
+            let f = Filter::new()
+                .pubkeys(mems.clone())
+                .kind(Kind::from(GIFT_WRAP))
+                .since(dm_since);
+            self.spawn_sub(&mut tasks, url, f, &gate);
+        }
+        if backfill {
+            let this = self.clone();
+            let (feed, inbox) = (feed.clone(), inbox.clone());
+            tasks.spawn(async move { this.backfill(feed, inbox, since).await });
+        }
+        eprintln!(
+            "ingest: live feed for {} authors across {} relays ({subs} subscriptions), inbox across {}, DMs across {}",
+            authors.len(),
+            feed.len(),
+            inbox.len(),
+            dms.len()
+        );
+        *self.current.lock().unwrap() = authors;
+        // Dropping the old set aborts the old generation's subscriptions.
+        *self.generation.lock().unwrap() = tasks;
+    }
+
+    fn spawn_sub(
+        self: &Arc<Self>,
+        tasks: &mut JoinSet<()>,
+        url: &str,
+        f: Filter,
+        gate: &pool::DialGate,
+    ) {
+        let this = self.clone();
+        tasks.spawn(pool::subscribe(
+            url.to_string(),
+            f,
+            gate.clone(),
+            move |ev| {
+                this.keep(&ev);
+            },
+        ));
+    }
+
+    /// (read, write) relays from someone's stored kind:10002.
+    fn relay_list(&self, pk: PublicKey) -> (Vec<String>, Vec<String>) {
+        let Some(ev) = tokio::task::block_in_place(|| self.state.view.latest(pk, Kind::RelayList))
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        crate::outbox::parse_relay_list(&ev)
+    }
+
+    /// Each author's declared write relays (the first two usable), or the
+    /// discovery relays for authors with no kind:10002.
+    fn feed_routing(&self, authors: &BTreeSet<PublicKey>, disc: &[String]) -> Routing {
+        let mut routing: Routing = HashMap::new();
+        for a in authors {
+            let (_, write) = self.relay_list(*a);
+            let mut picked = self.usable(write);
+            if picked.is_empty() {
+                picked = self.usable(disc.to_vec());
+            }
+            for url in picked.into_iter().take(RELAYS_PER_AUTHOR) {
+                routing.entry(url).or_default().push(*a);
+            }
+        }
+        routing
+    }
+
+    /// relay -> members, from each member's relays per `relays_of`.
+    fn member_routing(
+        &self,
+        members: &[PublicKey],
+        relays_of: impl Fn(PublicKey) -> Vec<String>,
+    ) -> Routing {
+        let mut routing: Routing = HashMap::new();
+        for m in members {
+            for url in self.usable(relays_of(*m)) {
+                routing.entry(url).or_default().push(*m);
+            }
+        }
+        routing
+    }
+
+    /// Normalized, deduplicated, dialable, and not torii itself.
+    fn usable(&self, urls: Vec<String>) -> Vec<String> {
+        let self_host = self.state.outbox.self_host();
+        let mut out: Vec<String> = Vec::new();
+        for u in urls {
+            if let Some(n) = net::normalize(&u)
+                && !out.contains(&n)
+                && net::plausible(&n)
+                && (self_host.is_empty() || !n.contains(self_host))
+            {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// Walk history behind the live window, each kind only as deep as it is
+    /// kept, so pruning doesn't immediately throw it away again.
+    async fn backfill(self: Arc<Self>, feed: Routing, inbox: Routing, from: Timestamp) {
+        let cfg = self.conf();
+        let mut by_depth: HashMap<u64, Vec<Kind>> = HashMap::new();
+        for k in &cfg.ingest.kinds {
+            let days = cfg
+                .retention_days(*k)
+                .unwrap_or_else(|| cfg.max_retention_days());
+            by_depth.entry(days).or_default().push(Kind::from(*k));
+        }
+        let mut inbox_depth: HashMap<u64, Vec<Kind>> = HashMap::new();
+        for k in INBOX_KINDS {
+            let days = cfg
+                .retention_days(k)
+                .unwrap_or_else(|| cfg.max_retention_days());
+            inbox_depth.entry(days).or_default().push(Kind::from(k));
+        }
+        let mut jobs: Vec<(String, Filter, Timestamp)> = Vec::new();
+        let horizon =
+            |days: u64| Timestamp::from(Timestamp::now().as_secs().saturating_sub(days * 86_400));
+        for (days, kinds) in &by_depth {
+            for (url, batch) in &feed {
+                for chunk in batch.chunks(cfg.ingest.max_authors_per_req) {
+                    jobs.push((
+                        url.clone(),
+                        Filter::new().authors(chunk.to_vec()).kinds(kinds.clone()),
+                        horizon(*days),
+                    ));
+                }
+            }
+        }
+        for (days, kinds) in &inbox_depth {
+            for (url, mems) in &inbox {
+                jobs.push((
+                    url.clone(),
+                    Filter::new().pubkeys(mems.clone()).kinds(kinds.clone()),
+                    horizon(*days),
+                ));
+            }
+        }
+        let sem = Arc::new(Semaphore::new(BACKFILL_CONCURRENCY));
+        let mut set = JoinSet::new();
+        for (url, base, h) in jobs {
+            if from <= h {
+                continue;
+            }
+            let (this, sem) = (self.clone(), sem.clone());
+            let (pages, size) = (cfg.ingest.backfill_max_pages, cfg.ingest.backfill_page_size);
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return 0;
+                };
+                this.backfill_pages(&url, base, from, h, pages, size).await
+            });
+        }
+        let mut total = 0;
+        while let Some(n) = set.join_next().await {
+            total += n.unwrap_or(0);
+        }
+        if total > 0 {
+            eprintln!("ingest: backfill added {total} historical events");
+        }
+    }
+
+    /// Page one relay backward from `from` to `horizon`. Returns how many
+    /// events were new.
+    async fn backfill_pages(
+        &self,
+        url: &str,
+        base: Filter,
+        from: Timestamp,
+        horizon: Timestamp,
+        pages: usize,
+        size: usize,
+    ) -> usize {
+        let mut until = from;
+        let mut added = 0;
+        for _ in 0..pages {
+            if until <= horizon {
+                break;
+            }
+            let f = base.clone().until(until).limit(size);
+            let evs = pool::fetch(url, &f, BACKFILL_PAGE_TIMEOUT).await;
+            let Some(oldest) = evs.iter().map(|e| e.created_at).min() else {
+                break;
+            };
+            for ev in &evs {
+                if self.keep_quietly(ev) {
+                    added += 1;
+                }
+            }
+            if oldest >= until {
+                break;
+            }
+            until = Timestamp::from(oldest.as_secs().saturating_sub(1));
+        }
+        added
+    }
+}
+
+fn plausible(urls: &[String]) -> Vec<String> {
+    urls.iter().filter(|u| net::plausible(u)).cloned().collect()
+}
