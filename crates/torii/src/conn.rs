@@ -24,6 +24,10 @@ const MAX_AUTHED: usize = 16;
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(60);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// How many EVENTs one connection may have saving at once. Saves from all
+/// connections share disk commits, so a client that publishes without
+/// waiting for each OK gets its events stored in a few commits, not one each.
+const MAX_SAVING: usize = 32;
 
 struct Session {
     challenge: String,
@@ -97,19 +101,56 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
     ) {
         return;
     }
+    // EVENTs being saved off this task, and where their replies come back.
+    let (saved_tx, mut saved_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
+    let mut saving = 0usize;
     loop {
         let out: Vec<Message> = tokio::select! {
             msg = rx.next() => {
                 heard = Instant::now();
-                match msg {
-                    // Store reads and writes block briefly (a write syncs to disk).
-                    Some(Ok(Message::Text(t))) => tokio::task::block_in_place(|| handle(&mut s, &state, t.as_str()))
-                        .into_iter()
-                        .map(|m| Message::text(m.to_string()))
-                        .collect(),
+                let t = match msg {
+                    Some(Ok(Message::Text(t))) => t,
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                     Some(Ok(_)) => continue,
+                };
+                let mut out = Vec::new();
+                // Anything but an EVENT sees this connection's earlier EVENTs
+                // stored (a REQ right after publishing finds the note), and
+                // EVENTs wait their turn past the in-flight cap.
+                let wait_for = if is_event(t.as_str()) {
+                    saving.saturating_sub(MAX_SAVING - 1)
+                } else {
+                    saving
+                };
+                for _ in 0..wait_for {
+                    out.extend(saved_rx.recv().await.unwrap_or_default());
+                    saving -= 1;
                 }
+                // Store reads block briefly.
+                match tokio::task::block_in_place(|| handle(&mut s, &state, t.as_str())) {
+                    Handled::Reply(r) => out.extend(r),
+                    // A deletion waits for this connection's earlier EVENTs,
+                    // and the next message waits for it.
+                    Handled::Publish(m, ev) if ev.kind == Kind::EventDeletion => {
+                        for _ in 0..saving {
+                            out.extend(saved_rx.recv().await.unwrap_or_default());
+                        }
+                        saving = 0;
+                        out.extend(tokio::task::block_in_place(|| publish(&state, m, ev)));
+                    }
+                    Handled::Publish(m, ev) => {
+                        let (state, done) = (state.clone(), saved_tx.clone());
+                        saving += 1;
+                        tokio::task::spawn_blocking(move || {
+                            let _ = done.send(publish(&state, m, ev));
+                        });
+                    }
+                }
+                out.into_iter().map(|m| Message::text(m.to_string())).collect()
+            },
+            Some(r) = saved_rx.recv(), if saving > 0 => {
+                saving -= 1;
+                r.into_iter().map(|m| Message::text(m.to_string())).collect()
             },
             ev = live.recv() => match ev {
                 Ok(ev) => deliver(&s, &state.view, &ev)
@@ -153,18 +194,25 @@ fn deliver(s: &Session, view: &View, ev: &Event) -> Vec<Value> {
         .collect()
 }
 
-fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
-    let view = &state.view;
+fn handle(s: &mut Session, state: &AppState, text: &str) -> Handled {
     let msg = match ClientMessage::from_json(text) {
         Ok(m) => m,
         Err(e) => {
-            return vec![json!([
+            return Handled::Reply(vec![json!([
                 "NOTICE",
                 format!("error: could not parse message: {e}")
-            ])];
+            ])]);
         }
     };
-    let auth_msg = |s: &Session| json!(["AUTH", s.challenge]);
+    match msg {
+        ClientMessage::Event(ev) => event(s, &state.view, &ev),
+        msg => Handled::Reply(reply(s, state, msg)),
+    }
+}
+
+/// Every message but EVENT.
+fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
+    let view = &state.view;
     match msg {
         ClientMessage::Auth(ev) => {
             let ok = check_auth(s, &ev);
@@ -186,63 +234,8 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
                 ok.err().unwrap_or_default()
             ])]
         }
-        ClientMessage::Event(ev) => {
-            if let Err(e) = ev.verify() {
-                return vec![json!(["OK", ev.id, false, format!("invalid: {e}")])];
-            }
-            let ms = match s.members(view) {
-                Ok(ms) => ms,
-                Err(g) => {
-                    let mut out = vec![json!(["OK", ev.id, false, gate_reason(&g, "write to")])];
-                    if matches!(g, Gate::AuthRequired) {
-                        out.insert(0, auth_msg(s));
-                    }
-                    return out;
-                }
-            };
-            // Written as its author when the connection is authenticated as
-            // them, otherwise as the first member.
-            let m = *ms
-                .iter()
-                .find(|m| m.pubkey() == ev.pubkey)
-                .unwrap_or(&ms[0]);
-            if ev.is_protected() && m.pubkey() != ev.pubkey {
-                return vec![json!([
-                    "OK",
-                    ev.id,
-                    false,
-                    "blocked: must be published by the event author"
-                ])];
-            }
-            let ev = ev.as_ref().clone();
-            // A gift wrap for a non-member: route it, don't keep it.
-            if state.outbox.route_only(&ev) {
-                let id = ev.id;
-                state.outbox.on_member_publish(m.pubkey(), ev);
-                return vec![json!(["OK", id, true, ""])];
-            }
-            // Fetch the notes a bookmark or pin list points at.
-            if crate::hydrate::is_content_list(ev.kind) {
-                state.hydrator.enqueue(&ev);
-            }
-            match view.save(&m, &ev) {
-                Saved::New => {
-                    let _ = state.live.send(Arc::new(ev.clone()));
-                    let id = ev.id;
-                    state.outbox.on_member_publish(m.pubkey(), ev);
-                    vec![json!(["OK", id, true, ""])]
-                }
-                // Already held here doesn't mean it reached the member's
-                // other relays: send it on again.
-                Saved::Duplicate(why) => {
-                    let id = ev.id;
-                    state.outbox.on_member_publish(m.pubkey(), ev);
-                    vec![json!(["OK", id, true, why])]
-                }
-                Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],
-                Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")])],
-            }
-        }
+        // Taken by `handle` above.
+        ClientMessage::Event(_) => Vec::new(),
         ClientMessage::Req {
             subscription_id,
             filters,
@@ -347,6 +340,87 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
             Vec::new()
         }
     }
+}
+
+/// What [`handle`] made of a message.
+enum Handled {
+    Reply(Vec<Value>),
+    /// An EVENT that passed the gate, for [`publish`].
+    Publish(Member, Event),
+}
+
+/// An EVENT up to the point of saving it: signature, member gate and NIP-70.
+fn event(s: &Session, view: &View, ev: &Event) -> Handled {
+    let auth_msg = |s: &Session| json!(["AUTH", s.challenge]);
+    if let Err(e) = ev.verify() {
+        return Handled::Reply(vec![json!(["OK", ev.id, false, format!("invalid: {e}")])]);
+    }
+    let ms = match s.members(view) {
+        Ok(ms) => ms,
+        Err(g) => {
+            let mut out = vec![json!(["OK", ev.id, false, gate_reason(&g, "write to")])];
+            if matches!(g, Gate::AuthRequired) {
+                out.insert(0, auth_msg(s));
+            }
+            return Handled::Reply(out);
+        }
+    };
+    // Written as its author when the connection is authenticated as
+    // them, otherwise as the first member.
+    let m = *ms
+        .iter()
+        .find(|m| m.pubkey() == ev.pubkey)
+        .unwrap_or(&ms[0]);
+    if ev.is_protected() && m.pubkey() != ev.pubkey {
+        return Handled::Reply(vec![json!([
+            "OK",
+            ev.id,
+            false,
+            "blocked: must be published by the event author"
+        ])]);
+    }
+    Handled::Publish(m, ev.clone())
+}
+
+/// Store a member's event, then send it live and on to their other relays.
+/// Runs off the connection's task, so one connection can have several
+/// EVENTs saving at once and their commits can be shared.
+fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
+    let view = &state.view;
+    // A gift wrap for a non-member: route it, don't keep it.
+    if state.outbox.route_only(&ev) {
+        let id = ev.id;
+        state.outbox.on_member_publish(m.pubkey(), ev);
+        return vec![json!(["OK", id, true, ""])];
+    }
+    // Fetch the notes a bookmark or pin list points at.
+    if crate::hydrate::is_content_list(ev.kind) {
+        state.hydrator.enqueue(&ev);
+    }
+    match view.save(&m, &ev) {
+        Saved::New => {
+            let _ = state.live.send(Arc::new(ev.clone()));
+            let id = ev.id;
+            state.outbox.on_member_publish(m.pubkey(), ev);
+            vec![json!(["OK", id, true, ""])]
+        }
+        // Already held here doesn't mean it reached the member's
+        // other relays: send it on again.
+        Saved::Duplicate(why) => {
+            let id = ev.id;
+            state.outbox.on_member_publish(m.pubkey(), ev);
+            vec![json!(["OK", id, true, why])]
+        }
+        Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],
+        Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")])],
+    }
+}
+
+/// Is this message an EVENT? A cheap look at its start, before parsing.
+fn is_event(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix('[')
+        .is_some_and(|r| r.trim_start().starts_with("\"EVENT\""))
 }
 
 fn closed(s: &Session, sub: &str, g: &Gate, verb: &str) -> Vec<Value> {

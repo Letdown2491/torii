@@ -440,3 +440,47 @@ fn an_interrupted_swap_is_undone_on_open() {
     assert!(store.get(&ev.id).unwrap().is_some());
     assert!(!dir.path().join("store.old").exists() && !dir.path().join("store.compact").exists());
 }
+
+#[test]
+fn concurrent_saves_share_commits_and_each_get_their_own_answer() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let keys: Vec<Keys> = (0..6).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    // Plain notes only, so the answer for each save doesn't depend on order.
+    let evs: Vec<Event> = (0..800)
+        .map(|i| {
+            EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                .custom_created_at(Timestamp::from(BASE + rng.random_range(0..300)))
+                .finalize(keys.choose(&mut rng).unwrap())
+                .unwrap()
+        })
+        .collect();
+    // 16 threads each save every event, so every event is saved 16 times at
+    // once: exactly one save may store it, the rest must be duplicates.
+    let stored = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..16 {
+            let (store, evs, stored) = (&store, &evs, &stored);
+            s.spawn(move || {
+                for i in 0..evs.len() {
+                    let ev = &evs[(i + t * 50) % evs.len()];
+                    match store.save(ev).unwrap() {
+                        Saved::Stored { replaced } => {
+                            assert!(replaced.is_empty());
+                            stored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Saved::Duplicate => {}
+                        Saved::Superseded => panic!("a note can't be superseded"),
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(stored.into_inner(), evs.len());
+    let all = store
+        .query(&Filter::new(), usize::MAX, |_, _| true)
+        .unwrap();
+    let want: BTreeSet<EventId> = evs.iter().map(|e| e.id).collect();
+    assert_eq!(all.iter().map(|e| e.id).collect::<BTreeSet<_>>(), want);
+}

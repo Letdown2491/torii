@@ -25,7 +25,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use heed::types::Bytes;
 use heed::{CompactionOption, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
@@ -215,7 +215,7 @@ impl Inner {
     }
 
     /// Save many events in one transaction (one disk sync).
-    fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
+    fn save_many(&self, evs: &[&Event]) -> Result<Vec<Saved>> {
         let mut w = self.env.write_txn()?;
         let mut out = Vec::with_capacity(evs.len());
         for ev in evs {
@@ -518,6 +518,50 @@ pub struct Store {
     /// can land after the copy's snapshot and be lost in the swap. Always
     /// taken before `inner`.
     writes: Mutex<()>,
+    /// Saves waiting for the next commit (see [`Store::save`]).
+    queue: Mutex<Queue>,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Pending>,
+    /// A save is committing; it hands the lead on when it's done.
+    leading: bool,
+}
+
+/// A [`Store::save`] waiting its turn: the event, and where its answer goes.
+struct Pending {
+    ev: Event,
+    slot: Arc<Slot>,
+}
+
+/// What a waiting save is told: its result, or to commit the next batch.
+enum Turn {
+    Done(Result<Saved>),
+    Lead,
+}
+
+#[derive(Default)]
+struct Slot {
+    turn: Mutex<Option<Turn>>,
+    ready: Condvar,
+}
+
+impl Slot {
+    fn set(&self, t: Turn) {
+        *self.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(t);
+        self.ready.notify_one();
+    }
+
+    fn wait(&self) -> Turn {
+        let mut g = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(t) = g.take() {
+                return t;
+            }
+            g = self.ready.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 impl Store {
@@ -531,6 +575,7 @@ impl Store {
             map_size,
             inner: RwLock::new(Some(Inner::open(dir, map_size)?)),
             writes: Mutex::new(()),
+            queue: Mutex::new(Queue::default()),
         })
     }
 
@@ -558,13 +603,68 @@ impl Store {
     /// Save one event, replacing older versions of a replaceable or
     /// addressable one. Callers decide what may be stored: ephemeral kinds and
     /// deletion requests are the relay's business.
+    ///
+    /// Saves from many threads share commits (group commit). Each queues its
+    /// event; one at a time leads, saving everything queued in one
+    /// transaction (one disk sync), handing out the results, then passing the
+    /// lead to the oldest save that queued meanwhile. A lone save commits at
+    /// once, as before. If the shared transaction fails, each event is saved
+    /// again on its own, so one bad event (or a full map) only fails its own
+    /// caller.
     pub fn save(&self, ev: &Event) -> Result<Saved> {
-        self.writing(|i| i.save(ev))
+        let slot = Arc::new(Slot::default());
+        let lead = {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.pending.push(Pending {
+                ev: ev.clone(),
+                slot: slot.clone(),
+            });
+            !std::mem::replace(&mut q.leading, true)
+        };
+        if !lead {
+            match slot.wait() {
+                Turn::Done(r) => return r,
+                Turn::Lead => {}
+            }
+        }
+        // Leading: commit everything queued, this save included.
+        let batch = std::mem::take(
+            &mut self
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending,
+        );
+        let results: Vec<Result<Saved>> = {
+            let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let evs: Vec<&Event> = batch.iter().map(|p| &p.ev).collect();
+            match self.with(|i| i.save_many(&evs)) {
+                Ok(saved) => saved.into_iter().map(Ok).collect(),
+                Err(_) => evs.iter().map(|ev| self.with(|i| i.save(ev))).collect(),
+            }
+        };
+        let mut mine = None;
+        for (p, r) in batch.into_iter().zip(results) {
+            if Arc::ptr_eq(&p.slot, &slot) {
+                mine = Some(r);
+            } else {
+                p.slot.set(Turn::Done(r));
+            }
+        }
+        // Hand the lead to the oldest save that queued meanwhile, if any.
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            match q.pending.first() {
+                Some(next) => next.slot.set(Turn::Lead),
+                None => q.leading = false,
+            }
+        }
+        mine.expect("this save was in the batch it committed")
     }
 
     /// Save many events in one transaction (one disk sync).
     pub fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
-        self.writing(|i| i.save_many(evs))
+        self.writing(|i| i.save_many(&evs.iter().collect::<Vec<_>>()))
     }
 
     /// Delete events by id in one transaction. Missing ids are skipped.
