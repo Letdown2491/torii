@@ -81,7 +81,18 @@ enum Msg {
 
 /// The shared connection to `url`, dialing it if there is none.
 async fn conn(url: &str) -> Result<Conn, String> {
-    let key = net::normalize(url).unwrap_or_else(|| url.to_string());
+    conn_as(url, None).await
+}
+
+/// [`conn`], under Tor on a connection and circuit of `isolation`'s own.
+/// Without Tor every connection leaves from the same address, so sharing
+/// one costs nothing more and `isolation` is ignored.
+async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
+    let isolation = isolation.filter(|_| net::tor_proxy().is_some());
+    let mut key = net::normalize(url).unwrap_or_else(|| url.to_string());
+    if let Some(iso) = isolation {
+        key = format!("{key}#{iso}");
+    }
     // A host that won't answer is the same host whatever the path.
     let host = host_key(url).unwrap_or_else(|| key.clone());
     let slot = {
@@ -107,7 +118,7 @@ async fn conn(url: &str) -> Result<Conn, String> {
         let left = until.duration_since(Instant::now()).as_secs();
         return Err(format!("in penalty box, {left}s remaining"));
     }
-    match net::connect(url).await {
+    match net::connect(url, isolation).await {
         Ok(ws) => {
             POOL.penalty.lock().unwrap().remove(&host);
             let c = run_conn(ws, tor);
@@ -333,8 +344,11 @@ impl Drop for Sub {
 }
 
 /// Open a REQ for `filter` on the shared connection to `url`.
-async fn open_sub(url: &str, filter: &Filter) -> Result<Sub, String> {
-    open(url, "CLOSE", |id| json!(["REQ", id, filter]).to_string()).await
+async fn open_sub(url: &str, filter: &Filter, isolation: Option<&str>) -> Result<Sub, String> {
+    open_as(url, isolation, "CLOSE", |id| {
+        json!(["REQ", id, filter]).to_string()
+    })
+    .await
 }
 
 /// Open a subscription whose first message `first` builds from its id. A
@@ -344,8 +358,17 @@ async fn open(
     close: &'static str,
     first: impl Fn(&str) -> String,
 ) -> Result<Sub, String> {
+    open_as(url, None, close, first).await
+}
+
+async fn open_as(
+    url: &str,
+    isolation: Option<&str>,
+    close: &'static str,
+    first: impl Fn(&str) -> String,
+) -> Result<Sub, String> {
     for _ in 0..2 {
-        let conn = conn(url).await?;
+        let conn = conn_as(url, isolation).await?;
         let id = format!("torii-{}", POOL.next_sub.fetch_add(1, Ordering::Relaxed));
         let (out, rx) = mpsc::channel(SUB_BUFFER);
         let msg = first(&id);
@@ -486,7 +509,7 @@ pub async fn fetch(url: &str, filter: &Filter, timeout: Duration) -> Vec<Event> 
     // A relay may resend events or ignore the limit; neither grows this.
     let cap = filter.limit.unwrap_or(FETCH_MAX).min(FETCH_MAX);
     let run = async {
-        let Ok(mut sub) = open_sub(url, filter).await else {
+        let Ok(mut sub) = open_sub(url, filter, None).await else {
             return;
         };
         while let Some(m) = sub.rx.recv().await {
@@ -539,7 +562,15 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// events first, then live ones. Reconnects with back-off, asking only for
 /// what it may have missed. Events must verify and match `filter`; anything
 /// else a relay sends is dropped.
-pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: impl FnMut(Got)) {
+/// `isolation` keeps it on a connection of its own under Tor, as for
+/// [`conn_as`].
+pub async fn subscribe(
+    url: String,
+    mut filter: Filter,
+    gate: DialGate,
+    isolation: Option<String>,
+    mut on: impl FnMut(Got),
+) {
     let mut wait = RETRY_MIN;
     loop {
         let started = Timestamp::now();
@@ -548,7 +579,7 @@ pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: 
             .ok()
             .and_then(Result::ok);
         let mut got_any = false;
-        if let Ok(mut sub) = open_sub(&url, &filter).await {
+        if let Ok(mut sub) = open_sub(&url, &filter, isolation.as_deref()).await {
             let held = tokio::time::Instant::now();
             loop {
                 let next = tokio::time::timeout(DIAL_HOLD, sub.rx.recv()).await;

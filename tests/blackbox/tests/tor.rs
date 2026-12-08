@@ -70,3 +70,37 @@ async fn turning_tor_on_closes_direct_connections() {
     assert_eq!(f_write.open_connections(), 0, "torii reconnected directly");
     assert_eq!(disc.open_connections(), 0, "the discovery relay is still connected directly");
 }
+
+/// Two members who read from the same relay get one REQ each, never one
+/// naming both, and under Tor each on a circuit of their own: the relay
+/// can't learn that they share a torii, or who gets DMs.
+#[tokio::test]
+async fn members_sharing_an_inbox_relay_arent_linked() {
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let socks = FakeSocks::start().await;
+    let (disc, inbox) = (FakeRelay::start().await, FakeRelay::start().await);
+    let (disc_u, inbox_u) = (onion_style(&disc.url, "disc"), onion_style(&inbox.url, "inbox"));
+    disc.seed(&relay_list(&a, &[], &[&inbox_u]));
+    disc.seed(&relay_list(&b, &[], &[&inbox_u]));
+    disc.seed(&dm_relay_list(&a, &[&inbox_u]));
+    disc.seed(&dm_relay_list(&b, &[&inbox_u]));
+    let _t = Torii::start(ToriiConfig::members(&[&a, &b]).discovery(&[&disc_u]).tor(&socks.addr)).await;
+    let (pa, pb) = (pk(&a), pk(&b));
+    let names = |f: &serde_json::Value| -> Vec<String> {
+        f["#p"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    eventually(ROUTE, "inbox REQs for both members", || async {
+        let reqs = inbox.reqs();
+        let mine = |p: &str| reqs.iter().any(|f| names(f).iter().any(|n| n == p));
+        (mine(&pa) && mine(&pb)).then_some(())
+    })
+    .await;
+    for f in inbox.reqs() {
+        assert!(names(&f).len() <= 1, "one REQ named several members: {f}");
+    }
+    let host = inbox_u.trim_start_matches("ws://");
+    let mut users: Vec<String> = socks.users().into_iter().filter(|(_, h)| h == host).map(|(u, _)| u).collect();
+    users.sort();
+    users.dedup();
+    assert!(users.len() >= 2, "both members' subscriptions shared one circuit: {users:?}");
+}

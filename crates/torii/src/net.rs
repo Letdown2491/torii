@@ -44,14 +44,43 @@ pub fn tor_proxy() -> Option<String> {
 /// Open a TCP stream to `host:port` through a SOCKS5 proxy, handing the
 /// proxy the name to resolve.
 pub async fn socks_connect(proxy: &str, host: &str, port: u16) -> Result<TcpStream, String> {
+    socks_connect_as(proxy, host, port, None).await
+}
+
+/// [`socks_connect`], offering `isolation` as the SOCKS username. Tor's
+/// default IsolateSOCKSAuth puts streams with different credentials on
+/// different circuits, so two members' subscriptions can't be linked by
+/// the exit or the relay.
+pub async fn socks_connect_as(
+    proxy: &str,
+    host: &str,
+    port: u16,
+    isolation: Option<&str>,
+) -> Result<TcpStream, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let io = |e: std::io::Error| format!("socks: {e}");
     let mut s = TcpStream::connect(proxy).await.map_err(io)?;
-    s.write_all(&[5, 1, 0]).await.map_err(io)?;
+    match isolation {
+        Some(_) => s.write_all(&[5, 2, 0, 2]).await.map_err(io)?,
+        None => s.write_all(&[5, 1, 0]).await.map_err(io)?,
+    }
     let mut hello = [0u8; 2];
     s.read_exact(&mut hello).await.map_err(io)?;
-    if hello != [5, 0] {
-        return Err("socks: the proxy wants authentication".into());
+    match (hello, isolation) {
+        ([5, 0], _) => {}
+        ([5, 2], Some(user)) => {
+            let user = &user.as_bytes()[..user.len().min(255)];
+            let mut auth = vec![1, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.extend_from_slice(&[1, b'x']);
+            s.write_all(&auth).await.map_err(io)?;
+            let mut ok = [0u8; 2];
+            s.read_exact(&mut ok).await.map_err(io)?;
+            if ok[1] != 0 {
+                return Err("socks: the proxy refused the isolation credentials".into());
+            }
+        }
+        _ => return Err("socks: the proxy wants authentication".into()),
     }
     let mut req = vec![5, 1, 0];
     match host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -257,8 +286,9 @@ fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
         .max_frame_size(Some(cap))
 }
 
-/// Open a websocket to a relay, through the guard.
-pub async fn connect(url: &str) -> Result<Ws, String> {
+/// Open a websocket to a relay, through the guard; under Tor, on a circuit
+/// of its own for `isolation`.
+pub async fn connect(url: &str, isolation: Option<&str>) -> Result<Ws, String> {
     let u = Url::parse(url).map_err(|e| e.to_string())?;
     if let Some(proxy) = tor_proxy() {
         let dial = async {
@@ -279,7 +309,7 @@ pub async fn connect(url: &str) -> Result<Ws, String> {
             {
                 return Err(format!("refused: {ip} is a private address"));
             }
-            let tcp = socks_connect(&proxy, host, port).await?;
+            let tcp = socks_connect_as(&proxy, host, port, isolation).await?;
             let (ws, _) =
                 tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_config()), None)
                     .await
@@ -396,7 +426,7 @@ mod tests {
             "ws://127.0.0.1:1",
         ] {
             assert!(
-                connect(url).await.unwrap_err().starts_with("refused"),
+                connect(url, None).await.unwrap_err().starts_with("refused"),
                 "{url}"
             );
         }

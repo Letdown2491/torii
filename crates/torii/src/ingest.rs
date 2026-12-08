@@ -37,6 +37,12 @@ use crate::{net, pool, scope};
 /// Kinds where a p-tag means "addressed to you", collected for the inbox.
 pub const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
 const GIFT_WRAP: u16 = 1059;
+
+/// The SOCKS username that keeps a member's subscriptions on a Tor circuit
+/// of their own. It only goes to the local proxy.
+fn isolation(member: &PublicKey) -> String {
+    format!("torii-member-{}", &member.to_hex()[..16])
+}
 /// Gift wraps' created_at is randomized up to two days back (NIP-59), so the
 /// live window for them must reach further.
 const DM_LOOKBACK: Duration = Duration::from_secs(72 * 3600);
@@ -332,25 +338,32 @@ impl Ingest {
                     .authors(chunk.to_vec())
                     .kinds(kinds.clone())
                     .since(since);
-                self.spawn_sub(&mut tasks, url, f, &gate, Source::Feed);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Feed, None);
                 subs += 1;
             }
         }
         // Inbox and DM relays are the members' own, not the source fleet, so
         // they aren't profiled.
+        // One REQ per member, never one naming several: a relay would learn
+        // that they share this relay, and who gets DMs. Under Tor each
+        // member also gets their own connection and circuit.
         for (url, mems) in &inbox {
-            let f = Filter::new()
-                .pubkeys(mems.clone())
-                .kinds(INBOX_KINDS.map(Kind::from))
-                .since(since);
-            self.spawn_sub(&mut tasks, url, f, &gate, Source::Inbox);
+            for m in mems {
+                let f = Filter::new()
+                    .pubkey(*m)
+                    .kinds(INBOX_KINDS.map(Kind::from))
+                    .since(since);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Inbox, Some(isolation(m)));
+            }
         }
         for (url, mems) in &dms {
-            let f = Filter::new()
-                .pubkeys(mems.clone())
-                .kind(Kind::from(GIFT_WRAP))
-                .since(dm_since);
-            self.spawn_sub(&mut tasks, url, f, &gate, Source::Dms);
+            for m in mems {
+                let f = Filter::new()
+                    .pubkey(*m)
+                    .kind(Kind::from(GIFT_WRAP))
+                    .since(dm_since);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Dms, Some(isolation(m)));
+            }
         }
         if backfill {
             let this = self.clone();
@@ -378,6 +391,7 @@ impl Ingest {
         f: Filter,
         gate: &pool::DialGate,
         source: Source,
+        isolation: Option<String>,
     ) {
         let this = self.clone();
         let (url, started) = (url.to_string(), std::time::Instant::now());
@@ -387,6 +401,7 @@ impl Ingest {
             url.clone(),
             f,
             gate.clone(),
+            isolation,
             move |got| match got {
                 pool::Got::Event(ev) => {
                     this.keep(&ev);

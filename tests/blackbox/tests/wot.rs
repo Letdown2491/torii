@@ -72,11 +72,13 @@ async fn hidden_mentions_fetch_nothing_and_future_events_are_refused() {
     let a_hex = pk(&a);
     let first = event_at(&s, 1, "hello A", &[&["p", &a_hex]], now() - 600);
     a_read.seed(&first);
+    // Seeded before torii starts: a stored event only reaches a REQ that
+    // comes after it.
+    let control = event_at(&f, 1, "from F", &[&["p", &a_hex]], now() - 500);
+    a_read.seed(&control);
 
     let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc.url]).wot_inbox(true)).await;
     let mut ca = t.authed(&a).await;
-    let control = event_at(&f, 1, "from F", &[&["p", &a_hex]], now() - 500);
-    a_read.seed(&control);
     let (cid, fid) = (control.id.to_hex(), first.id.to_hex());
     ca.query_until(json!({"#p": [a_hex]}), std::time::Duration::from_secs(90), "the filter to hide S", |got| {
         has_id(got, &cid) && !has_id(got, &fid)
