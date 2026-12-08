@@ -17,6 +17,14 @@ use crate::{net, pool};
 
 const BLAST_RATE_MAX: usize = 60; // events a member may fan out per window
 const DM_RATE_MAX: usize = 120; // gift wraps a member may send per window
+
+/// What [`Outbox::forward_dm`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DmSend {
+    Sending,
+    Duplicate,
+    RateLimited,
+}
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_BLASTS: usize = 16;
 const MAX_RECIPIENTS: usize = 8; // tagged people notified per event
@@ -165,28 +173,40 @@ impl Outbox {
                 .any(|pk| self.view.access().admit(pk).is_some())
     }
 
+    /// Send a gift wrap member `who` published to its recipients' DM
+    /// relays, in the background. Decided now, so a client can be told: a
+    /// wrap already sent goes once, and past the member's DM rate it isn't
+    /// sent at all.
+    pub fn forward_dm(self: &Arc<Self>, who: PublicKey, ev: Event) -> DmSend {
+        // The wrap's author is a throwaway key: the gate is the member's
+        // connection, so rate-limit by who sent it.
+        let verdict = {
+            let mut s = self.state.lock().unwrap();
+            if s.dm_seen.contains(&ev.id) {
+                DmSend::Duplicate
+            } else if !s.dm_rate.allow(who, DM_RATE_MAX) {
+                DmSend::RateLimited
+            } else {
+                if s.dm_seen.len() >= MAX_DM_SEEN {
+                    s.dm_seen.clear();
+                }
+                s.dm_seen.insert(ev.id);
+                DmSend::Sending
+            }
+        };
+        if verdict == DmSend::Sending {
+            let this = self.clone();
+            tokio::spawn(async move { this.blast_dm(ev).await });
+        }
+        verdict
+    }
+
     /// An event member `who` published was accepted (stored, or already
     /// held). Send it on, in the background.
     pub fn on_member_publish(self: &Arc<Self>, who: PublicKey, ev: Event) {
         let this = self.clone();
         if is_gift_wrap(&ev) {
-            // The wrap's author is a throwaway key: the gate is the member's
-            // connection, so rate-limit by who sent it.
-            let allowed = {
-                let mut s = self.state.lock().unwrap();
-                if s.dm_seen.contains(&ev.id) || !s.dm_rate.allow(who, DM_RATE_MAX) {
-                    false
-                } else {
-                    if s.dm_seen.len() >= MAX_DM_SEEN {
-                        s.dm_seen.clear();
-                    }
-                    s.dm_seen.insert(ev.id);
-                    true
-                }
-            };
-            if allowed {
-                tokio::spawn(async move { this.blast_dm(ev).await });
-            }
+            let _ = self.forward_dm(who, ev);
             return;
         }
         if !self.blastable(&ev) {

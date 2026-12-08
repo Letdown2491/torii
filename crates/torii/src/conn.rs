@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::AppState;
+use crate::outbox::DmSend;
 use crate::scope::{Member, Saved, View, matches_nothing};
 use crate::serve::Ticket;
 
@@ -450,8 +451,16 @@ fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
     // A gift wrap for a non-member: route it, don't keep it.
     if state.outbox.route_only(&ev) {
         let id = ev.id;
-        state.outbox.on_member_publish(m.pubkey(), ev);
-        return vec![json!(["OK", id, true, ""])];
+        return match state.outbox.forward_dm(m.pubkey(), ev) {
+            DmSend::Sending => vec![json!(["OK", id, true, ""])],
+            DmSend::Duplicate => vec![json!(["OK", id, true, "duplicate: already sent"])],
+            DmSend::RateLimited => vec![json!([
+                "OK",
+                id,
+                false,
+                "rate-limited: too many DMs sent; try again in a few minutes"
+            ])],
+        };
     }
     // Fetch the notes a bookmark or pin list points at.
     if crate::hydrate::is_content_list(ev.kind) {

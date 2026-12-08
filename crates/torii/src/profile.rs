@@ -308,7 +308,7 @@ impl Reputation {
             serde_json::to_vec(&r.m)
         };
         if let Ok(b) = bytes {
-            crate::personal::save_atomic(&self.path, &b);
+            let _ = crate::personal::save_atomic(&self.path, &b);
         }
     }
 }

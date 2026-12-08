@@ -5,7 +5,6 @@
 //! sending them on.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -290,7 +289,12 @@ pub async fn private_lists(
         .iter()
         .filter_map(|t| crate::hydrate::pointer_from_tag(t))
         .collect();
-    d.app.personal.set_private_refs(&m.pubkey(), b.tags);
+    if let Err(e) = d.app.personal.set_private_refs(&m.pubkey(), b.tags) {
+        return text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("couldn't save: {e}"),
+        );
+    }
     // Fetch what they point at, in the background.
     tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
     StatusCode::NO_CONTENT.into_response()
@@ -427,7 +431,12 @@ pub async fn dismiss(
     let Ok(id) = EventId::from_hex(&b.id) else {
         return text_error(StatusCode::BAD_REQUEST, "invalid event id");
     };
-    d.app.personal.dismiss(&m.pubkey(), &id);
+    if let Err(e) = d.app.personal.dismiss(&m.pubkey(), &id) {
+        return text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("couldn't save: {e}"),
+        );
+    }
     json_ok(json!({"ok": true}))
 }
 
@@ -450,22 +459,25 @@ pub async fn export(
         Err(r) => return r,
     };
     let (full, dms) = (q.scope == "full", q.dms == "1");
-    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(64);
     let view = d.app.view.clone();
     tokio::task::spawn_blocking(move || {
         let r = view.export(&m, full, dms, |ev| {
             let mut line = serde_json::to_vec(ev).unwrap_or_default();
             line.push(b'\n');
             // A closed channel means the download was dropped.
-            tx.blocking_send(Bytes::from(line)).is_ok()
+            tx.blocking_send(Ok(Bytes::from(line))).is_ok()
         });
         if let Err(e) = r {
             eprintln!("export: {e}");
+            // An error in the stream aborts the response before its end, so
+            // the browser reports a failed download instead of saving a file
+            // that looks complete.
+            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
         }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
-    });
+    let stream =
+        futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
     (
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
@@ -502,34 +514,58 @@ pub async fn file_import(
     let view = d.app.view.clone();
     let stats = d.app.ingest_stats.clone();
     let counts = tokio::task::spawn_blocking(move || {
-        let (mut imported, mut duplicate, mut invalid) = (0usize, 0usize, 0usize);
+        let mut c = ImportCounts::default();
         let stream = serde_json::Deserializer::from_slice(&body).into_iter::<Event>();
         for ev in stream {
-            if imported + duplicate + invalid >= MAX_IMPORT_EVENTS {
+            if c.imported + c.duplicate + c.invalid + c.failed >= MAX_IMPORT_EVENTS {
+                c.truncated = true;
                 break;
             }
             // A broken stream can't be resynced past this point.
             let Ok(ev) = ev else {
-                invalid += 1;
+                c.invalid += 1;
                 break;
             };
             if ev.verify().is_err() {
-                invalid += 1;
+                c.invalid += 1;
                 continue;
             }
-            if view.ingest(&ev) {
-                stats.record();
-                imported += 1;
-            } else {
-                duplicate += 1;
+            match view.ingest_outcome(&ev) {
+                crate::scope::Ingested::New => {
+                    stats.record();
+                    c.imported += 1;
+                }
+                crate::scope::Ingested::Skipped => c.duplicate += 1,
+                crate::scope::Ingested::Failed(e) => {
+                    c.failed += 1;
+                    c.error.get_or_insert(e);
+                }
             }
         }
-        (imported, duplicate, invalid)
+        c
     })
     .await;
     d.file_imports.lock().unwrap().remove(&pk);
-    let (imported, duplicate, invalid) = counts.unwrap_or_default();
-    json_ok(json!({"imported": imported, "duplicate": duplicate, "invalid": invalid}))
+    match counts {
+        Ok(c) => json_ok(c),
+        Err(e) => text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("the import stopped: {e}"),
+        ),
+    }
+}
+
+/// What a file import did. `truncated` when it stopped at the event cap;
+/// `failed` events the store refused, with the first reason.
+#[derive(Serialize, Default)]
+struct ImportCounts {
+    imported: usize,
+    duplicate: usize,
+    invalid: usize,
+    failed: usize,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -595,7 +631,14 @@ pub async fn trust(
         if !view.set_trust(pk, target, &b.mode) {
             return text_error(StatusCode::CONFLICT, "trust list is full (max 5000)");
         }
-        crate::personal::save_atomic(&d.app.personal.trust_path(), &view.trust_json());
+        if let Err(e) =
+            crate::personal::save_atomic(&d.app.personal.trust_path(), &view.trust_json())
+        {
+            return text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("applied, but couldn't be saved, so it will be lost on restart: {e}"),
+            );
+        }
         // Their mentions were held back from hydration; fetch for them now.
         if b.mode == "allow" {
             for ev in tokio::task::block_in_place(|| view.held_mentions(pk, target, 200)) {

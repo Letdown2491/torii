@@ -341,8 +341,17 @@ impl Dash {
 }
 
 /// `/healthz`: up or not, and nothing else.
-pub async fn health() -> Response {
-    json_ok(json!({"status": "ok"}))
+/// 200 while torii serves. A move from 0.38 that stopped partway is named
+/// in `warnings`: torii serves, but without the events it didn't move.
+pub async fn health(State(app): State<Arc<AppState>>) -> Response {
+    let mut out = json!({"status": "ok"});
+    if let Some(p) = crate::upgrade::progress(&app.cfg.data_dir)
+        && !p.done
+        && let Some(why) = p.short_of_disk.or(p.last_error)
+    {
+        out["warnings"] = json!([format!("the move from 0.38 is incomplete: {why}")]);
+    }
+    json_ok(out)
 }
 
 /// Who am I: what the page uses to decide what to show. No network.

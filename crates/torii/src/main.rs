@@ -398,11 +398,17 @@ async fn main() -> anyhow::Result<()> {
         cfg.discovery.relays.clone()
     };
     let personal = Arc::new(personal::Personal::load(&cfg.data_dir));
-    if let Ok(b) = std::fs::read(personal.trust_path()) {
-        view.load_trust(&b);
+    // A file that doesn't parse is moved aside, so the next change doesn't
+    // overwrite every member's lists with just that change.
+    if let Ok(b) = std::fs::read(personal.trust_path())
+        && !view.load_trust(&b)
+    {
+        personal::set_aside(&personal.trust_path(), "not the expected JSON");
     }
-    if let Ok(b) = std::fs::read(personal.threads_path()) {
-        view.load_threads(&b);
+    if let Ok(b) = std::fs::read(personal.threads_path())
+        && !view.load_threads(&b)
+    {
+        personal::set_aside(&personal.threads_path(), "not the expected JSON");
     }
     let own = Arc::new(own::OwnHosts::new(&cfg));
     let outbox = Arc::new(outbox::Outbox::new(

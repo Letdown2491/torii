@@ -2,6 +2,9 @@
 // /assets/signer.js (the NIP-46 client).
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
+// The server's reason for a failed request: errors are plain text (or JSON
+// with an error field), never to be parsed as the success shape.
+async function errText(r){ const t=await r.text().catch(()=>''); try{ const j=JSON.parse(t); if(j&&j.error) return j.error; }catch(e){} return t.trim()||('HTTP '+r.status); }
 const bytes=b=>b<1048576?(b/1024).toFixed(0)+' KiB':b<1073741824?(b/1048576).toFixed(1)+' MiB':(b/1073741824).toFixed(2)+' GiB';
 const host=u=>(u||'').replace(/^wss?:\/\//,'');
 // center-truncate long strings (e.g. onion URLs): keep the head and the tail
@@ -36,7 +39,9 @@ function renderUpgrade(u){
     $('upgraded-text').innerHTML='<b>Your events moved over from torii 0.38.</b> '+fmt(u.moved)+' events are in the new store'+(skipped?' ('+fmt(skipped)+' expired or unreadable ones were left behind)':'')+'. The old store ('+mb+' MB, in <code>'+esc(u.oldPath)+'</code>) is no longer used.';
     $('upgraded-delete').hidden=false;
   }else{
-    $('upgraded-text').innerHTML='<b>Your events from torii 0.38 haven\'t moved over yet.</b> The new store '+esc(u.shortOfDisk)+'. Free some space and restart torii to try again.';
+    $('upgraded-text').innerHTML=u.shortOfDisk
+      ? '<b>Your events from torii 0.38 haven\'t moved over yet.</b> The new store '+esc(u.shortOfDisk)+'. Free some space and restart torii to try again.'
+      : '<b>Moving your events from torii 0.38 stopped partway</b> ('+fmt(u.moved)+' moved so far): '+esc(u.lastError||'unknown error')+'. torii carries on without the rest and tries again at the next start.';
     $('upgraded-delete').hidden=true;
   }
 }
@@ -363,9 +368,14 @@ $('imp_btn').onclick=async function(){
   this.disabled=true; $('imp_note').textContent='importing…';
   try{
     const r=await fetch('/api/import/file',{method:'POST',body:f});
-    const j=await r.json();
-    if(r.ok){ $('imp_note').textContent='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped'; evFetch('outbox',false); }
-    else $('imp_note').textContent='import failed';
+    if(r.ok){
+      const j=await r.json();
+      let t='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped';
+      if(j.failed) t+=' · '+fmt(j.failed)+' failed ('+j.error+')';
+      if(j.truncated) t+=' · stopped at the import limit; import the rest separately';
+      $('imp_note').textContent=t; evFetch('outbox',false);
+    }
+    else $('imp_note').textContent='import failed: '+await errText(r);
   }catch(e){ $('imp_note').textContent='import failed'; }
   this.disabled=false;
 };
@@ -376,7 +386,7 @@ boot();
 // controls
 document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',async()=>{
   const act=b.dataset.act,old=b.innerHTML;b.disabled=true;
-  try{ await fetch('/api/control?action='+act,{method:'POST'}); b.innerHTML='<span class="g">✓</span> started'; }
+  try{ const r=await fetch('/api/control?action='+act,{method:'POST'}); if(r.ok) b.innerHTML='<span class="g">✓</span> started'; else { b.innerHTML='failed'; b.title=await errText(r); } }
   catch(e){ b.innerHTML='error'; }
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));
@@ -741,7 +751,8 @@ async function saveSettings(){
   const notes=[$('savenote'),$('savenote2'),$('retnote')];
   const say=(txt,ok)=>notes.forEach(n=>{ if(n){ n.textContent=txt; n.style.color=ok?'var(--jade)':'var(--shu-ink)'; } });
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    const j=await r.json(); say(r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status)), r.ok);
+    if(!r.ok){ say('Error: '+await errText(r), false); return; }
+    const j=await r.json(); say('✓ '+(j.note||'saved'), true);
     if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the Trust tab live
   }catch(e){ say('Error saving', false); }
 }

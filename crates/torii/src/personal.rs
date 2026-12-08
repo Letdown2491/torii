@@ -85,20 +85,18 @@ impl Personal {
 
     /// Hide an inbox item from one member's inbox page. The event stays: it
     /// may be in someone else's view. Ignored past the cap.
-    pub fn dismiss(&self, member: &PublicKey, id: &EventId) {
+    pub fn dismiss(&self, member: &PublicKey, id: &EventId) -> std::io::Result<()> {
         let snapshot = {
             let mut d = self.dismissed.lock().unwrap();
             let mine = d.entry(member.to_hex()).or_default();
             let id = id.to_hex();
             if !mine.contains_key(&id) && mine.len() >= MAX_DISMISSED_PER_MEMBER {
-                return;
+                return Ok(());
             }
             mine.insert(id, true);
-            serde_json::to_vec(&*d)
+            serde_json::to_vec(&*d)?
         };
-        if let Ok(b) = snapshot {
-            save_atomic(&self.dir.join(DISMISSED), &b);
-        }
+        save_atomic(&self.dir.join(DISMISSED), &snapshot)
     }
 
     /// The ids a member has dismissed.
@@ -116,7 +114,11 @@ impl Personal {
     /// Replace a member's private-list references with the e and a tags the
     /// dashboard decrypted. Replacing, not merging, lets a removed bookmark
     /// lose its protection on the next sync.
-    pub fn set_private_refs(&self, member: &PublicKey, tags: Vec<Vec<String>>) {
+    pub fn set_private_refs(
+        &self,
+        member: &PublicKey,
+        tags: Vec<Vec<String>>,
+    ) -> std::io::Result<()> {
         let mut seen = HashSet::new();
         let kept: Vec<Vec<String>> = tags
             .into_iter()
@@ -127,11 +129,9 @@ impl Personal {
         let snapshot = {
             let mut p = self.private.lock().unwrap();
             p.insert(member.to_hex(), PrivateRefs { tags: kept });
-            serde_json::to_vec(&*p)
+            serde_json::to_vec(&*p)?
         };
-        if let Ok(b) = snapshot {
-            save_atomic(&self.dir.join(PRIVATE), &b);
-        }
+        save_atomic(&self.dir.join(PRIVATE), &snapshot)
     }
 
     /// Keep `ids`, the current comments on the article at `coord`, from
@@ -187,7 +187,7 @@ impl Personal {
         }
         let bytes = serde_json::to_vec(&*self.comments.lock().unwrap());
         if let Ok(b) = bytes {
-            save_atomic(&self.dir.join(COMMENTS), &b);
+            let _ = save_atomic(&self.dir.join(COMMENTS), &b);
         }
     }
 
@@ -262,7 +262,7 @@ impl Personal {
             serde_json::to_vec(&*b)
         };
         if let Ok(b) = snapshot {
-            save_atomic(&self.dir.join(BLASTS), &b);
+            let _ = save_atomic(&self.dir.join(BLASTS), &b);
         }
     }
 
@@ -286,16 +286,37 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
         return T::default();
     };
     serde_json::from_slice(&b).unwrap_or_else(|e| {
-        eprintln!(
-            "state: {} is corrupt and is being ignored ({e}); it will be overwritten on the next save",
-            path.display()
-        );
+        set_aside(path, &e.to_string());
         T::default()
     })
 }
 
+/// Move a state file that doesn't parse out of the way, so the next save
+/// doesn't overwrite what might still be recovered by hand.
+pub fn set_aside(path: &Path, why: &str) {
+    let mut to = path.as_os_str().to_os_string();
+    to.push(format!(
+        ".corrupt-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    ));
+    let to = PathBuf::from(to);
+    match std::fs::rename(path, &to) {
+        Ok(()) => eprintln!(
+            "state: WARNING {} doesn't parse ({why}); moved it to {} and starting empty",
+            path.display(),
+            to.display()
+        ),
+        Err(e) => eprintln!(
+            "state: WARNING {} doesn't parse ({why}) and couldn't be moved aside ({e}); the next save will overwrite it",
+            path.display()
+        ),
+    }
+}
+
 /// Write through a unique temp file, synced, then renamed into place.
-pub fn save_atomic(path: &Path, bytes: &[u8]) {
+pub fn save_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", crate::dashboard::random_hex::<6>()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
@@ -309,10 +330,10 @@ pub fn save_atomic(path: &Path, bytes: &[u8]) {
         }
         Ok(())
     };
-    if let Err(e) = write() {
+    write().inspect_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         eprintln!("state: cannot write {}: {e}", path.display());
-    }
+    })
 }
 
 #[cfg(test)]

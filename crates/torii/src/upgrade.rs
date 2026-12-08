@@ -39,6 +39,9 @@ pub struct Progress {
     /// Set when a start skipped the move for lack of disk space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_of_disk: Option<String>,
+    /// Why the last attempt stopped, if it failed partway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 fn progress_path(data_dir: &Path) -> PathBuf {
@@ -70,7 +73,7 @@ pub fn status(data_dir: &Path) -> Option<serde_json::Value> {
         return None;
     }
     let p = progress(data_dir)?;
-    if !p.done && p.short_of_disk.is_none() {
+    if !p.done && p.short_of_disk.is_none() && p.last_error.is_none() {
         return None;
     }
     Some(serde_json::json!({
@@ -79,6 +82,7 @@ pub fn status(data_dir: &Path) -> Option<serde_json::Value> {
         "expired": p.expired,
         "unreadable": p.unreadable,
         "shortOfDisk": p.short_of_disk,
+        "lastError": p.last_error,
         "oldBytes": bytes,
         "oldPath": old.display().to_string(),
     }))
@@ -104,9 +108,22 @@ pub fn delete_old(data_dir: &Path) -> Result<u64, String> {
 /// Move what's left of 0.38's store into `store`. Blocking: run it before
 /// torii serves. Errors leave the progress saved, for the next start.
 pub fn run(store: &Store, data_dir: &Path) -> Result<Progress, String> {
+    run_once(store, data_dir).inspect_err(|e| {
+        // Saved for the dashboard: torii serves without the rest of the old
+        // events, and the owner should know why.
+        let mut p = progress(data_dir).unwrap_or_default();
+        if p.short_of_disk.is_none() {
+            p.last_error = Some(e.clone());
+            let _ = save_progress(data_dir, &p);
+        }
+    })
+}
+
+fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
     let old = data_dir.join(OLD_DIR);
     let mut p = progress(data_dir).unwrap_or_default();
     p.short_of_disk = None;
+    p.last_error = None;
     let need = (Legacy::data_bytes(&old) as f64 * ROOM) as u64;
     let have = torii_store::available_bytes(data_dir).unwrap_or(u64::MAX);
     let need_now = need.saturating_sub(store.file_bytes().unwrap_or(0));

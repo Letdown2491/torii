@@ -215,9 +215,9 @@ async fn export_and_import_round_trip() {
     bad["content"] = json!("tampered");
     let upload = format!("{}{}\n", export, bad);
     let r = d2.post_raw("/api/import/file", upload.clone()).await;
-    assert_eq!(r.json(), json!({"imported": 3, "duplicate": 0, "invalid": 1}), "{}", r.text);
+    assert_eq!(r.json(), json!({"imported": 3, "duplicate": 0, "invalid": 1, "failed": 0, "truncated": false}), "{}", r.text);
     let r = d2.post_raw("/api/import/file", export).await;
-    assert_eq!(r.json(), json!({"imported": 0, "duplicate": 3, "invalid": 0}), "{}", r.text);
+    assert_eq!(r.json(), json!({"imported": 0, "duplicate": 3, "invalid": 0, "failed": 0, "truncated": false}), "{}", r.text);
     let mut c2 = t2.authed(&a).await;
     let got = c2.query(json!({"authors": [a_hex]})).await;
     assert!(mine.iter().all(|e| has_id(&got, &e.id.to_hex())), "imported notes aren't readable");

@@ -281,6 +281,10 @@ impl Inner {
             if let Some(ev) = self.get_in(&w, id.as_bytes())? {
                 self.remove_in(&mut w, &ev)?;
                 n += 1;
+            } else if self.events.delete(&mut w, id.as_bytes())? {
+                // A body that doesn't decode: its index entries can't be
+                // worked out, but they lead nowhere once it's gone.
+                n += 1;
             }
         }
         w.commit()?;
@@ -318,12 +322,19 @@ impl Inner {
         }
     }
 
+    /// The event stored under `id`. A body that doesn't decode is treated as
+    /// missing (and reported): one bad record mustn't fail every query whose
+    /// scan reaches it, or stop retention for good.
     fn get_in(&self, txn: &RoTxn, id: &[u8]) -> Result<Option<Event>> {
         match self.events.get(txn, id)? {
             None => Ok(None),
-            Some(raw) => Event::from_json(raw)
-                .map(Some)
-                .map_err(|_| Error::Corrupt(hex(id))),
+            Some(raw) => match Event::from_json(raw) {
+                Ok(ev) => Ok(Some(ev)),
+                Err(_) => {
+                    corrupt(id);
+                    Ok(None)
+                }
+            },
         }
     }
 
@@ -495,7 +506,8 @@ impl Inner {
                 EventId::from_slice(&tail_id(key)),
                 PublicKey::from_slice(val),
             ) else {
-                return Err(Error::Corrupt(hex(&tail_id(key))));
+                corrupt(&tail_id(key));
+                continue;
             };
             out.push(Stub {
                 id,
@@ -961,6 +973,30 @@ fn replay(copy: &Inner, ops: &[Op]) -> Result<()> {
     Ok(())
 }
 
+/// Report a record that doesn't decode, at most once a minute, with how
+/// many were met since the last report.
+fn corrupt(id: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 60
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        SEEN.fetch_sub(seen, Ordering::Relaxed);
+        eprintln!(
+            "store: WARNING skipped {seen} record(s) that don't decode (latest {}); they are left out of results",
+            hex(id)
+        );
+    }
+}
+
 /// `<dir>.<suffix>`, beside the store directory.
 fn sibling(dir: &Path, suffix: &str) -> PathBuf {
     let mut s = dir.as_os_str().to_os_string();
@@ -1183,5 +1219,50 @@ mod disk_tests {
         let free = super::available_bytes(&dir).expect("statvfs on the temp dir");
         assert!(free > 0);
         assert_eq!(super::available_bytes(&dir.join("no-such-dir-here")), None);
+    }
+}
+
+#[cfg(test)]
+mod corrupt_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_doesnt_decode_is_skipped_and_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let keys = Keys::generate();
+        let evs: Vec<Event> = (0..3)
+            .map(|i| {
+                EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                    .custom_created_at(Timestamp::from(1_700_000_000 + i))
+                    .finalize(&keys)
+                    .unwrap()
+            })
+            .collect();
+        store.save_many(&evs).unwrap();
+        // Damage the middle one's body, leaving its index entries.
+        store
+            .with(|i| {
+                let mut w = i.env.write_txn()?;
+                i.events.put(&mut w, evs[1].id.as_bytes(), b"{not json")?;
+                w.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        let got = store
+            .query(&Filter::new().kind(Kind::TextNote), 10, |_, _| true)
+            .unwrap();
+        let ids: Vec<EventId> = got.iter().map(|e| e.id).collect();
+        assert_eq!(
+            ids,
+            vec![evs[2].id, evs[0].id],
+            "the query failed or kept the bad record"
+        );
+        assert_eq!(store.get(&evs[1].id).unwrap(), None);
+        assert_eq!(
+            store.delete(&[evs[1].id]).unwrap(),
+            1,
+            "the bad record couldn't be deleted"
+        );
     }
 }

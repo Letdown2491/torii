@@ -93,6 +93,15 @@ impl Access {
     }
 }
 
+/// What [`View::ingest_outcome`] did with an event.
+pub enum Ingested {
+    New,
+    /// Already here, superseded, or not kept (ephemeral, expired, unwanted).
+    Skipped,
+    /// The store refused it.
+    Failed(String),
+}
+
 /// What saving an event did.
 pub enum Saved {
     /// Newly stored (or, for ephemeral kinds, accepted): broadcast it.
@@ -306,9 +315,10 @@ impl View {
     }
 
     /// Load the overrides saved in Go torii's format.
-    pub fn load_trust(&self, json: &[u8]) {
+    /// False if the file doesn't parse.
+    pub fn load_trust(&self, json: &[u8]) -> bool {
         let Ok(raw) = serde_json::from_slice::<HashMap<String, TrustJson>>(json) else {
-            return;
+            return false;
         };
         let keys = |v: Option<Vec<String>>| -> HashSet<PublicKey> {
             v.unwrap_or_default()
@@ -328,13 +338,14 @@ impl View {
                 );
             }
         }
+        true
     }
 
-    /// The overrides in Go torii's format, to save.
     /// Load Go torii's threads.json: member hex -> event id hex -> true.
-    pub fn load_threads(&self, json: &[u8]) {
+    /// False if the file doesn't parse.
+    pub fn load_threads(&self, json: &[u8]) -> bool {
         let Ok(raw) = serde_json::from_slice::<HashMap<String, HashMap<String, bool>>>(json) else {
-            return;
+            return false;
         };
         let mut t = self.threads.write().unwrap();
         for (member, ids) in raw {
@@ -346,6 +357,7 @@ impl View {
                 t.insert(m, std::sync::Arc::new(set));
             }
         }
+        true
     }
 
     /// The thread context to save, if it changed since the last call.
@@ -439,6 +451,7 @@ impl View {
             .is_some_and(|s| s.contains(id))
     }
 
+    /// The overrides in Go torii's format, to save.
     pub fn trust_json(&self) -> Vec<u8> {
         let hexes = |s: &HashSet<PublicKey>| {
             (!s.is_empty()).then(|| s.iter().map(|k| k.to_hex()).collect())
@@ -993,23 +1006,31 @@ impl View {
     /// Save an event fetched from another relay (already verified). True if
     /// it is new here, so live subscribers should get it.
     pub fn ingest(&self, ev: &Event) -> bool {
-        if self.nearly_full.load(Ordering::Relaxed)
-            || ev.kind.is_ephemeral()
+        matches!(self.ingest_outcome(ev), Ingested::New)
+    }
+
+    /// [`ingest`](Self::ingest), telling a store failure apart from an
+    /// event that was already here or isn't kept.
+    pub fn ingest_outcome(&self, ev: &Event) -> Ingested {
+        if self.nearly_full.load(Ordering::Relaxed) {
+            return Ingested::Failed("the store is nearly full".into());
+        }
+        if ev.kind.is_ephemeral()
             || torii_store::expired(ev, Timestamp::now().as_secs())
             || !self.worth_keeping(ev)
         {
-            return false;
+            return Ingested::Skipped;
         }
         match self.store_event(ev) {
-            Ok(Saved::New) => true,
-            Ok(_) => false,
+            Ok(Saved::New) => Ingested::New,
+            Ok(_) => Ingested::Skipped,
             Err(e) if e.is_full() => {
                 self.nearly_full.store(true, Ordering::Relaxed);
-                false
+                Ingested::Failed(e.to_string())
             }
             Err(e) => {
                 eprintln!("store: saving {}: {e}", ev.id);
-                false
+                Ingested::Failed(e.to_string())
             }
         }
     }

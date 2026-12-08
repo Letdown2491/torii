@@ -207,7 +207,7 @@ pub fn start(state: Arc<AppState>) {
 /// Save thread context and kept comments if they changed.
 pub fn flush(state: &AppState) {
     if let Some(b) = state.view.threads_json_if_changed() {
-        crate::personal::save_atomic(&state.personal.threads_path(), &b);
+        let _ = crate::personal::save_atomic(&state.personal.threads_path(), &b);
     }
     state.personal.flush_comments();
 }
