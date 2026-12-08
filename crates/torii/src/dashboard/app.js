@@ -316,7 +316,7 @@ async function n46Done(S){
 async function n46Scan(){
   n46Stop(); n46Msg('');
   $('n46pastepane').hidden=true; $('n46scanpane').hidden=false;
-  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], ...n46Meta(), onAuthUrl:n46Auth}); }catch(e){ n46Msg(e.message); return; }
+  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], ...n46Meta(), onAuthUrl:n46Auth, remember:$('n46remember').checked}); }catch(e){ n46Msg(e.message); return; }
   n46conn=c;
   $('n46link').href=c.uri; $('n46qrlink').href=c.uri; $('n46qr').removeAttribute('src');
   try{ const svg=await (await fetch('/api/qr',{method:'POST',body:c.uri})).text(); $('n46qr').src='data:image/svg+xml;base64,'+btoa(svg); }catch(e){}
@@ -330,7 +330,7 @@ async function n46Connect(){
   n46Stop();
   const uri=$('n46uri').value.trim(); if(!uri) return;
   $('n46go').disabled=true; n46Msg('Connecting to your signer. Approve it there if it asks…');
-  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth,meta:n46Meta()})); }
+  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth,meta:n46Meta(),remember:$('n46remember').checked})); }
   catch(e){ n46Msg(e.message||'Could not connect to the signer.'); }
   $('n46go').disabled=false;
 }

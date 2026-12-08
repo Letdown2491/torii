@@ -66,6 +66,9 @@ fn check(r: &Value, bunker: &FakeBunker) {
     assert_eq!(r["restoredPubkey"], me, "a reload lost the signer: {r}");
     assert_eq!(r["restoredLogin"]["status"], 200, "{r}");
     assert_eq!(r["afterForget"], true, "{r}");
+    assert_eq!(r["keptForTabOnly"], true, "a session nobody asked to remember was kept in localStorage: {r}");
+    assert_eq!(r["rememberedRestores"], true, "{r}");
+    assert_eq!(r["expiredRefused"], true, "an expired session was restored or kept: {r}");
     // NIP-46: asked where to talk after connecting, told when the session ends.
     let m = bunker.methods();
     assert!(m.contains(&"switch_relays".to_string()), "never asked switch_relays: {m:?}");
