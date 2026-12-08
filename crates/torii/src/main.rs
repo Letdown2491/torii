@@ -4,6 +4,7 @@
 
 mod config;
 mod conn;
+mod dashboard;
 mod ingest;
 mod net;
 mod nip86;
@@ -11,7 +12,9 @@ mod outbox;
 mod pool;
 mod retention;
 mod scope;
+mod stats;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,7 +45,25 @@ pub struct AppState {
     pub outbox: Arc<outbox::Outbox>,
     pub live: broadcast::Sender<Arc<Event>>,
     pub config_path: PathBuf,
+    /// The config at startup, for when the file can't be read later.
     pub cfg: Config,
+    pub wake: stats::Wake,
+    pub ingest_stats: Arc<stats::IngestStats>,
+}
+
+impl AppState {
+    /// Apply a saved config to the running relay: the member list, the WoT
+    /// filter switch, and a fresh resolve and trust load. Retention reads the
+    /// file on each pass.
+    pub fn apply_config(&self) -> anyhow::Result<()> {
+        let cfg = Config::load(&self.config_path)?;
+        self.view.access().set(cfg.member_keys());
+        self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
+        self.wake.resolve.notify_one();
+        self.wake.wot.notify_one();
+        eprintln!("settings: reloaded and applied live");
+        Ok(())
+    }
 }
 
 fn config_path() -> PathBuf {
@@ -107,6 +128,9 @@ async fn root(
         )
             .into_response();
     }
+    if state.cfg.dashboard.listen_addr.is_empty() {
+        return dashboard::index();
+    }
     (StatusCode::OK, "torii: connect with a nostr client").into_response()
 }
 
@@ -164,31 +188,50 @@ async fn main() -> anyhow::Result<()> {
         live,
         config_path: path,
         cfg: cfg.clone(),
+        wake: stats::Wake::default(),
+        ingest_stats: Arc::default(),
     });
 
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
     tokio::spawn(retention::run(state.clone()));
     tokio::spawn(retention::compact_loop(state.clone()));
+    tokio::spawn(state.ingest_stats.clone().run());
 
-    let app = Router::new()
+    // The dashboard shares the relay port unless it has an address of its own,
+    // which keeps the sign-in and settings off a public relay port.
+    let mut app = Router::new()
         .route("/", get(root).post(management))
-        .route("/healthz", get(|| async { "ok" }))
-        .with_state(state);
+        .route("/healthz", get(dashboard::health))
+        .with_state(state.clone());
+    if cfg.dashboard.listen_addr.is_empty() {
+        app = app.merge(dashboard::router(state.clone()));
+    } else {
+        let (s, addr) = (state.clone(), cfg.dashboard.listen_addr.clone());
+        tokio::spawn(async move {
+            if let Err(e) = dashboard::serve_apart(s, addr).await {
+                eprintln!("dashboard: {e}");
+                std::process::exit(1);
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     eprintln!(
         "torii {} listening on {}",
         env!("CARGO_PKG_VERSION"),
         cfg.listen_addr
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    })
+    .await?;
     Ok(())
 }

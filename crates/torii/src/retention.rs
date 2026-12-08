@@ -48,7 +48,10 @@ pub async fn run(state: Arc<AppState>) {
             Ok(Err(e)) => eprintln!("gc: pass failed: {e}"),
             _ => {}
         }
-        tokio::time::sleep(every).await;
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = state.wake.gc.notified() => {}
+        }
     }
 }
 

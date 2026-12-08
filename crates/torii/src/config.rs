@@ -31,6 +31,11 @@ pub struct Config {
     pub ingest: Ingest,
     #[serde(default)]
     pub retention: Retention,
+    #[serde(default)]
+    pub tor: Tor,
+    /// Proxies whose X-Forwarded-For is believed (CIDRs or addresses).
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -52,7 +57,7 @@ pub struct Member {
 }
 
 /// `[ingest]`. Zero or missing values take Go torii's defaults in [`Config::load`].
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Ingest {
     #[serde(default)]
     pub kinds: Vec<u16>,
@@ -69,22 +74,100 @@ pub struct Ingest {
     /// Filter the inbox to the member's web of trust; unset means on.
     #[serde(default)]
     pub wot_inbox: Option<bool>,
+    // Kept and shown by the dashboard. TODO(port): negentropy reconcile,
+    // dead-relay avoidance, thread completion and comment backfill.
+    #[serde(default = "yes")]
+    pub negentropy_sync: bool,
+    #[serde(default)]
+    pub reconcile_hours: u64,
+    #[serde(default = "yes")]
+    pub avoid_dead_relays: bool,
+    #[serde(default)]
+    pub thread_completion: Option<bool>,
+    #[serde(default)]
+    pub comment_backfill: Option<bool>,
+}
+
+impl Default for Ingest {
+    fn default() -> Self {
+        Self {
+            kinds: Vec::new(),
+            refresh_minutes: 0,
+            initial_lookback_hours: 0,
+            backfill_page_size: 0,
+            backfill_max_pages: 0,
+            max_authors_per_req: 0,
+            wot_inbox: None,
+            negentropy_sync: true,
+            reconcile_hours: 0,
+            avoid_dead_relays: true,
+            thread_completion: None,
+            comment_backfill: None,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `[tor]`. TODO(port): dial through the SOCKS proxy when enabled.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Tor {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_socks5")]
+    pub socks5: String,
+    /// The hidden service's hostname file, to show the .onion address.
+    #[serde(default)]
+    pub onion_file: String,
+}
+
+impl Default for Tor {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            socks5: default_socks5(),
+            onion_file: String::new(),
+        }
+    }
+}
+
+fn default_socks5() -> String {
+    "127.0.0.1:9050".into()
 }
 
 /// `[retention]`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Retention {
     #[serde(default)]
     pub default_days: u64,
-    #[serde(default)]
+    /// 0 means no cap; missing means 10, as in Go torii.
+    #[serde(default = "default_global_max_gb")]
     pub global_max_gb: u64,
     #[serde(default)]
     pub gc_interval_minutes: u64,
-    /// None means the default tiers; an empty list means none.
+    /// Missing or empty means the default tiers.
     #[serde(default)]
     pub tiers: Option<Vec<RetentionTier>>,
     #[serde(default)]
     pub keep_forever: Vec<u16>,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            default_days: 0,
+            global_max_gb: default_global_max_gb(),
+            gc_interval_minutes: 0,
+            tiers: None,
+            keep_forever: Vec::new(),
+        }
+    }
+}
+
+fn default_global_max_gb() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,20 +193,25 @@ pub const DEFAULT_INGEST_KINDS: [u16; 19] = [
     30402, // classifieds
 ];
 
+/// The dashboard's three retention buckets.
+pub const TIER_NOTES: [u16; 6] = [1, 6, 16, 1111, 7, 9735];
+pub const TIER_MEDIA: [u16; 5] = [20, 21, 22, 34235, 34236];
+pub const TIER_LONG: [u16; 5] = [9802, 1337, 30023, 30818, 30402];
+
 /// The default retention tiers: notes 30 days, media 90, long-form 365.
 fn default_tiers() -> Vec<RetentionTier> {
     vec![
         RetentionTier {
             days: 30,
-            kinds: vec![1, 6, 16, 1111, 7, 9735],
+            kinds: TIER_NOTES.to_vec(),
         },
         RetentionTier {
             days: 90,
-            kinds: vec![20, 21, 22, 34235, 34236],
+            kinds: TIER_MEDIA.to_vec(),
         },
         RetentionTier {
             days: 365,
-            kinds: vec![9802, 1337, 30023, 30818, 30402],
+            kinds: TIER_LONG.to_vec(),
         },
     ]
 }
@@ -132,6 +220,9 @@ fn default_tiers() -> Vec<RetentionTier> {
 pub struct Dashboard {
     #[serde(default)]
     pub owner: String,
+    /// Serve the dashboard on this address instead of the relay port.
+    #[serde(default)]
+    pub listen_addr: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -177,11 +268,18 @@ impl Config {
         fix(&mut i.backfill_page_size, 200, 1000);
         fix(&mut i.backfill_max_pages, 20, 5000);
         fix(&mut i.max_authors_per_req, 50, 500);
+        fix(&mut i.reconcile_hours, 3, 720);
         let r = &mut cfg.retention;
         fix(&mut r.default_days, 90, 36500);
         fix(&mut r.gc_interval_minutes, 60, 10080);
-        if r.tiers.is_none() {
+        // As in Go torii: no tiers means the default tiers, and a tier without
+        // days uses default_days.
+        if r.tiers.as_ref().is_none_or(Vec::is_empty) {
             r.tiers = Some(default_tiers());
+        }
+        let default_days = r.default_days;
+        for t in r.tiers.iter_mut().flatten() {
+            fix(&mut t.days, default_days, 36500);
         }
         Ok(cfg)
     }
@@ -273,8 +371,36 @@ fn fix<T: PartialEq + PartialOrd + Default + Copy>(v: &mut T, default: T, max: T
 /// Rewrite the `[[members]]` list in the config file, keeping everything else,
 /// including each kept member's own settings.
 pub fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
+    edit(path, |doc| {
+        set_members(doc, members);
+        Ok(())
+    })
+}
+
+/// Edit the config file as a TOML table, keeping every key the edit doesn't
+/// touch, then check the result still loads before it replaces the file.
+pub fn edit(path: &Path, f: impl FnOnce(&mut toml::Table) -> Result<()>) -> Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut doc: toml::Table = toml::from_str(&text)?;
+    f(&mut doc)?;
+    let out = toml::to_string(&doc)?;
+    let _: Config = toml::from_str(&out).context("the edited config doesn't parse")?;
+    // Prefer a temp file and a rename. Under Docker the config is a bind-mounted
+    // file in a directory torii can't write, so fall back to writing in place,
+    // as Go torii does.
+    let tmp = path.with_extension("toml.tmp");
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Replace `[[members]]` with `members`, keeping each kept member's settings.
+fn set_members(doc: &mut toml::Table, members: &[PublicKey]) {
     let existing: Vec<toml::Table> = match doc.get("members") {
         Some(toml::Value::Array(a)) => a.iter().filter_map(|v| v.as_table().cloned()).collect(),
         _ => Vec::new(),
@@ -298,10 +424,17 @@ pub fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
         })
         .collect();
     doc.insert("members".into(), toml::Value::Array(list));
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, toml::to_string(&doc)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+}
+
+/// The table at `key` in `doc`, created if missing.
+pub fn table<'a>(doc: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+    let v = doc
+        .entry(key)
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !v.is_table() {
+        *v = toml::Value::Table(toml::Table::new());
+    }
+    v.as_table_mut().unwrap()
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # torii black-box suite
 
-These tests treat torii as a sealed box. They start the binary, then talk to it only the way clients and other relays do: websockets for NIP-01, NIP-42, NIP-45 and NIP-77, and HTTP for NIP-11, NIP-86 and `/healthz`. Nothing imports torii's code, so the same suite runs against the Go build (the reference, v0.38.0) and the Rust port.
+These tests treat torii as a sealed box. They start the binary, then talk to it only the way clients and other relays do: websockets for NIP-01, NIP-42, NIP-45 and NIP-77, and HTTP for NIP-11, NIP-86, `/healthz` and the dashboard's API. Nothing imports torii's code, so the same suite runs against the Go build (the reference, v0.38.0) and the Rust port.
 
 ## Running it
 
@@ -43,6 +43,7 @@ CI runs the suite against the Go build on every push and pull request.
 | `wot.rs` | The web-of-trust inbox filter and its direct-reply exception |
 | `retention.rs` | Tiered age pruning, and what is never pruned |
 | `nip86.rs` | Owner-only member management, applied live and persisted |
+| `dashboard.rs` | The dashboard page and its CSP, NIP-98 sign-in and its refusals, role gating, members' scoped stats, settings applied live and persisted |
 
 ## Writing tests
 

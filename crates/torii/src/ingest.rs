@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nostr::prelude::*;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::AppState;
@@ -50,9 +50,6 @@ pub struct Ingest {
     /// The running generation's tasks; replacing it aborts them.
     generation: Mutex<JoinSet<()>>,
     current: Mutex<BTreeSet<PublicKey>>,
-    /// TODO(port): the dashboard notifies this when a member's follow or
-    /// relay list changes there, as Go's TriggerResolve does.
-    resolve_now: Notify,
 }
 
 /// relay URL -> who to ask it about
@@ -64,7 +61,6 @@ impl Ingest {
             state,
             generation: Mutex::new(JoinSet::new()),
             current: Mutex::default(),
-            resolve_now: Notify::new(),
         })
     }
 
@@ -92,7 +88,7 @@ impl Ingest {
             let every = Duration::from_secs(self.conf().ingest.refresh_minutes * 60);
             let forced = tokio::select! {
                 _ = tokio::time::sleep(every) => false,
-                _ = self.resolve_now.notified() => true,
+                _ = self.state.wake.resolve.notified() => true,
             };
             let authors = self.resolve_authors().await;
             if authors.is_empty() {
@@ -150,7 +146,10 @@ impl Ingest {
             if self.conf().ingest.wot_inbox != Some(false) {
                 self.load_wot().await;
             }
-            tokio::time::sleep(WOT_REFRESH).await;
+            tokio::select! {
+                _ = tokio::time::sleep(WOT_REFRESH) => {}
+                _ = self.state.wake.wot.notified() => {}
+            }
         }
     }
 
@@ -206,7 +205,7 @@ impl Ingest {
 
     /// Store an ingested event; send it live if it's new.
     fn keep(&self, ev: &Event) -> bool {
-        let new = tokio::task::block_in_place(|| self.state.view.ingest(ev));
+        let new = self.keep_quietly(ev);
         if new {
             let _ = self.state.live.send(Arc::new(ev.clone()));
         }
@@ -215,7 +214,11 @@ impl Ingest {
 
     /// Store only: history shouldn't look like it just happened.
     fn keep_quietly(&self, ev: &Event) -> bool {
-        tokio::task::block_in_place(|| self.state.view.ingest(ev))
+        let new = tokio::task::block_in_place(|| self.state.view.ingest(ev));
+        if new {
+            self.state.ingest_stats.record();
+        }
+        new
     }
 
     /// Start a new generation for `authors`, replacing the running one.
@@ -308,6 +311,7 @@ impl Ingest {
             inbox.len(),
             dms.len()
         );
+        self.state.ingest_stats.set_authors(authors.len());
         *self.current.lock().unwrap() = authors;
         // Dropping the old set aborts the old generation's subscriptions.
         *self.generation.lock().unwrap() = tasks;

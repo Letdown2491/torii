@@ -96,12 +96,19 @@ async fn resolve(u: &Url) -> Result<Vec<SocketAddr>, String> {
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
+    lookup_public(host, port).await
+}
+
+/// Resolve a host name, refusing it if any answer is a private address: a
+/// name that resolves into the LAN at all is not a public host.
+pub async fn lookup_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err("refused: localhost".into());
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("resolving {host}: {e}"))?
         .collect();
-    // One private answer refuses the host: a name that resolves into the LAN at
-    // all is not a public relay.
     if let Some(a) = addrs.iter().find(|a| is_private_ip(a.ip())) {
         return Err(format!("refused: {host} resolves to private {}", a.ip()));
     }

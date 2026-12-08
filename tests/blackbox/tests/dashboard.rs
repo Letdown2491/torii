@@ -1,0 +1,257 @@
+//! The dashboard: its page, NIP-98 sign-in, and role gating on the `/api/`
+//! routes. Members see only their own numbers; only the owner sees the
+//! relay's and changes its settings, which apply live and survive a restart.
+
+use serde_json::{Value, json};
+use torii_blackbox::dashboard::Dash;
+use torii_blackbox::http::nip86;
+use torii_blackbox::*;
+
+async fn can_read(t: &Torii, keys: &Keys) -> bool {
+    let mut c = t.connect().await;
+    let (ok, _) = c.auth(keys).await.unwrap();
+    ok && matches!(c.req(vec![json!({"kinds": [1], "limit": 1})]).await.unwrap(), Query::Events(_))
+}
+
+#[tokio::test]
+async fn the_page_is_served_with_a_fresh_nonce() {
+    let t = Torii::start(ToriiConfig::default()).await;
+    let d = Dash::new(&t);
+    let nonce = |r: &dashboard::Resp| {
+        let csp = r.header("content-security-policy");
+        let n = csp.split("'nonce-").nth(1).and_then(|s| s.split('\'').next()).unwrap_or("").to_string();
+        assert!(!n.is_empty(), "no script nonce in the CSP: {csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "CSP lets the page be framed: {csp}");
+        n
+    };
+    let a = d.get("/").await;
+    assert_eq!(a.status, 200);
+    assert!(a.header("content-type").starts_with("text/html"), "{}", a.header("content-type"));
+    assert_eq!(a.header("cache-control"), "no-store");
+    let n = nonce(&a);
+    assert!(a.text.contains(&format!("nonce=\"{n}\"")), "the page's script doesn't carry the CSP nonce");
+    assert!(!a.text.contains("{{"), "a template placeholder was left in the page");
+    let b = d.get("/").await;
+    assert_ne!(nonce(&b), n, "the nonce was reused");
+}
+
+#[tokio::test]
+async fn healthz_says_ok_and_nothing_else() {
+    let t = Torii::start(ToriiConfig::members(&[&Keys::generate()])).await;
+    let r = Dash::new(&t).get("/healthz").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json(), json!({"status": "ok"}));
+}
+
+#[tokio::test]
+async fn sign_in_maps_keys_to_roles() {
+    let (owner, member, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner)).await;
+
+    for (keys, role) in [(&owner, "owner"), (&member, "member")] {
+        let mut d = Dash::new(&t);
+        let body = d.login_event(keys);
+        let r = d.post_login(body).await;
+        assert_eq!(r.status, 200, "{role} refused: {}", r.text);
+        assert_eq!(r.json()["role"], role);
+        assert_eq!(r.json()["pubkey"], pk(keys));
+        let cookie = r.header("set-cookie");
+        assert!(cookie.starts_with("torii_session="), "no session cookie: {cookie}");
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "weak cookie: {cookie}");
+        assert!(!cookie.contains("Secure"), "a Secure cookie would be dropped over plain http: {cookie}");
+        let s = d.get("/api/session").await.json();
+        assert_eq!((s["role"].as_str(), s["pubkey"].as_str()), (Some(role), Some(pk(keys).as_str())));
+    }
+
+    let mut d = Dash::new(&t);
+    let body = d.login_event(&stranger);
+    let r = d.post_login(body).await;
+    assert_eq!(r.status, 403, "a stranger signed in: {}", r.text);
+    assert!(d.cookie.is_none());
+
+    let s = Dash::new(&t).get("/api/session").await.json();
+    assert_eq!(s["role"], "none");
+    assert_eq!(s["gated"], true);
+    assert!(s.get("pubkey").is_none(), "an anonymous session has a pubkey: {s}");
+}
+
+#[tokio::test]
+async fn sign_in_refuses_bad_events() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let mut d = Dash::new(&t);
+    let login = format!("{}/api/login", t.http_url());
+    let other_port = "http://127.0.0.1:1/api/login".to_string();
+    let wrong_path = format!("{}/api/logout", t.http_url());
+
+    let mut tampered: Value = serde_json::from_str(&d.login_event(&owner)).unwrap();
+    tampered["content"] = json!("tampered");
+    let cases = [
+        ("a stale event", d.login_event_with(&owner, 27235, &login, "POST", now() - 300)),
+        ("an event from the future", d.login_event_with(&owner, 27235, &login, "POST", now() + 300)),
+        ("another host", d.login_event_with(&owner, 27235, "http://evil.test/api/login", "POST", now())),
+        ("another port", d.login_event_with(&owner, 27235, &other_port, "POST", now())),
+        ("another endpoint", d.login_event_with(&owner, 27235, &wrong_path, "POST", now())),
+        ("the wrong method", d.login_event_with(&owner, 27235, &login, "GET", now())),
+        ("the wrong kind", d.login_event_with(&owner, 1, &login, "POST", now())),
+        ("a tampered event", tampered.to_string()),
+        ("garbage", "not json".to_string()),
+    ];
+    for (what, body) in cases {
+        let r = d.post_login(body).await;
+        assert_eq!(r.status, 401, "{what} signed in ({}): {}", r.status, r.text);
+    }
+
+    let good = d.login_event(&owner);
+    assert_eq!(d.post_login(good.clone()).await.status, 200, "a good event was refused");
+    assert_eq!(d.post_login(good).await.status, 401, "a sign-in event was accepted twice");
+
+    let r = d.get("/api/login").await;
+    assert_eq!(r.status, 405, "GET /api/login: {}", r.status);
+}
+
+#[tokio::test]
+async fn sign_in_is_rate_limited() {
+    let t = Torii::start(ToriiConfig::members(&[&Keys::generate()])).await;
+    let mut d = Dash::new(&t);
+    for _ in 0..20 {
+        assert_eq!(d.post_login("{}".into()).await.status, 401);
+    }
+    let r = d.post_login("{}".into()).await;
+    assert_eq!(r.status, 429, "the 21st sign-in attempt in a minute got {}", r.status);
+    // A good event is refused too until the window passes.
+    let good = d.login_event(&Keys::generate());
+    assert_eq!(d.post_login(good).await.status, 429);
+}
+
+#[tokio::test]
+async fn the_api_is_gated_by_role() {
+    let (owner, member) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner)).await;
+    let anon = Dash::new(&t);
+    let mut forged = Dash::new(&t);
+    forged.cookie = Some(format!("torii_session={}", "ab".repeat(32)));
+    let m = Dash::signed_in(&t, &member).await;
+    let o = Dash::signed_in(&t, &owner).await;
+
+    for path in ["/api/stats", "/api/config", "/api/network"] {
+        assert_eq!(anon.get(path).await.status, 401, "{path} without a session");
+        assert_eq!(forged.get(path).await.status, 401, "{path} with a forged session");
+        assert_eq!(o.get(path).await.status, 200, "{path} as the owner");
+    }
+    assert_eq!(m.get("/api/stats").await.status, 200, "stats as a member");
+    for path in ["/api/config", "/api/network"] {
+        assert_eq!(m.get(path).await.status, 403, "{path} as a member");
+    }
+    let r = m.post("/api/control?action=prune", &json!({})).await;
+    assert_eq!(r.status, 403, "a member ran a control action");
+    let r = m.post("/api/config", &json!({"members": []})).await;
+    assert_eq!(r.status, 403, "a member saved settings");
+
+    // A member removed from the config loses their session's access at once.
+    let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&member)])).await;
+    assert!(resp.get("error").is_none_or(|e| e.as_str() == Some("")), "{resp}");
+    assert_eq!(m.get("/api/stats").await.status, 401, "a removed member kept dashboard access");
+
+    // Signing out ends the session.
+    let r = o.post("/api/logout", &json!({})).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(o.get("/api/stats").await.status, 401, "a signed-out session still works");
+}
+
+#[tokio::test]
+async fn members_see_only_their_own_numbers() {
+    let (owner, member) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner)).await;
+    let mut c = t.authed(&member).await;
+    c.publish_ok(&event(&member, 1, "one", &[])).await;
+    c.publish_ok(&event(&member, 1, "two", &[])).await;
+    let mut c = t.authed(&owner).await;
+    c.publish_ok(&event(&owner, 1, "owner's", &[])).await;
+
+    let s = Dash::signed_in(&t, &member).await.get("/api/stats").await.json();
+    assert_eq!(s["scoped"], true, "a member got the relay's stats: {s}");
+    assert_eq!(s["notes"], 2, "a member's own event count: {s}");
+    assert_eq!(s["members"], 2);
+    for k in ["stored", "dbBytes", "ingested", "authors"] {
+        assert_eq!(s[k], 0, "a member saw the relay's {k}: {s}");
+    }
+    for k in ["kinds", "relayRows", "series"] {
+        assert!(s[k].as_array().is_none_or(Vec::is_empty), "a member saw the relay's {k}: {s}");
+    }
+
+    let s = Dash::signed_in(&t, &owner).await.get("/api/stats").await.json();
+    assert!(s.get("scoped").is_none(), "the owner got scoped stats: {s}");
+    assert_eq!(s["owner"], pk(&owner));
+    assert!(s["stored"].as_u64() >= Some(3), "stored: {s}");
+    let notes = s["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == 1).map(|k| k["count"].clone());
+    assert_eq!(notes, Some(json!(3)), "kind counts: {s}");
+    assert!(s["dbBytes"].as_u64() > Some(0), "dbBytes: {s}");
+    assert!(s["relayRows"].is_array() && s["series"].is_array(), "{s}");
+}
+
+#[tokio::test]
+async fn control_actions_are_post_only_and_known() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    for action in ["prune", "resolve", "backfill", "reconcile"] {
+        let r = o.post(&format!("/api/control?action={action}"), &json!({})).await;
+        assert_eq!(r.status, 200, "{action}: {}", r.text);
+        assert_eq!(r.json(), json!({"status": "started"}));
+    }
+    assert_eq!(o.post("/api/control?action=nope", &json!({})).await.status, 400);
+    assert_eq!(o.get("/api/control?action=prune").await.status, 405);
+}
+
+#[tokio::test]
+async fn the_network_panel_is_read_only_without_an_env_file() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let n = o.get("/api/network").await.json();
+    assert_eq!(n["canApply"], false, "{n}");
+    assert!(n["bind"].is_string() && n["mode"].is_string(), "{n}");
+    assert_eq!(o.post("/api/network", &json!({"bind": "not an ip"})).await.status, 400);
+    assert_eq!(o.post("/api/network", &json!({"bind": "0.0.0.0"})).await.status, 400);
+}
+
+#[tokio::test]
+async fn settings_save_apply_live_and_persist() {
+    let (owner, newcomer) = (Keys::generate(), Keys::generate());
+    let mut t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let mut cfg = o.get("/api/config").await.json();
+    assert_eq!(cfg["owner"], pk(&owner));
+    assert_eq!(cfg["members"].as_array().map(Vec::len), Some(1), "{cfg}");
+    assert_eq!(cfg["retention"]["notes"], 30, "{cfg}");
+    assert!(!can_read(&t, &newcomer).await, "the newcomer could read before being added");
+
+    // A bad key is refused and nothing changes.
+    let mut bad = cfg.clone();
+    bad["members"].as_array_mut().unwrap().push(json!({"pubkey": "npub1nope", "ingest": true}));
+    let r = o.post("/api/config", &bad).await;
+    assert_eq!(r.status, 400, "a bad member key was saved: {}", r.text);
+    assert_eq!(o.get("/api/config").await.json()["members"].as_array().map(Vec::len), Some(1));
+
+    cfg["members"].as_array_mut().unwrap().push(json!({"pubkey": pk(&newcomer), "ingest": false}));
+    cfg["retention"]["notes"] = json!(45);
+    cfg["retention"]["mediaForever"] = json!(true);
+    let r = o.post("/api/config", &cfg).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.json()["status"], "applied", "{}", r.text);
+    assert!(can_read(&t, &newcomer).await, "a member added in settings couldn't read");
+
+    let check = |c: &Value| {
+        let members = c["members"].as_array().unwrap();
+        assert!(members.iter().any(|m| m["pubkey"] == pk(&newcomer) && m["ingest"] == false), "{c}");
+        assert_eq!(c["retention"]["notes"], 45, "{c}");
+        assert_eq!(c["retention"]["mediaForever"], true, "{c}");
+        assert_eq!(c["retention"]["longForever"], false, "{c}");
+    };
+    check(&o.get("/api/config").await.json());
+    t.restart().await;
+    let o = Dash::signed_in(&t, &owner).await;
+    check(&o.get("/api/config").await.json());
+    assert!(can_read(&t, &newcomer).await, "a member added in settings lost access on restart");
+}

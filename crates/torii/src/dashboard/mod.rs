@@ -1,0 +1,846 @@
+//! The dashboard: Go torii's web page (`internal/dashboard/index.html`,
+//! served unchanged) and the JSON API behind it, with Go's routes, roles and
+//! response shapes. The page shell is open to everyone and carries no data;
+//! every `/api/` route but sign-in is gated by role. Members see their own
+//! numbers; only the owner sees the relay's and changes its settings.
+//!
+//! TODO(port): the per-member endpoints (relays, DM relays, events, lists,
+//! private lists, import, export, delete, dismiss, trust, suggestions,
+//! follows), and the relay profiler's numbers in the owner's stats.
+
+mod auth;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use nostr::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::config::{self, Config, TIER_LONG, TIER_MEDIA, TIER_NOTES};
+use auth::{Role, Sessions, session_token};
+
+const INDEX_HTML: &str = include_str!("../../../../internal/dashboard/index.html");
+const KIND_COUNT_TTL: Duration = Duration::from_secs(120);
+const GIFT_WRAP: u16 = 1059;
+
+pub struct Dash {
+    app: Arc<AppState>,
+    sessions: Sessions,
+    /// Per-kind counts walk whole kind indexes, so they're kept a while.
+    kind_counts: Mutex<Option<(Instant, Vec<KindCount>, usize)>>,
+    avatars: reqwest::Client,
+}
+
+impl Dash {
+    /// The config as it is on disk now, as everywhere else in the port.
+    fn config(&self) -> Config {
+        Config::load(&self.app.config_path).unwrap_or_else(|_| self.app.cfg.clone())
+    }
+}
+
+/// The dashboard's routes. They sit on the relay port, or on their own
+/// listener when `[dashboard] listen_addr` is set.
+pub fn router(app: Arc<AppState>) -> Router {
+    let avatars = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12))
+        .dns_resolver(Arc::new(PublicOnly))
+        .build()
+        .expect("avatar client");
+    let d = Arc::new(Dash {
+        app,
+        sessions: Sessions::default(),
+        kind_counts: Mutex::new(None),
+        avatars,
+    });
+    Router::new()
+        .route("/api/login", any(auth::login))
+        .route("/api/logout", any(auth::logout))
+        .route("/api/session", any(session))
+        .route("/api/profile", any(profile))
+        .route("/api/avatar", any(avatar))
+        .route("/api/stats", any(stats))
+        .route("/api/control", any(control))
+        .route("/api/config", any(settings))
+        .route("/api/network", any(network))
+        .with_state(d)
+}
+
+/// The page shell. A fresh nonce per response lets its inline script run
+/// under a strict Content-Security-Policy.
+pub fn index() -> Response {
+    let nonce = random_hex::<16>();
+    let csp = format!(
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    let html = INDEX_HTML
+        .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+        .replace("{{NONCE}}", &nonce);
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::CACHE_CONTROL, "no-store".into()),
+            (header::CONTENT_TYPE, "text/html; charset=utf-8".into()),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+pub fn random_hex<const N: usize>() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; N];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+/// Go's http.Error: plain text and a newline.
+fn text_error(status: StatusCode, msg: &str) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        format!("{msg}\n"),
+    )
+        .into_response()
+}
+
+fn json_ok(v: impl Serialize) -> Response {
+    let mut body = serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    body.push('\n');
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// Who is calling: the config now, the session's key and its role.
+struct Caller {
+    cfg: Config,
+    pk: Option<PublicKey>,
+    role: Role,
+}
+
+impl Dash {
+    /// The caller's role is checked against the config on every request, so a
+    /// removed member loses access at once.
+    fn caller(&self, headers: &HeaderMap) -> Caller {
+        let cfg = self.config();
+        let pk = session_token(headers).and_then(|t| self.sessions.lookup(t));
+        let role = pk.map_or(Role::None, |pk| Role::of(&cfg, &pk));
+        Caller { cfg, pk, role }
+    }
+
+    fn require(&self, headers: &HeaderMap, min: Role) -> Result<(Config, PublicKey), Response> {
+        let c = self.caller(headers);
+        match (c.role, c.pk) {
+            (have, Some(pk)) if have >= min => Ok((c.cfg, pk)),
+            (Role::None, _) | (_, None) => Err(text_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized: sign in with your nostr key",
+            )),
+            _ => Err(text_error(
+                StatusCode::FORBIDDEN,
+                "forbidden: relay owner only",
+            )),
+        }
+    }
+}
+
+/// `/healthz`: up or not, and nothing else.
+pub async fn health() -> Response {
+    json_ok(json!({"status": "ok"}))
+}
+
+/// Who am I: what the page uses to decide what to show. No network.
+async fn session(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let c = d.caller(&headers);
+    let gated = !c.cfg.members.is_empty();
+    let mut m = json!({
+        "role": c.role.name(),
+        "gated": gated,
+        "setup": !gated,
+        "wot": c.cfg.ingest.wot_inbox != Some(false),
+    });
+    if let Some(pk) = c.pk {
+        m["pubkey"] = json!(pk.to_hex());
+        m["wotSize"] = json!(d.app.view.wot_size(&pk));
+    }
+    json_ok(m)
+}
+
+/// A member's kind:0, from the store or else the discovery relays.
+async fn metadata(d: &Dash, cfg: &Config, pk: PublicKey, wait: Duration) -> Option<Metadata> {
+    let view = d.app.view.clone();
+    let mut ev = tokio::task::block_in_place(|| view.latest(pk, Kind::Metadata));
+    if ev.is_none() {
+        let relays = discovery(cfg);
+        let f = Filter::new().author(pk).kind(Kind::Metadata).limit(1);
+        ev = crate::pool::fetch_many(&relays, &f, wait)
+            .await
+            .into_iter()
+            .max_by_key(|e| e.created_at);
+        if let Some(e) = &ev {
+            tokio::task::block_in_place(|| view.ingest(e));
+        }
+    }
+    Metadata::from_json(&ev?.content).ok()
+}
+
+fn discovery(cfg: &Config) -> Vec<String> {
+    if cfg.discovery.relays.is_empty() {
+        crate::DEFAULT_DISCOVERY_RELAYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        cfg.discovery.relays.clone()
+    }
+}
+
+fn npub_short(pk: &PublicKey) -> String {
+    let npub = pk.to_bech32().unwrap_or_default();
+    match (npub.get(..7), npub.get(58..)) {
+        (Some(a), Some(b)) => format!("{a}…{b}"),
+        _ => npub,
+    }
+}
+
+/// The signed-in member's name and picture for the header.
+async fn profile(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (cfg, pk) = match d.require(&headers, Role::Member) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let md = metadata(&d, &cfg, pk, Duration::from_secs(6))
+        .await
+        .unwrap_or_default();
+    let name = [md.name, md.display_name]
+        .into_iter()
+        .flatten()
+        .find(|n| !n.is_empty())
+        .unwrap_or_else(|| npub_short(&pk));
+    json_ok(json!({
+        "pubkey": pk.to_hex(),
+        "picture": md.picture.unwrap_or_default(),
+        "name": name,
+        "npub": npub_short(&pk),
+    }))
+}
+
+/// Resolves only to public addresses, so a member's picture URL can't aim
+/// torii at its own host or LAN, with no gap between check and connect.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs = crate::net::lookup_public(name.as_str(), 0).await?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// The signed-in member's picture, fetched by torii, so the browser never
+/// contacts the picture's host and the strict img-src CSP holds.
+async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (cfg, pk) = match d.require(&headers, Role::Member) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let fetch = async {
+        let picture = metadata(&d, &cfg, pk, Duration::from_secs(6))
+            .await
+            .and_then(|m| m.picture)
+            .unwrap_or_default();
+        let Ok(url) = url::Url::parse(&picture) else {
+            return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
+        }
+        // Names go through PublicOnly; literal addresses are checked here.
+        if let Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) = url.host() {
+            let ip = url
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']'])
+                .parse()
+                .ok();
+            if ip.is_none_or(crate::net::is_private_ip) {
+                return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
+            }
+        }
+        let Ok(mut resp) = d.avatars.get(url).send().await else {
+            return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"));
+        };
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if resp.status() != StatusCode::OK || !ct.starts_with("image/") {
+            return Err(text_error(StatusCode::BAD_GATEWAY, "not an image"));
+        }
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            body.extend_from_slice(&chunk);
+            if body.len() >= 4 << 20 {
+                body.truncate(4 << 20);
+                break;
+            }
+        }
+        Ok((ct, body))
+    };
+    match tokio::time::timeout(Duration::from_secs(8), fetch).await {
+        Ok(Ok((ct, body))) => (
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CACHE_CONTROL, "private, max-age=300".into()),
+            ],
+            body,
+        )
+            .into_response(),
+        Ok(Err(r)) => r,
+        Err(_) => text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"),
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct KindCount {
+    kind: u16,
+    count: usize,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct StatsResponse {
+    name: String,
+    owner: String,
+    service_url: String,
+    onion: String,
+    tor: bool,
+    members: usize,
+    ingested: u64,
+    authors: usize,
+    relays: usize,
+    productive: usize,
+    dead: usize,
+    idle: usize,
+    delivered: u64,
+    stored: usize,
+    #[serde(rename = "dbBytes")]
+    db_bytes: u64,
+    neg_capable: usize,
+    neg_checked: usize,
+    neg_gained: u64,
+    series: Option<Vec<u32>>,
+    kinds: Option<Vec<KindCount>>,
+    relay_rows: Option<Vec<Value>>,
+    // A member's own numbers; never the relay's.
+    #[serde(skip_serializing_if = "is_false")]
+    scoped: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    following: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    notes: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    inbox: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    inbox_total: usize,
+    #[serde(rename = "wotSize", skip_serializing_if = "is_zero")]
+    wot_size: usize,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn onion(cfg: &Config) -> String {
+    if cfg.tor.onion_file.is_empty() {
+        return String::new();
+    }
+    std::fs::read_to_string(&cfg.tor.onion_file)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (cfg, pk) = match d.require(&headers, Role::Member) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut out = StatsResponse {
+        name: cfg.relay_info.name.clone(),
+        owner: cfg.owner().map(|o| o.to_hex()).unwrap_or_default(),
+        service_url: cfg.service_url.clone(),
+        onion: onion(&cfg),
+        tor: cfg.tor.enabled,
+        members: cfg.member_keys().len(),
+        ..Default::default()
+    };
+    let view = d.app.view.clone();
+    if Role::of(&cfg, &pk) < Role::Owner {
+        // A member sees only their own numbers.
+        let Some(m) = view.access().admit(pk) else {
+            return text_error(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let ms = tokio::task::block_in_place(|| view.member_stats(&m));
+        out.scoped = true;
+        out.following = ms.following;
+        out.notes = ms.notes;
+        out.inbox = ms.inbox;
+        out.inbox_total = ms.inbox_total;
+        out.wot_size = view.wot_size(&pk);
+        return json_ok(out);
+    }
+    let (kinds, stored) = d.kind_counts(&cfg);
+    let st = &d.app.ingest_stats;
+    out.ingested = st.ingested();
+    out.authors = st.authors();
+    out.stored = stored;
+    out.db_bytes = view.file_bytes();
+    out.series = Some(st.series());
+    out.kinds = Some(kinds);
+    out.relay_rows = Some(Vec::new());
+    json_ok(out)
+}
+
+impl Dash {
+    /// Stored events per ingested kind, plus gift wraps (shown as DMs).
+    fn kind_counts(&self, cfg: &Config) -> (Vec<KindCount>, usize) {
+        let mut cache = self.kind_counts.lock().unwrap();
+        if let Some((at, kinds, total)) = &*cache
+            && at.elapsed() < KIND_COUNT_TTL
+        {
+            return (kinds.clone(), *total);
+        }
+        let view = &self.app.view;
+        let kinds: Vec<KindCount> = tokio::task::block_in_place(|| {
+            cfg.ingest
+                .kinds
+                .iter()
+                .copied()
+                .chain([GIFT_WRAP])
+                .map(|kind| KindCount {
+                    kind,
+                    count: view.count_kind(kind),
+                })
+                .filter(|k| k.count > 0)
+                .collect()
+        });
+        let total = kinds.iter().map(|k| k.count).sum();
+        *cache = Some((Instant::now(), kinds.clone(), total));
+        (kinds, total)
+    }
+}
+
+#[derive(Deserialize)]
+struct ControlQuery {
+    #[serde(default)]
+    action: String,
+}
+
+/// The owner's one-off actions.
+async fn control(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    Query(q): Query<ControlQuery>,
+) -> Response {
+    if let Err(r) = d.require(&headers, Role::Owner) {
+        return r;
+    }
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let wake = &d.app.wake;
+    match q.action.as_str() {
+        // A resolve restarts the feed with a backfill, which covers both.
+        "backfill" | "resolve" => wake.resolve.notify_one(),
+        // TODO(port): negentropy reconcile.
+        "reconcile" => {}
+        "prune" => wake.gc.notify_one(),
+        _ => return text_error(StatusCode::BAD_REQUEST, "unknown action"),
+    }
+    json_ok(json!({"status": "started"}))
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SettingsMember {
+    #[serde(default)]
+    pubkey: String,
+    #[serde(default)]
+    ingest: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SettingsRetention {
+    notes: i64,
+    media: i64,
+    #[serde(rename = "longform")]
+    long_form: i64,
+    #[serde(rename = "defaultDays")]
+    default_days: i64,
+    #[serde(rename = "gcMinutes")]
+    gc_minutes: i64,
+    #[serde(rename = "globalGB")]
+    global_gb: i64,
+    #[serde(rename = "notesForever")]
+    notes_forever: bool,
+    #[serde(rename = "mediaForever")]
+    media_forever: bool,
+    #[serde(rename = "longForever")]
+    long_forever: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SettingsTor {
+    enabled: bool,
+    socks5: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct SettingsAdvanced {
+    refresh_minutes: i64,
+    initial_lookback_hours: i64,
+    backfill_page_size: i64,
+    backfill_max_pages: i64,
+    reconcile_hours: i64,
+    max_authors_per_req: i64,
+    negentropy_sync: bool,
+    avoid_dead_relays: bool,
+    wot_inbox: bool,
+    thread_completion: bool,
+    comment_backfill: bool,
+}
+
+/// The settings page's form, as Go torii's settingsPayload.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Settings {
+    members: Option<Vec<SettingsMember>>,
+    kinds: Option<Vec<i64>>,
+    retention: SettingsRetention,
+    tor: SettingsTor,
+    discovery: Option<Vec<String>>,
+    owner: String,
+    advanced: SettingsAdvanced,
+    wot_size: usize,
+}
+
+fn tier_days(cfg: &Config, kind: u16) -> u64 {
+    cfg.retention
+        .tiers
+        .iter()
+        .flatten()
+        .find(|t| t.kinds.contains(&kind))
+        .map_or(cfg.retention.default_days, |t| t.days)
+}
+
+fn all_kept(cfg: &Config, group: &[u16]) -> bool {
+    !group.is_empty() && group.iter().all(|k| cfg.retention.keep_forever.contains(k))
+}
+
+/// The owner's settings: GET to read, POST to save and apply.
+async fn settings(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (cfg, pk) = match d.require(&headers, Role::Owner) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if method == Method::POST {
+        return save_settings(&d, &cfg, &body);
+    }
+    let i = &cfg.ingest;
+    let r = &cfg.retention;
+    let as_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    let p = Settings {
+        members: (!cfg.members.is_empty()).then(|| {
+            cfg.members
+                .iter()
+                .map(|m| SettingsMember {
+                    pubkey: m.pubkey.clone(),
+                    ingest: m.ingest != Some(false),
+                })
+                .collect()
+        }),
+        kinds: Some(i.kinds.iter().map(|k| i64::from(*k)).collect()),
+        retention: SettingsRetention {
+            notes: as_i64(tier_days(&cfg, TIER_NOTES[0])),
+            media: as_i64(tier_days(&cfg, TIER_MEDIA[0])),
+            long_form: as_i64(tier_days(&cfg, TIER_LONG[0])),
+            default_days: as_i64(r.default_days),
+            gc_minutes: as_i64(r.gc_interval_minutes),
+            global_gb: as_i64(r.global_max_gb),
+            notes_forever: all_kept(&cfg, &TIER_NOTES),
+            media_forever: all_kept(&cfg, &TIER_MEDIA),
+            long_forever: all_kept(&cfg, &TIER_LONG),
+        },
+        tor: SettingsTor {
+            enabled: cfg.tor.enabled,
+            socks5: cfg.tor.socks5.clone(),
+        },
+        discovery: Some(cfg.discovery.relays.clone()),
+        owner: cfg.owner().map(|o| o.to_hex()).unwrap_or_default(),
+        advanced: SettingsAdvanced {
+            refresh_minutes: as_i64(i.refresh_minutes),
+            initial_lookback_hours: as_i64(i.initial_lookback_hours),
+            backfill_page_size: i.backfill_page_size as i64,
+            backfill_max_pages: i.backfill_max_pages as i64,
+            reconcile_hours: as_i64(i.reconcile_hours),
+            max_authors_per_req: i.max_authors_per_req as i64,
+            negentropy_sync: i.negentropy_sync,
+            avoid_dead_relays: i.avoid_dead_relays,
+            wot_inbox: i.wot_inbox != Some(false),
+            thread_completion: i.thread_completion != Some(false),
+            comment_backfill: i.comment_backfill != Some(false),
+        },
+        wot_size: d.app.view.wot_size(&pk),
+    };
+    json_ok(p)
+}
+
+fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
+    if body.len() > 256 << 10 {
+        return text_error(StatusCode::BAD_REQUEST, "bad request: body too large");
+    }
+    let p: Settings = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
+    };
+    // A malformed key would write a config that fails to load on restart.
+    let members = p.members.unwrap_or_default();
+    for m in &members {
+        if let Err(e) = PublicKey::parse(&m.pubkey) {
+            return text_error(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid member pubkey {}: {e}", m.pubkey),
+            );
+        }
+    }
+    // Zero or negative falls back to the default on load, as in Go torii; the
+    // file stores 0 for both, since the port reads counts as unsigned.
+    let n = |v: i64| toml::Value::Integer(v.max(0));
+    let kinds = |ks: &[u16]| toml::Value::Array(ks.iter().map(|k| n(i64::from(*k))).collect());
+    let ret = &p.retention;
+    let adv = &p.advanced;
+    let edited = config::edit(&cfg.path, |doc| {
+        use toml::Value as V;
+        doc.insert(
+            "members".into(),
+            V::Array(
+                members
+                    .iter()
+                    .map(|m| {
+                        let mut t = toml::Table::new();
+                        t.insert("pubkey".into(), V::String(m.pubkey.clone()));
+                        t.insert("ingest".into(), V::Boolean(m.ingest));
+                        V::Table(t)
+                    })
+                    .collect(),
+            ),
+        );
+        let ing = config::table(doc, "ingest");
+        let ingest_kinds: Vec<u16> = p
+            .kinds
+            .iter()
+            .flatten()
+            .filter_map(|k| u16::try_from(*k).ok())
+            .collect();
+        ing.insert("kinds".into(), kinds(&ingest_kinds));
+        ing.insert("refresh_minutes".into(), n(adv.refresh_minutes));
+        ing.insert(
+            "initial_lookback_hours".into(),
+            n(adv.initial_lookback_hours),
+        );
+        ing.insert("backfill_page_size".into(), n(adv.backfill_page_size));
+        ing.insert("backfill_max_pages".into(), n(adv.backfill_max_pages));
+        ing.insert("reconcile_hours".into(), n(adv.reconcile_hours));
+        ing.insert("max_authors_per_req".into(), n(adv.max_authors_per_req));
+        ing.insert("negentropy_sync".into(), V::Boolean(adv.negentropy_sync));
+        ing.insert(
+            "avoid_dead_relays".into(),
+            V::Boolean(adv.avoid_dead_relays),
+        );
+        ing.insert("wot_inbox".into(), V::Boolean(adv.wot_inbox));
+        ing.insert(
+            "thread_completion".into(),
+            V::Boolean(adv.thread_completion),
+        );
+        ing.insert("comment_backfill".into(), V::Boolean(adv.comment_backfill));
+
+        let r = config::table(doc, "retention");
+        let tier = |days: i64, ks: &[u16]| {
+            let mut t = toml::Table::new();
+            t.insert("days".into(), n(days));
+            t.insert("kinds".into(), kinds(ks));
+            V::Table(t)
+        };
+        r.insert(
+            "tiers".into(),
+            V::Array(vec![
+                tier(ret.notes, &TIER_NOTES),
+                tier(ret.media, &TIER_MEDIA),
+                tier(ret.long_form, &TIER_LONG),
+            ]),
+        );
+        r.insert("global_max_gb".into(), n(ret.global_gb));
+        r.insert("default_days".into(), n(ret.default_days));
+        r.insert("gc_interval_minutes".into(), n(ret.gc_minutes));
+        let mut keep = Vec::new();
+        for (on, group) in [
+            (ret.notes_forever, &TIER_NOTES[..]),
+            (ret.media_forever, &TIER_MEDIA[..]),
+            (ret.long_forever, &TIER_LONG[..]),
+        ] {
+            if on {
+                keep.extend_from_slice(group);
+            }
+        }
+        r.insert("keep_forever".into(), kinds(&keep));
+
+        let tor = config::table(doc, "tor");
+        tor.insert("enabled".into(), V::Boolean(p.tor.enabled));
+        if !p.tor.socks5.is_empty() {
+            tor.insert("socks5".into(), V::String(p.tor.socks5.clone()));
+        }
+        config::table(doc, "discovery").insert(
+            "relays".into(),
+            V::Array(
+                p.discovery
+                    .iter()
+                    .flatten()
+                    .map(|s| V::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        Ok(())
+    });
+    if let Err(e) = edited {
+        return text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not write config: {e}"),
+        );
+    }
+    match d.app.apply_config() {
+        Ok(()) => json_ok(json!({
+            "status": "applied",
+            "note": "applied live · disabling Tor, changing the bind address, or changing discovery relays still needs a restart",
+        })),
+        Err(e) => json_ok(json!({
+            "status": "saved",
+            "note": format!("saved, but live-apply failed ({e}); restart to apply"),
+        })),
+    }
+}
+
+/// The Network Access panel: which host interface the port is published on.
+/// Under Docker that's TORII_BIND in the mounted .env, which only takes
+/// effect on `docker compose up -d`; without the .env it is read-only.
+async fn network(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = d.require(&headers, Role::Owner) {
+        return r;
+    }
+    let env_file = std::env::var("TORII_ENV_FILE").unwrap_or_default();
+    if method == Method::POST {
+        #[derive(Deserialize)]
+        struct Body {
+            bind: String,
+        }
+        let Ok(b) = serde_json::from_slice::<Body>(&body[..body.len().min(4 << 10)]) else {
+            return text_error(StatusCode::BAD_REQUEST, "bad request");
+        };
+        let bind = b.bind.trim();
+        if bind.parse::<std::net::IpAddr>().is_err() {
+            return text_error(
+                StatusCode::BAD_REQUEST,
+                "invalid bind address; use 127.0.0.1, 0.0.0.0, or an IP",
+            );
+        }
+        if env_file.is_empty() {
+            return text_error(
+                StatusCode::BAD_REQUEST,
+                "this deployment doesn't manage the bind here; set listen_addr in config and restart",
+            );
+        }
+        if let Err(e) = set_env_var(&env_file, "TORII_BIND", bind) {
+            return text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("could not write the env file: {e}"),
+            );
+        }
+        return json_ok(json!({
+            "status": "saved",
+            "note": "run `docker compose up -d` on the host to apply the new binding",
+        }));
+    }
+    let bind = std::env::var("TORII_BIND")
+        .ok()
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let mode = match bind.as_str() {
+        "127.0.0.1" | "localhost" | "::1" => "localhost",
+        "0.0.0.0" | "::" => "lan",
+        _ => "custom",
+    };
+    json_ok(json!({"bind": bind, "mode": mode, "canApply": !env_file.is_empty()}))
+}
+
+/// Set KEY=value in a dotenv file, keeping the rest of it.
+fn set_env_var(path: &str, key: &str, value: &str) -> std::io::Result<()> {
+    let data = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut lines: Vec<String> = data.split('\n').map(str::to_string).collect();
+    let prefix = format!("{key}=");
+    match lines.iter_mut().find(|l| l.trim().starts_with(&prefix)) {
+        Some(l) => *l = format!("{key}={value}"),
+        None => lines.push(format!("{key}={value}")),
+    }
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, lines.join("\n"))?;
+    std::fs::rename(tmp, path)
+}
+
+/// Serve the dashboard on its own address (`[dashboard] listen_addr`).
+pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()> {
+    let router = router(app).route("/", axum::routing::get(|| async { index() }));
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!(
+        "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
+    );
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}

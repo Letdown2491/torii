@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nostr::prelude::*;
 use torii_store::{Cursor, Store, Stub};
@@ -103,6 +104,13 @@ fn replies_to_own_note(
         })
 }
 
+pub struct MemberStats {
+    pub following: usize,
+    pub notes: usize,
+    pub inbox: usize,
+    pub inbox_total: usize,
+}
+
 /// The only read surface connection code gets.
 pub struct View {
     store: Store,
@@ -112,7 +120,7 @@ pub struct View {
     max_limit: usize,
     /// `[ingest] wot_inbox`: hide inbox events from outside a member's web of
     /// trust.
-    wot_inbox: bool,
+    wot_inbox: AtomicBool,
     /// Each member's web of trust (follows and follows of follows), as the
     /// first 8 bytes of each key: compact, and a false match is vanishingly
     /// unlikely. Absent or empty means not loaded yet, which hides nothing.
@@ -131,7 +139,7 @@ impl View {
             follows: RwLock::default(),
             access,
             max_limit,
-            wot_inbox,
+            wot_inbox: AtomicBool::new(wot_inbox),
             wot: RwLock::default(),
         }
     }
@@ -171,7 +179,7 @@ impl View {
         lookup: impl Fn(&EventId) -> Option<Event>,
     ) -> bool {
         let me = m.pubkey();
-        if !self.wot_inbox || !INBOX_KINDS.contains(&ev.kind.as_u16()) || ev.pubkey == me {
+        if !self.wot_inbox() || !INBOX_KINDS.contains(&ev.kind.as_u16()) || ev.pubkey == me {
             return false;
         }
         if self
@@ -192,6 +200,62 @@ impl View {
 
     pub fn access(&self) -> &Access {
         &self.access
+    }
+
+    pub fn wot_inbox(&self) -> bool {
+        self.wot_inbox.load(Ordering::Relaxed)
+    }
+
+    /// Turn the WoT inbox filter on or off (a settings change).
+    pub fn set_wot_inbox(&self, on: bool) {
+        self.wot_inbox.store(on, Ordering::Relaxed);
+    }
+
+    /// How many accounts are in `pk`'s web of trust (0 until it loads).
+    pub fn wot_size(&self, pk: &PublicKey) -> usize {
+        self.wot.read().unwrap().get(pk).map_or(0, HashSet::len)
+    }
+
+    /// A member's own numbers for the dashboard: follows, events they wrote,
+    /// and their inbox as their view shows it and before the WoT filter.
+    pub fn member_stats(&self, m: &Member) -> MemberStats {
+        let me = m.pubkey();
+        let following = self
+            .follows
+            .read()
+            .unwrap()
+            .get(&me)
+            .map_or(0, |(_, f)| f.iter().filter(|p| **p != me).count());
+        let notes = self
+            .store
+            .count(&Filter::new().author(me), |_, _| true)
+            .unwrap_or(0);
+        let inbox = Filter::new()
+            .kinds(INBOX_KINDS.iter().map(|k| Kind::from(*k)))
+            .pubkey(me);
+        let inbox_total = self.store.count(&inbox, |_, _| true).unwrap_or(0);
+        let shown = if self.wot_inbox() {
+            self.count(m, &inbox).unwrap_or(0)
+        } else {
+            inbox_total
+        };
+        MemberStats {
+            following,
+            notes,
+            inbox: shown,
+            inbox_total,
+        }
+    }
+
+    /// How many events of `kind` the store holds (the owner's dashboard).
+    pub fn count_kind(&self, kind: u16) -> usize {
+        self.store
+            .count(&Filter::new().kind(Kind::from(kind)), |_, _| true)
+            .unwrap_or(0)
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        self.store.file_bytes().unwrap_or(0)
     }
 
     /// The entitlement rule, as in Go torii's isolation.go: your own events,

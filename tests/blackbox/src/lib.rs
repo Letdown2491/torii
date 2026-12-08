@@ -1,7 +1,7 @@
 //! Black-box test harness for torii.
 //!
 //! Everything here talks to a torii *binary* over the wire: websockets (NIP-01,
-//! NIP-42, NIP-45, NIP-77) and HTTP (NIP-11, NIP-86, `/healthz`). Nothing reaches
+//! NIP-42, NIP-45, NIP-77) and HTTP (NIP-11, NIP-86, `/healthz`, the dashboard API). Nothing reaches
 //! into torii's code, so the same suite runs against the Go build and the Rust
 //! port. Point `TORII_BIN` at the binary under test.
 //!
@@ -11,8 +11,10 @@
 //! - [`fake::FakeRelay`] is an in-memory upstream relay on a loopback IP, standing
 //!   in for the public relays torii routes to and ingests from.
 //! - [`http`] covers NIP-11, `/healthz` and the NIP-86 management API.
+//! - [`dashboard::Dash`] is a browser session on the dashboard's `/api/` routes.
 
 pub mod client;
+pub mod dashboard;
 pub mod fake;
 pub mod http;
 pub mod torii;
