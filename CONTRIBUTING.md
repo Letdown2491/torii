@@ -6,23 +6,26 @@ test, and propose changes.
 
 ## Prerequisites
 
-- **Go** (see the version in [`go.mod`](go.mod)).
+- **Rust** (stable) and a C compiler, for LMDB and the TLS library.
 - Optionally **Docker** + Docker Compose for the containerized run (with a Tor
   sidecar).
 
 ## Build & test
 
 ```sh
-go build ./...
-go test ./...
-go vet ./...
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+cargo build --release -p torii
 ```
+
+The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. It is where most of torii's behaviour is tested, and CI runs all of it, so a change in behaviour should come with a test there. See [its README](tests/blackbox/README.md) for how to run it, including in a container.
 
 Run locally from source:
 
 ```sh
 cp config.example.toml config.toml   # then edit: add your npub as a member
-go run ./cmd/torii -config config.toml
+cargo run --release -p torii -- -config config.toml
 ```
 
 The dashboard is served at `http://127.0.0.1:3334/`; nostr clients get NIP-11 +
@@ -39,7 +42,7 @@ websockets at the same URL.
   gating, per-member isolation, blind DM transport, and the private (unadvertised)
   posture. Changes that touch these should say how they preserve them.
 - **Tests.** Add tests for isolation/security-sensitive logic and for anything with
-  non-obvious behavior. Keep `go test ./...` green.
+  non-obvious behavior. Keep CI green: formatting, Clippy, unit tests and the black-box suite.
 - **Commits.** Write a clear message explaining the *why*, not just the *what*.
 
 ## Proposing changes

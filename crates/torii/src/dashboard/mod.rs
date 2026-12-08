@@ -1,6 +1,6 @@
-//! The dashboard: Go torii's web page (`internal/dashboard/index.html`,
-//! served unchanged) and the JSON API behind it, with Go's routes, roles and
-//! response shapes. The page shell is open to everyone and carries no data;
+//! The dashboard: its web page (`index.html`, carried over from Go torii)
+//! and the JSON API behind it, with Go torii's routes, roles and response
+//! shapes. The page shell is open to everyone and carries no data;
 //! every `/api/` route but sign-in is gated by role. Members see their own
 //! numbers; only the owner sees the relay's and changes its settings.
 
@@ -27,7 +27,7 @@ use crate::AppState;
 use crate::config::{self, Config, TIER_LONG, TIER_MEDIA, TIER_NOTES};
 use auth::{Role, Sessions, session_token};
 
-const INDEX_HTML: &str = include_str!("../../../../internal/dashboard/index.html");
+const INDEX_HTML: &str = include_str!("index.html");
 const KIND_COUNT_TTL: Duration = Duration::from_secs(120);
 const GIFT_WRAP: u16 = 1059;
 

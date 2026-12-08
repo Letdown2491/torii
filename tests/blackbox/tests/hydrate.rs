@@ -74,10 +74,9 @@ async fn what_a_follows_notes_point_at_is_fetched() {
 }
 
 /// The author of a fetched note gets their profile fetched too, so a client
-/// shows a name rather than a key. Go 0.38 means to (resolvePointer), asks
-/// the discovery relay for it, and then doesn't store it.
+/// shows a name rather than a key. (Go torii 0.38 asked the discovery relay
+/// for it, then didn't store it.)
 #[tokio::test]
-#[ignore = "Go 0.38 asks for the author's profile but never stores it"]
 async fn a_fetched_notes_author_gets_a_profile() {
     let w = world().await;
     let profile = event(&w.s, 0, r#"{"name":"stranger"}"#, &[]);

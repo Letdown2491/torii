@@ -6,3 +6,5 @@ config.toml
 tor/
 deploy/
 README.md
+target/
+tests/

@@ -61,11 +61,10 @@ async fn author_can_delete_their_event() {
     assert!(got.is_empty(), "deleted note is still served");
 }
 
-/// NIP-09: once deleted, an event stays deleted. Go 0.38 accepts the same
-/// event again and serves it, so ingest can bring a deleted note back from
-/// relays that ignored the deletion. Run with `--ignored` to check a fix.
+/// NIP-09: once deleted, an event stays deleted. Go torii 0.38 accepted the
+/// same event again and served it, so ingest could bring a deleted note back
+/// from relays that ignored the deletion.
 #[tokio::test]
-#[ignore = "known gap in Go 0.38: a deleted event can be published again and is served"]
 async fn deleted_events_stay_deleted() {
     let (t, a) = one_member().await;
     let mut c = t.authed(&a).await;

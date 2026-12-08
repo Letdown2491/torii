@@ -58,15 +58,12 @@ async fn events_age_out_when_they_cross_their_window() {
     assert!(has_id(&dms, &dm_old.id.to_hex()), "a member's old DM was pruned");
 }
 
-/// Known gap in Go 0.38. Each pass remembers a per-kind floor (the last
-/// cutoff) and stops paging once it passes it, on the assumption that only the
-/// dashboard import can insert events older than their window (and import resets
-/// the floor). A client can too, by publishing someone else's old event. With a
-/// small store the pass's first page still reaches it, but behind more than one
-/// page (1000) of kept events, such as a member's own archive, it is never
-/// pruned. Run with `--ignored` to check a fix.
+/// A gap in Go torii 0.38. Each pass remembered a per-kind floor (the last
+/// cutoff) and stopped paging once past it, on the assumption that only the
+/// dashboard import can insert events older than their window. A client can
+/// too, by publishing someone else's old event, and behind more than one page
+/// (1000) of kept events, such as a member's own archive, it was never pruned.
 #[tokio::test]
-#[ignore = "known gap in Go 0.38: an old event uploaded by a client behind a large archive is never pruned"]
 async fn old_uploads_behind_a_large_archive_are_pruned() {
     let (mut t, a, f, _disc) = world().await;
     let old = event_at(&f, 1, "F, 40 days ago", &[], days_ago(40));

@@ -1,6 +1,5 @@
-# The Rust port of torii, built side by side with the Go code until it replaces
-# it. The black-box suite (tests/blackbox) stays its own crate so it can test
-# either build.
+# torii. The black-box suite (tests/blackbox) is its own crate: it tests the
+# built binary from outside, so it shares no code with it.
 [workspace]
 resolver = "3"
 members = ["crates/*"]

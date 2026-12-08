@@ -20,8 +20,7 @@ NIP-42 AUTH, and torii never advertises itself or appears in your public relay l
 
 > ⚠️ **Status: beta (0.x).** torii is in daily use and has been through security,
 > resilience, and performance audits, but it is still pre-1.0: expect occasional
-> rough edges and breaking changes. Known limitation: events with content over
-> 64 KB cannot be stored (a storage-codec bound). It is designed to run
+> rough edges and breaking changes. It is designed to run
 > **privately** (bound to localhost and reached over Tailscale or a Tor hidden
 > service). A public instance is supported but hardened, behind a TLS reverse
 > proxy (see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md));
@@ -29,10 +28,12 @@ NIP-42 AUTH, and torii never advertises itself or appears in your public relay l
 
 ## Stack
 
-- **Go** on [`fiatjaf.com/nostr`](https://pkg.go.dev/fiatjaf.com/nostr)
-- **khatru** relay framework (NIP-01 / NIP-11 / NIP-42)
-- **LMDB** event store (`eventstore/lmdb`), negentropy-capable
+- **Rust**: [axum](https://github.com/tokio-rs/axum) for HTTP and websockets, [`nostr`](https://crates.io/crates/nostr) for events and signatures, [`negentropy`](https://crates.io/crates/negentropy) for NIP-77
+- **LMDB** event store (`crates/torii-store`, through [heed](https://crates.io/crates/heed))
+- A black-box test suite (`tests/blackbox`) that drives the binary only as clients and relays do
 - Thin, dependency-light; server-rendered dashboard (no npm)
+
+torii was written in Go up to 0.38. From 0.39 it is a Rust program that keeps the same config, dashboard, state files and behaviour. See [Upgrading from 0.38](#upgrading-from-038).
 
 ## Run with Docker (recommended)
 
@@ -62,10 +63,12 @@ plain nostr relay.
 ## Run from source
 
 ```sh
-go build ./cmd/torii
+cargo build --release -p torii
 cp config.example.toml config.toml   # then edit (add your npub as a member)
-./torii -config config.toml
+./target/release/torii -config config.toml
 ```
+
+Building needs a Rust toolchain and a C compiler (LMDB and the TLS library are C).
 
 Then open the dashboard at `http://127.0.0.1:3334/` in a browser and sign in with
 your nostr extension (NIP-07) to configure and monitor the relay, and point your
@@ -84,6 +87,16 @@ proxy, private dashboard, per-IP limits). A future
 [Start9](https://start9.com) package fits naturally: StartOS provides Tor per
 service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
 `/healthz`), so the packaging is mostly a manifest.
+
+## Upgrading from 0.38
+
+Your config, settings, trust lists, dismissed notifications and other dashboard state carry over unchanged. The event store doesn't: 0.38 kept events in `data_dir/events`, and 0.39 keeps them in `data_dir/store`, in a different layout. To move your history:
+
+1. Before upgrading, have each member open Import / Export in the dashboard's account menu and export their events, with encrypted DMs included.
+2. Upgrade and start torii. Your follows' feed refills from their relays on its own.
+3. Have each member import their file in the same place.
+
+Once everything is there, you can delete `data_dir/events`.
 
 ## Dashboard
 
@@ -173,6 +186,7 @@ Advertised set: `supported_nips = [1, 9, 11, 40, 42, 45, 70, 77, 86]`.
 | **12** | Delete, signed NIP-09 for your own events + local inbox remove · **done ✓** |
 | **13** | NIP-17/59 encrypted DM zone, blind transport (collect + route gift wraps), kind:10050 management, DM history import · **done ✓** |
 | **14** | Web-of-Trust inbox filter (degree≤2), on by default, with a WoT dashboard tab (filtered-account review, allow/block, circle follow suggestions) · **done ✓** |
+| **15** | Rewrite in Rust, checked against the Go build by a shared black-box suite · **done ✓** |
 |  | *(deferred)* NIP-67 completeness hints (blocked upstream in khatru); NIP-50 full-text search; NIP-66 source discovery |
 
 ## Contributing & license

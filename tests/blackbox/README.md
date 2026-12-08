@@ -1,6 +1,6 @@
 # torii black-box suite
 
-These tests treat torii as a sealed box. They start the binary, then talk to it only the way clients and other relays do: websockets for NIP-01, NIP-42, NIP-45 and NIP-77, and HTTP for NIP-11, NIP-86, `/healthz` and the dashboard's API. Nothing imports torii's code, so the same suite runs against the Go build (the reference, v0.38.0) and the Rust port.
+These tests treat torii as a sealed box. They start the binary, then talk to it only the way clients and other relays do: websockets for NIP-01, NIP-42, NIP-45 and NIP-77, and HTTP for NIP-11, NIP-86, `/healthz` and the dashboard's API. Nothing imports torii's code. The suite was written against the Go build (v0.38.0) and used to check the Rust rewrite behaved the same, so it doubles as the specification of what torii does.
 
 ## Running it
 
@@ -12,16 +12,15 @@ TORII_BIN=/path/to/torii cargo test
 cargo test --test isolation        # one area
 ```
 
-Building torii and the suite both need a C compiler (LMDB through cgo, and secp256k1). On a host without one, `run.sh` builds the Go binary and runs the suite inside the `golang` image, using your own rustup toolchain and cargo cache:
+Building torii and the suite both need a C compiler (LMDB, aws-lc and secp256k1). On a host without one, `run.sh` builds torii and runs the suite inside a container that has one, using your own rustup toolchain and cargo cache:
 
 ```sh
 tests/blackbox/run.sh                      # build torii, run everything
 tests/blackbox/run.sh --test outbox        # one area
-tests/blackbox/run.sh -- --ignored         # only the known-gap tests
-TORII_BIN=/src/path/in/container tests/blackbox/run.sh   # skip the Go build
+TORII_BIN=/src/path/in/container tests/blackbox/run.sh   # skip the build
 ```
 
-CI runs the suite against the Go build on every push and pull request.
+CI runs the whole suite on every push and pull request.
 
 ## What a binary must do to be tested
 
@@ -49,7 +48,7 @@ CI runs the suite against the Go build on every push and pull request.
 | `pool.rs` | One connection per relay is reused for many events, and a relay that refuses connections isn't redialed for each one |
 | `profile.rs` | The owner's per-relay feed numbers (authors, events, last delivery, dead weight), and routing that skips relays a saved reputation shows deliver nothing, while keeping an author whose relays are all dead |
 | `negentropy.rs` | A NIP-77 reconcile fetches an event the live feed missed, the relay table shows which relays can do NIP-77, and one that can't is asked once and then left alone |
-| `hydrate.rs` | Notes a follow's reply, quote, repost or `nostr:` link points at, and notes a member bookmarks publicly or privately, are fetched from their hints and readable by id; saved private bookmarks are fetched at startup. The author's profile too (ignored on Go 0.38, which never stores it) |
+| `hydrate.rs` | Notes a follow's reply, quote, repost or `nostr:` link points at, and notes a member bookmarks publicly or privately, are fetched from their hints and readable by id; saved private bookmarks are fetched at startup. The author's profile too |
 | `threads.rs` | Replies under a member's note become readable to that member alone and survive a restart; a mention brings its own replies but not a thread it merely claims; comments on a member's article are fetched by address, readable to the author only, and kept past retention |
 
 ## Writing tests
@@ -59,4 +58,4 @@ CI runs the suite against the Go build on every push and pull request.
 - `FakeRelay` stands in for public relays, and counts the connections torii opens; `DeadRelay` hangs up on every attempt and counts them. `FakeRelay::start_negentropy` gives a relay that answers NIP-77 and counts NEG-OPENs; the others refuse it. `seed` puts events on it before torii starts, `push` delivers one live, and `got` and `reqs` show what torii sent it.
 - Anything torii does in the background (ingest, routing, the WoT filter) needs polling: use `query_until` or `eventually`, never a fixed sleep.
 - For "this must not happen", first prove the path works with a positive control, then use `never` or a short `live_has` wait. Otherwise a broken path passes by doing nothing.
-- Assert what clients and the network can observe, not how torii does it. Where the Go build and NIP text allow more than one answer (for example a refused COUNT, which khatru answers with `0` and a NOTICE instead of CLOSED), accept each answer that keeps the property under test.
+- Assert what clients and the network can observe, not how torii does it. Where the NIPs allow more than one answer (for example a refused COUNT, which Go torii answered with `0` and a NOTICE instead of CLOSED), accept each answer that keeps the property under test.

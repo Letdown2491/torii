@@ -1,7 +1,7 @@
 //! Runs the torii binary under test.
 //!
-//! The contract with the binary is deliberately small, so the Go build and the
-//! Rust port can both satisfy it:
+//! The contract with the binary is deliberately small, so any build of torii,
+//! whatever it is written in, can satisfy it:
 //! - it is started as `$TORII_BIN --config <path>`;
 //! - it reads the TOML config format of `config.example.toml`;
 //! - it serves `/healthz` on `listen_addr` once it is up;
