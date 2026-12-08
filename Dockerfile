@@ -25,12 +25,12 @@ RUN apt-get update \
     && groupadd -g ${GID} torii 2>/dev/null || true \
     && useradd -u ${UID} -g ${GID} -m -d /home/torii torii \
     && mkdir -p /data /etc/torii \
-    && chown -R ${UID}:${GID} /data
+    && chown -R ${UID}:${GID} /data /etc/torii
 COPY --from=build /out/torii /usr/local/bin/torii
 # Bake the committed example as the in-image default so the image is self-contained
 # (a plain `docker run` works) and the build doesn't depend on a gitignored file.
 # docker-compose bind-mounts your real config.docker.toml over this.
-COPY config.docker.toml.example /etc/torii/config.toml
+COPY --chown=${UID}:${GID} config.docker.toml.example /etc/torii/config.toml
 USER torii
 VOLUME /data
 EXPOSE 3334

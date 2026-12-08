@@ -335,3 +335,26 @@ async fn other_pages_on_the_same_site_cant_change_anything() {
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(members(&o.get("/api/config").await.json()), Some(1), "a body without members wiped them");
 }
+
+/// Saving settings keeps the file's comments and a retention tier written by
+/// hand.
+#[tokio::test]
+async fn saving_settings_keeps_comments_and_hand_made_tiers() {
+    let owner = Keys::generate();
+    let mut cfg = ToriiConfig::members(&[&owner]);
+    cfg.retention_tiers = Some(vec![(30, vec![1, 6, 7, 16, 1111]), (7, vec![1984])]);
+    let t = Torii::start(cfg).await;
+    let path = t.config_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("# my notes about this relay\n{text}")).unwrap();
+
+    let o = Dash::signed_in(&t, &owner).await;
+    let mut c = o.get("/api/config").await.json();
+    c["retention"]["notes"] = json!(45);
+    let r = o.post("/api/config", &c).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("# my notes about this relay"), "the comment was lost:\n{after}");
+    assert!(after.contains("1984"), "the hand-made tier was lost:\n{after}");
+    assert!(after.contains("45"), "the change wasn't saved:\n{after}");
+}

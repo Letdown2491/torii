@@ -424,71 +424,132 @@ fn fix<T: PartialEq + PartialOrd + Default + Copy>(v: &mut T, default: T, max: T
 
 /// Rewrite the `[[members]]` list in the config file, keeping everything else,
 /// including each kept member's own settings.
-pub fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
-    edit(path, |doc| {
-        set_members(doc, members);
-        Ok(())
-    })
+#[cfg(test)]
+fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
+    change_members(path, |m| *m = members.to_vec()).map(|_| ())
 }
 
-/// Edit the config file as a TOML table, keeping every key the edit doesn't
-/// touch, then check the result still loads before it replaces the file.
-pub fn edit(path: &Path, f: impl FnOnce(&mut toml::Table) -> Result<()>) -> Result<()> {
+/// Change the member list as it is in the file, under the edit lock, so
+/// two changes at once both land. Returns the new list.
+pub fn change_members(path: &Path, f: impl FnOnce(&mut Vec<PublicKey>)) -> Result<Vec<PublicKey>> {
+    let mut out = Vec::new();
+    edit(path, |doc| {
+        let mut keys: Vec<PublicKey> = doc
+            .get("members")
+            .and_then(|i| i.as_array_of_tables())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.get("pubkey").and_then(|v| v.as_str()))
+                    .filter_map(|s| PublicKey::parse(s).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        f(&mut keys);
+        let list: Vec<(PublicKey, Option<bool>)> = keys.iter().map(|pk| (*pk, None)).collect();
+        set_members(doc, &list);
+        out = keys;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Edit the config file in place of its text, keeping its comments, key
+/// order and every key the edit doesn't touch; check the result still loads;
+/// then replace the file. Edits are serialized, so a dashboard save and a
+/// NIP-86 change at the same moment can't drop one another.
+pub fn edit(path: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+    static EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = EDITS.lock().unwrap_or_else(|e| e.into_inner());
     let text = std::fs::read_to_string(path)?;
-    let mut doc: toml::Table = toml::from_str(&text)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing config")?;
     f(&mut doc)?;
-    let out = toml::to_string(&doc)?;
+    let out = doc.to_string();
     let _: Config = toml::from_str(&out).context("the edited config doesn't parse")?;
-    // Prefer a temp file and a rename. Under Docker the config is a bind-mounted
-    // file in a directory torii can't write, so fall back to writing in place,
-    // as Go torii does.
-    let tmp = path.with_extension("toml.tmp");
-    if std::fs::write(&tmp, &out).is_ok() {
-        if std::fs::rename(&tmp, path).is_ok() {
-            return Ok(());
+    write_file(path, out.as_bytes())
+}
+
+/// Replace a file's contents durably. Prefer a uniquely named temp file,
+/// synced, then a rename. Under Docker the config is a bind-mounted file in a
+/// directory torii can't write, where neither works: then keep a `.bak` and
+/// write in place, synced.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let renamed = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Some(dir) = path.parent()
+            && let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            })
+        {
+            let _ = d.sync_all();
         }
-        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    })();
+    if renamed.is_ok() {
+        return Ok(());
     }
-    std::fs::write(path, out)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    let _ = std::fs::copy(path, &bak);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     Ok(())
 }
 
-/// Replace `[[members]]` with `members`, keeping each kept member's settings.
-fn set_members(doc: &mut toml::Table, members: &[PublicKey]) {
-    let existing: Vec<toml::Table> = match doc.get("members") {
-        Some(toml::Value::Array(a)) => a.iter().filter_map(|v| v.as_table().cloned()).collect(),
-        _ => Vec::new(),
-    };
-    let list: Vec<toml::Value> = members
-        .iter()
-        .map(|pk| {
-            let kept = existing.iter().find(|t| {
-                t.get("pubkey")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| PublicKey::parse(s).ok())
-                    == Some(*pk)
-            });
-            let t = kept.cloned().unwrap_or_else(|| {
-                let mut t = toml::Table::new();
-                t.insert("pubkey".into(), toml::Value::String(pk.to_hex()));
-                t.insert("ingest".into(), toml::Value::Boolean(true));
-                t
-            });
-            toml::Value::Table(t)
-        })
-        .collect();
-    doc.insert("members".into(), toml::Value::Array(list));
+/// Replace `[[members]]` with `members`, keeping each kept member's entry as
+/// it was written (settings and comments).
+pub fn set_members(doc: &mut toml_edit::DocumentMut, members: &[(PublicKey, Option<bool>)]) {
+    let existing: Vec<toml_edit::Table> = doc
+        .get("members")
+        .and_then(|i| i.as_array_of_tables())
+        .map(|a| a.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut list = toml_edit::ArrayOfTables::new();
+    for (pk, ingest) in members {
+        let kept = existing.iter().find(|t| {
+            t.get("pubkey")
+                .and_then(|v| v.as_str())
+                .and_then(|s| PublicKey::parse(s).ok())
+                == Some(*pk)
+        });
+        let mut t = kept.cloned().unwrap_or_else(|| {
+            let mut t = toml_edit::Table::new();
+            t["pubkey"] = toml_edit::value(pk.to_hex());
+            t["ingest"] = toml_edit::value(true);
+            t
+        });
+        if let Some(on) = ingest {
+            t["ingest"] = toml_edit::value(*on);
+        }
+        list.push(t);
+    }
+    doc.insert("members", toml_edit::Item::ArrayOfTables(list));
 }
 
-/// The table at `key` in `doc`, created if missing.
-pub fn table<'a>(doc: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
-    let v = doc
-        .entry(key)
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if !v.is_table() {
-        *v = toml::Value::Table(toml::Table::new());
+/// The table at `key` in `doc`, created if missing or not a table.
+pub fn table<'a>(doc: &'a mut toml_edit::DocumentMut, key: &str) -> &'a mut toml_edit::Table {
+    if !doc.get(key).is_some_and(toml_edit::Item::is_table) {
+        doc.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
     }
-    v.as_table_mut().unwrap()
+    doc[key].as_table_mut().expect("just made a table")
 }
 
 #[cfg(test)]
@@ -549,5 +610,58 @@ mod tests {
         assert_eq!(w.get(&1337), Some(&365));
         assert_eq!(w.get(&1059), None, "DMs never age out");
         assert_eq!(w.get(&0), None, "profiles are replaceable");
+    }
+
+    #[test]
+    fn edits_keep_comments_and_order() {
+        let dir = std::env::temp_dir().join(format!("torii-config-c-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let a = nostr::prelude::Keys::generate().public_key();
+        std::fs::write(
+            &path,
+            "# torii's config\nlisten_addr = \"127.0.0.1:1\"  # where it listens\n\n# the people\n[[members]]\npubkey = \"PK\"\n\n[retention]\n# keep notes a month\ndefault_days = 30\n"
+                .replace("PK", &a.to_hex()),
+        )
+        .unwrap();
+        let b = nostr::prelude::Keys::generate().public_key();
+        save_members(&path, &[a, b]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for kept in [
+            "# torii's config",
+            "# where it listens",
+            "# the people",
+            "# keep notes a month",
+        ] {
+            assert!(text.contains(kept), "lost {kept:?}:\n{text}");
+        }
+        assert!(
+            text.find("listen_addr").unwrap() < text.find("[retention]").unwrap(),
+            "{text}"
+        );
+        assert!(text.contains(&b.to_hex()));
+    }
+
+    #[test]
+    fn member_changes_at_the_same_time_all_land() {
+        let dir = std::env::temp_dir().join(format!("torii-config-m-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "listen_addr = \"127.0.0.1:1\"\n").unwrap();
+        let keys: Vec<PublicKey> = (0..16)
+            .map(|_| nostr::prelude::Keys::generate().public_key())
+            .collect();
+        std::thread::scope(|s| {
+            for k in &keys {
+                let path = &path;
+                s.spawn(move || change_members(path, |m| m.push(*k)).unwrap());
+            }
+        });
+        let cfg = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let got = cfg.member_keys();
+        assert_eq!(got.len(), keys.len(), "a concurrent change was lost");
+        assert!(keys.iter().all(|k| got.contains(k)));
     }
 }

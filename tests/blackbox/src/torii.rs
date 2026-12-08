@@ -220,7 +220,7 @@ impl Torii {
         t
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub fn config_path(&self) -> PathBuf {
         self.dir.path().join("config.toml")
     }
 

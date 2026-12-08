@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
-use crate::config::{Config, save_members};
+use crate::config::{Config, change_members};
 
 const NIP98_WINDOW_SECS: u64 = 60;
 
@@ -114,17 +114,19 @@ async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
             let Some(pk) = param_key() else {
                 return err("invalid params: expected a pubkey");
             };
-            let mut keys = cfg.member_keys();
-            if m == "allowpubkey" {
-                if !keys.contains(&pk) {
-                    keys.push(pk);
+            let changed = change_members(&state.config_path, |keys| {
+                if m == "allowpubkey" {
+                    if !keys.contains(&pk) {
+                        keys.push(pk);
+                    }
+                } else {
+                    keys.retain(|k| *k != pk);
                 }
-            } else {
-                keys.retain(|k| *k != pk);
-            }
-            if let Err(e) = save_members(&state.config_path, &keys) {
-                return err(format!("saving config: {e}"));
-            }
+            });
+            let keys = match changed {
+                Ok(keys) => keys,
+                Err(e) => return err(format!("saving config: {e}")),
+            };
             // As the dashboard does: members, follows, ingest and the web of
             // trust all take the change now.
             if let Err(e) = state.apply_config() {

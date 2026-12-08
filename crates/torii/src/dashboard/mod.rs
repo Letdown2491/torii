@@ -786,11 +786,11 @@ struct SettingsAdvanced {
 struct Settings {
     members: Option<Vec<SettingsMember>>,
     kinds: Option<Vec<i64>>,
-    retention: SettingsRetention,
-    tor: SettingsTor,
+    retention: Option<SettingsRetention>,
+    tor: Option<SettingsTor>,
     discovery: Option<Vec<String>>,
     owner: String,
-    advanced: SettingsAdvanced,
+    advanced: Option<SettingsAdvanced>,
     wot_size: usize,
 }
 
@@ -835,7 +835,7 @@ async fn settings(
                 .collect()
         }),
         kinds: Some(i.kinds.iter().map(|k| i64::from(*k)).collect()),
-        retention: SettingsRetention {
+        retention: Some(SettingsRetention {
             notes: as_i64(tier_days(&cfg, TIER_NOTES[0])),
             media: as_i64(tier_days(&cfg, TIER_MEDIA[0])),
             long_form: as_i64(tier_days(&cfg, TIER_LONG[0])),
@@ -845,14 +845,14 @@ async fn settings(
             notes_forever: all_kept(&cfg, &TIER_NOTES),
             media_forever: all_kept(&cfg, &TIER_MEDIA),
             long_forever: all_kept(&cfg, &TIER_LONG),
-        },
-        tor: SettingsTor {
+        }),
+        tor: Some(SettingsTor {
             enabled: cfg.tor.enabled,
             socks5: cfg.tor.socks5.clone(),
-        },
+        }),
         discovery: Some(cfg.discovery.relays.clone()),
         owner: cfg.owner().map(|o| o.to_hex()).unwrap_or_default(),
-        advanced: SettingsAdvanced {
+        advanced: Some(SettingsAdvanced {
             refresh_minutes: as_i64(i.refresh_minutes),
             initial_lookback_hours: as_i64(i.initial_lookback_hours),
             backfill_page_size: i.backfill_page_size as i64,
@@ -864,7 +864,7 @@ async fn settings(
             wot_inbox: i.wot_inbox != Some(false),
             thread_completion: i.thread_completion != Some(false),
             comment_backfill: i.comment_backfill != Some(false),
-        },
+        }),
         wot_size: d.app.view.wot_size(&pk),
     };
     json_ok(p)
@@ -891,103 +891,124 @@ fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
         }
     }
     // Zero or negative falls back to the default on load, as in Go torii; the
-    // file stores 0 for both, since the port reads counts as unsigned.
-    let n = |v: i64| toml::Value::Integer(v.max(0));
-    let kinds = |ks: &[u16]| toml::Value::Array(ks.iter().map(|k| n(i64::from(*k))).collect());
-    let ret = &p.retention;
-    let adv = &p.advanced;
+    // file stores 0 for both, since the port reads counts as unsigned. A part
+    // of the form that isn't in the body leaves its settings as they are.
+    use toml_edit::{Item, value};
+    let n = |v: i64| value(v.max(0));
+    let kinds = |ks: &[u16]| {
+        value(
+            ks.iter()
+                .map(|k| i64::from(*k))
+                .collect::<toml_edit::Array>(),
+        )
+    };
     let edited = config::edit(&cfg.path, |doc| {
-        use toml::Value as V;
         if let Some(members) = &members {
-            doc.insert(
-                "members".into(),
-                V::Array(
-                    members
-                        .iter()
-                        .map(|m| {
-                            let mut t = toml::Table::new();
-                            t.insert("pubkey".into(), V::String(m.pubkey.clone()));
-                            t.insert("ingest".into(), V::Boolean(m.ingest));
-                            V::Table(t)
-                        })
-                        .collect(),
-                ),
-            );
+            let list: Vec<(PublicKey, Option<bool>)> = members
+                .iter()
+                .filter_map(|m| {
+                    PublicKey::parse(&m.pubkey)
+                        .ok()
+                        .map(|pk| (pk, Some(m.ingest)))
+                })
+                .collect();
+            config::set_members(doc, &list);
         }
-        let ing = config::table(doc, "ingest");
-        let ingest_kinds: Vec<u16> = p
-            .kinds
-            .iter()
-            .flatten()
-            .filter_map(|k| u16::try_from(*k).ok())
-            .collect();
-        ing.insert("kinds".into(), kinds(&ingest_kinds));
-        ing.insert("refresh_minutes".into(), n(adv.refresh_minutes));
-        ing.insert(
-            "initial_lookback_hours".into(),
-            n(adv.initial_lookback_hours),
-        );
-        ing.insert("backfill_page_size".into(), n(adv.backfill_page_size));
-        ing.insert("backfill_max_pages".into(), n(adv.backfill_max_pages));
-        ing.insert("reconcile_hours".into(), n(adv.reconcile_hours));
-        ing.insert("max_authors_per_req".into(), n(adv.max_authors_per_req));
-        ing.insert("negentropy_sync".into(), V::Boolean(adv.negentropy_sync));
-        ing.insert(
-            "avoid_dead_relays".into(),
-            V::Boolean(adv.avoid_dead_relays),
-        );
-        ing.insert("wot_inbox".into(), V::Boolean(adv.wot_inbox));
-        ing.insert(
-            "thread_completion".into(),
-            V::Boolean(adv.thread_completion),
-        );
-        ing.insert("comment_backfill".into(), V::Boolean(adv.comment_backfill));
-
-        let r = config::table(doc, "retention");
-        let tier = |days: i64, ks: &[u16]| {
-            let mut t = toml::Table::new();
-            t.insert("days".into(), n(days));
-            t.insert("kinds".into(), kinds(ks));
-            V::Table(t)
-        };
-        r.insert(
-            "tiers".into(),
-            V::Array(vec![
-                tier(ret.notes, &TIER_NOTES),
-                tier(ret.media, &TIER_MEDIA),
-                tier(ret.long_form, &TIER_LONG),
-            ]),
-        );
-        r.insert("global_max_gb".into(), n(ret.global_gb));
-        r.insert("default_days".into(), n(ret.default_days));
-        r.insert("gc_interval_minutes".into(), n(ret.gc_minutes));
-        let mut keep = Vec::new();
-        for (on, group) in [
-            (ret.notes_forever, &TIER_NOTES[..]),
-            (ret.media_forever, &TIER_MEDIA[..]),
-            (ret.long_forever, &TIER_LONG[..]),
-        ] {
-            if on {
-                keep.extend_from_slice(group);
+        if let Some(ks) = &p.kinds {
+            let ingest_kinds: Vec<u16> = ks.iter().filter_map(|k| u16::try_from(*k).ok()).collect();
+            config::table(doc, "ingest")["kinds"] = kinds(&ingest_kinds);
+        }
+        if let Some(adv) = &p.advanced {
+            let ing = config::table(doc, "ingest");
+            ing["refresh_minutes"] = n(adv.refresh_minutes);
+            ing["initial_lookback_hours"] = n(adv.initial_lookback_hours);
+            ing["backfill_page_size"] = n(adv.backfill_page_size);
+            ing["backfill_max_pages"] = n(adv.backfill_max_pages);
+            ing["reconcile_hours"] = n(adv.reconcile_hours);
+            ing["max_authors_per_req"] = n(adv.max_authors_per_req);
+            ing["negentropy_sync"] = value(adv.negentropy_sync);
+            ing["avoid_dead_relays"] = value(adv.avoid_dead_relays);
+            ing["wot_inbox"] = value(adv.wot_inbox);
+            ing["thread_completion"] = value(adv.thread_completion);
+            ing["comment_backfill"] = value(adv.comment_backfill);
+        }
+        if let Some(ret) = &p.retention {
+            let r = config::table(doc, "retention");
+            // The form's three tiers replace their own entries; any other
+            // tier written by hand stays.
+            let builtins = [
+                (ret.notes, &TIER_NOTES[..]),
+                (ret.media, &TIER_MEDIA[..]),
+                (ret.long_form, &TIER_LONG[..]),
+            ];
+            let mut tiers = r
+                .get("tiers")
+                .cloned()
+                .and_then(|i| i.into_array_of_tables().ok())
+                .unwrap_or_default();
+            let mut done = [false; 3];
+            for t in tiers.iter_mut() {
+                let first = t
+                    .get("kinds")
+                    .and_then(Item::as_array)
+                    .and_then(|a| a.get(0))
+                    .and_then(toml_edit::Value::as_integer);
+                if let Some(i) = builtins
+                    .iter()
+                    .position(|(_, ks)| first == Some(i64::from(ks[0])))
+                {
+                    t["days"] = n(builtins[i].0);
+                    t["kinds"] = kinds(builtins[i].1);
+                    done[i] = true;
+                }
+            }
+            for (i, (days, ks)) in builtins.iter().enumerate() {
+                if !done[i] {
+                    let mut t = toml_edit::Table::new();
+                    t["days"] = n(*days);
+                    t["kinds"] = kinds(ks);
+                    tiers.push(t);
+                }
+            }
+            r.insert("tiers", Item::ArrayOfTables(tiers));
+            r["global_max_gb"] = n(ret.global_gb);
+            r["default_days"] = n(ret.default_days);
+            r["gc_interval_minutes"] = n(ret.gc_minutes);
+            // The form's "keep forever" boxes cover its own tiers; other kinds
+            // pinned by hand stay pinned.
+            let ours: Vec<u16> = builtins
+                .iter()
+                .flat_map(|(_, ks)| ks.iter().copied())
+                .collect();
+            let mut keep: Vec<u16> = cfg
+                .retention
+                .keep_forever
+                .iter()
+                .copied()
+                .filter(|k| !ours.contains(k))
+                .collect();
+            for (on, group) in [
+                (ret.notes_forever, &TIER_NOTES[..]),
+                (ret.media_forever, &TIER_MEDIA[..]),
+                (ret.long_forever, &TIER_LONG[..]),
+            ] {
+                if on {
+                    keep.extend_from_slice(group);
+                }
+            }
+            r["keep_forever"] = kinds(&keep);
+        }
+        if let Some(t) = &p.tor {
+            let tor = config::table(doc, "tor");
+            tor["enabled"] = value(t.enabled);
+            if !t.socks5.is_empty() {
+                tor["socks5"] = value(t.socks5.clone());
             }
         }
-        r.insert("keep_forever".into(), kinds(&keep));
-
-        let tor = config::table(doc, "tor");
-        tor.insert("enabled".into(), V::Boolean(p.tor.enabled));
-        if !p.tor.socks5.is_empty() {
-            tor.insert("socks5".into(), V::String(p.tor.socks5.clone()));
+        if let Some(relays) = &p.discovery {
+            config::table(doc, "discovery")["relays"] =
+                value(relays.iter().cloned().collect::<toml_edit::Array>());
         }
-        config::table(doc, "discovery").insert(
-            "relays".into(),
-            V::Array(
-                p.discovery
-                    .iter()
-                    .flatten()
-                    .map(|s| V::String(s.clone()))
-                    .collect(),
-            ),
-        );
         Ok(())
     });
     if let Err(e) = edited {
@@ -1078,9 +1099,10 @@ fn set_env_var(path: &str, key: &str, value: &str) -> std::io::Result<()> {
         Some(l) => *l = format!("{key}={value}"),
         None => lines.push(format!("{key}={value}")),
     }
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, lines.join("\n"))?;
-    std::fs::rename(tmp, path)
+    // A bind-mounted file can't be renamed over: write_file falls back to
+    // writing it in place.
+    crate::config::write_file(std::path::Path::new(path), lines.join("\n").as_bytes())
+        .map_err(std::io::Error::other)
 }
 
 /// Serve the dashboard on its own address (`[dashboard] listen_addr`).
