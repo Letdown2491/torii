@@ -9,7 +9,7 @@ use nostr::prelude::*;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use torii_store::{Saved, Store, expired};
+use torii_store::{Cursor, Saved, Store, expired};
 
 const KINDS: [u16; 10] = [0, 1, 3, 5, 6, 7, 1059, 1111, 10002, 30023];
 const BASE: u64 = 1_700_000_000;
@@ -182,7 +182,7 @@ fn check(
         let f = random_filter(rng, keys, evs);
         let limit = *[1, 3, 20, 10_000].choose(rng).unwrap();
         let got: Vec<EventId> = store
-            .query(&f, limit, |_| true)
+            .query(&f, limit, |_, _| true)
             .unwrap()
             .into_iter()
             .map(|e| e.id)
@@ -196,7 +196,7 @@ fn check(
 
         let keep = |e: &Event| e.kind != Kind::Reaction;
         let got: Vec<EventId> = store
-            .query(&f, limit, keep)
+            .query(&f, limit, |e, _| keep(e))
             .unwrap()
             .into_iter()
             .map(|e| e.id)
@@ -209,7 +209,7 @@ fn check(
         );
 
         assert_eq!(
-            store.count(&f, |_| true).unwrap(),
+            store.count(&f, |_, _| true).unwrap(),
             model.query(&f, usize::MAX, |_| true).len(),
             "count {}",
             f.as_json()
@@ -256,7 +256,7 @@ fn matches_the_model() {
     for _ in 0..50 {
         let kind = Kind::from(*KINDS.choose(&mut rng).unwrap());
         let until = Timestamp::from(BASE + rng.gen_range(0..300));
-        let page = store.kind_page(kind, until, 25).unwrap();
+        let page = store.kind_page(kind, Cursor::Until(until), 25).unwrap();
         let mut want: Vec<&Event> = model
             .events
             .iter()
@@ -299,14 +299,14 @@ fn compacted_copy_holds_the_same_events() {
     store.copy_compact_to(&copy_dir).unwrap();
     let all = Filter::new();
     let live: Vec<EventId> = store
-        .query(&all, usize::MAX, |_| true)
+        .query(&all, usize::MAX, |_, _| true)
         .unwrap()
         .iter()
         .map(|e| e.id)
         .collect();
     let copy = Store::open(&copy_dir, 1 << 30).unwrap();
     let copied: Vec<EventId> = copy
-        .query(&all, usize::MAX, |_| true)
+        .query(&all, usize::MAX, |_, _| true)
         .unwrap()
         .iter()
         .map(|e| e.id)
@@ -337,4 +337,106 @@ fn refuses_another_schema() {
         Store::open(dir.path(), 1 << 20),
         Err(torii_store::Error::Schema(99))
     ));
+}
+
+#[test]
+fn kind_pages_walk_past_a_crowd_of_same_second_events() {
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    // 25 events in one second, more than a page, then 5 older ones.
+    let mut evs: Vec<Event> = (0..25)
+        .map(|i| {
+            EventBuilder::new(Kind::TextNote, format!("same {i}"))
+                .custom_created_at(Timestamp::from(BASE))
+                .finalize(&keys)
+                .unwrap()
+        })
+        .collect();
+    evs.extend((1..=5).map(|i| {
+        EventBuilder::new(Kind::TextNote, "older")
+            .custom_created_at(Timestamp::from(BASE - i))
+            .finalize(&keys)
+            .unwrap()
+    }));
+    store.save_many(&evs).unwrap();
+
+    let mut seen = Vec::new();
+    let mut from = Cursor::Until(Timestamp::from(BASE));
+    loop {
+        let page = store.kind_page(Kind::TextNote, from, 10).unwrap();
+        let Some(last) = page.last().copied() else {
+            break;
+        };
+        seen.extend(page.iter().map(|s| s.id));
+        from = Cursor::After(last);
+    }
+    let mut want: Vec<&Event> = evs.iter().collect();
+    want.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    assert_eq!(seen, want.iter().map(|e| e.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn compacts_in_place_and_keeps_working() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let keys: Vec<Keys> = (0..4).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let store = Store::open(&live, 1 << 30).unwrap();
+    let evs: Vec<Event> = (0..3000)
+        .map(|_| random_event(&mut rng, &keys, &[]))
+        .collect();
+    store.save_many(&evs).unwrap();
+    let doomed: Vec<EventId> = evs.iter().skip(300).map(|e| e.id).collect();
+    store.delete(&doomed).unwrap();
+
+    let all = Filter::new();
+    let ids = |s: &Store| -> Vec<EventId> {
+        s.query(&all, usize::MAX, |_, _| true)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect()
+    };
+    let before_ids = ids(&store);
+    assert_eq!(
+        store.compact(u64::MAX, 0.0).unwrap(),
+        None,
+        "below the size floor"
+    );
+    let (before, after) = store
+        .compact(0, 0.3)
+        .unwrap()
+        .expect("most pages are free: it should compact");
+    assert!(after < before, "{after} >= {before}");
+    assert_eq!(ids(&store), before_ids);
+    assert!(!dir.path().join("store.old").exists() && !dir.path().join("store.compact").exists());
+
+    // Writes land in the new file and survive a reopen.
+    let more = random_event(&mut rng, &keys, &[]);
+    store.save(&more).unwrap();
+    store.close();
+    let store = Store::open(&live, 1 << 30).unwrap();
+    assert!(store.get(&more.id).unwrap().is_some());
+    assert_eq!(ids(&store).len(), before_ids.len() + 1);
+}
+
+#[test]
+fn an_interrupted_swap_is_undone_on_open() {
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let ev = EventBuilder::new(Kind::TextNote, "survivor")
+        .finalize(&keys)
+        .unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    store.save(&ev).unwrap();
+    store.close();
+    // A crash between the two renames: the original sits at store.old, the
+    // live path is missing, and a half-written copy is left behind.
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::create_dir_all(dir.path().join("store.compact")).unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(store.get(&ev.id).unwrap().is_some());
+    assert!(!dir.path().join("store.old").exists() && !dir.path().join("store.compact").exists());
 }

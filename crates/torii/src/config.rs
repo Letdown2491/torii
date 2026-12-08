@@ -211,6 +211,31 @@ impl Config {
         )
     }
 
+    /// Regular kinds that age out, with their windows in days, as Go torii
+    /// has it: every kind in a tier, and every ingested kind at the default
+    /// window, except pinned ones. Other kinds (DMs among them) are never
+    /// age-pruned.
+    pub fn retention_windows(&self) -> std::collections::HashMap<u16, u64> {
+        let regular = |k: u16| {
+            nostr::prelude::Kind::from(k).is_regular() && !self.retention.keep_forever.contains(&k)
+        };
+        let mut out = std::collections::HashMap::new();
+        for t in self.retention.tiers.as_deref().unwrap_or_default() {
+            for k in t.kinds.iter().copied().filter(|k| regular(*k)) {
+                out.insert(k, t.days);
+            }
+        }
+        for k in self.ingest.kinds.iter().copied().filter(|k| regular(*k)) {
+            out.entry(k).or_insert(self.retention.default_days);
+        }
+        out
+    }
+
+    /// Bytes `[retention] global_max_gb` allows; 0 means no cap.
+    pub fn global_max_bytes(&self) -> u64 {
+        self.retention.global_max_gb << 30
+    }
+
     /// The longest retention window: backfill goes no deeper.
     pub fn max_retention_days(&self) -> u64 {
         let tiers = self.retention.tiers.as_deref().unwrap_or_default();
@@ -332,5 +357,10 @@ mod tests {
             "addressable kinds are kept"
         );
         assert_eq!(cfg.max_retention_days(), 365);
+        let w = cfg.retention_windows();
+        assert_eq!(w.get(&1), Some(&30));
+        assert_eq!(w.get(&1337), Some(&365));
+        assert_eq!(w.get(&1059), None, "DMs never age out");
+        assert_eq!(w.get(&0), None, "profiles are replaceable");
     }
 }

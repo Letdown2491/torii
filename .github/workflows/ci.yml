@@ -92,10 +92,11 @@ jobs:
       - name: Build torii (Rust)
         run: cargo build --release -p torii
 
-      # Every file but retention, which is still to port.
+      # The whole suite, including the tests ignored for Go's known gaps,
+      # which the port fixes.
       - name: Black-box suite against the Rust build
         working-directory: tests/blackbox
         env:
           TORII_BIN: ${{ github.workspace }}/target/release/torii
-        run: cargo test --test info --test auth --test isolation --test nip01 --test nip86 --test outbox --test ingest --test wot -- --include-ignored
+        run: cargo test -- --include-ignored
 

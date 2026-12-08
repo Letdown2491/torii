@@ -24,7 +24,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use heed::types::Bytes;
 use heed::{CompactionOption, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
@@ -48,6 +49,8 @@ pub enum Error {
     Corrupt(String),
     /// The store was written by a different schema.
     Schema(u32),
+    /// A compaction swap failed and the store could not be reopened.
+    Closed,
 }
 
 impl fmt::Display for Error {
@@ -56,6 +59,7 @@ impl fmt::Display for Error {
             Error::Db(e) => write!(f, "store: {e}"),
             Error::Io(e) => write!(f, "store: {e}"),
             Error::Corrupt(what) => write!(f, "store: corrupt event {what}"),
+            Error::Closed => write!(f, "store: closed after a failed compaction swap"),
             Error::Schema(v) => write!(f, "store: schema {v} on disk, this build reads {SCHEMA}"),
         }
     }
@@ -97,6 +101,29 @@ pub struct Stub {
     pub created_at: Timestamp,
 }
 
+/// Where a [`Store::kind_page`] starts.
+#[derive(Debug, Clone, Copy)]
+pub enum Cursor {
+    /// At `created_at <= until`.
+    Until(Timestamp),
+    /// Just after this stub (the last of the previous page).
+    After(Stub),
+}
+
+/// Lookups inside a running query, on the query's own snapshot. Query
+/// callbacks get one, so they never reopen the store (which could wait on a
+/// compaction swap that is waiting on them).
+pub struct Reader<'a> {
+    inner: &'a Inner,
+    txn: &'a RoTxn<'a>,
+}
+
+impl Reader<'_> {
+    pub fn get(&self, id: &EventId) -> Result<Option<Event>> {
+        self.inner.get_in(self.txn, id.as_bytes())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Ix {
     /// inv_ts id -> ()
@@ -111,7 +138,9 @@ enum Ix {
     Tags,
 }
 
-pub struct Store {
+/// One open LMDB environment and its tables. [`Store`] swaps it during
+/// compaction.
+struct Inner {
     env: Env,
     events: Database<Bytes, Bytes>,
     created: Database<Bytes, Bytes>,
@@ -121,10 +150,8 @@ pub struct Store {
     tags: Database<Bytes, Bytes>,
 }
 
-impl Store {
-    /// Open (creating if needed) the store in `dir`. `map_size` is the most the
-    /// file may grow to; LMDB only uses what it needs.
-    pub fn open(dir: &Path, map_size: usize) -> Result<Store> {
+impl Inner {
+    fn open(dir: &Path, map_size: usize) -> Result<Inner> {
         std::fs::create_dir_all(dir)?;
         // SAFETY: torii opens each store directory once per process, and
         // NO_READ_AHEAD only changes how the OS pages the map in.
@@ -145,7 +172,7 @@ impl Store {
                 }
             }
         }
-        let store = Store {
+        let store = Inner {
             events: env.create_database(&mut w, Some("events"))?,
             created: env.create_database(&mut w, Some("created"))?,
             kinds: env.create_database(&mut w, Some("kinds"))?,
@@ -160,8 +187,8 @@ impl Store {
 
     /// Close the environment and wait until heed has released it, so the
     /// directory can be swapped and reopened.
-    pub fn close(self) {
-        let Store { env, .. } = self;
+    fn close(self) {
+        let Inner { env, .. } = self;
         env.prepare_for_closing().wait();
     }
 
@@ -178,7 +205,7 @@ impl Store {
     /// Save one event, replacing older versions of a replaceable or
     /// addressable one. Callers decide what may be stored: ephemeral kinds and
     /// deletion requests are the relay's business.
-    pub fn save(&self, ev: &Event) -> Result<Saved> {
+    fn save(&self, ev: &Event) -> Result<Saved> {
         let mut w = self.env.write_txn()?;
         let saved = self.save_in(&mut w, ev)?;
         w.commit()?;
@@ -186,7 +213,7 @@ impl Store {
     }
 
     /// Save many events in one transaction (one disk sync).
-    pub fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
+    fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
         let mut w = self.env.write_txn()?;
         let mut out = Vec::with_capacity(evs.len());
         for ev in evs {
@@ -238,7 +265,7 @@ impl Store {
 
     /// Delete events by id in one transaction. Missing ids are skipped.
     /// Returns how many were removed.
-    pub fn delete(&self, ids: &[EventId]) -> Result<usize> {
+    fn delete(&self, ids: &[EventId]) -> Result<usize> {
         let mut w = self.env.write_txn()?;
         let mut n = 0;
         for id in ids {
@@ -260,7 +287,7 @@ impl Store {
     }
 
     /// One event by id, expired or not.
-    pub fn get(&self, id: &EventId) -> Result<Option<Event>> {
+    fn get(&self, id: &EventId) -> Result<Option<Event>> {
         let r = self.env.read_txn()?;
         self.get_in(&r, id.as_bytes())
     }
@@ -276,18 +303,18 @@ impl Store {
 
     /// Up to `limit` events matching `filter` that `keep` accepts, newest
     /// first. `filter.limit` is ignored: the caller decides the limit.
-    pub fn query(
+    fn query(
         &self,
         filter: &Filter,
         limit: usize,
-        mut keep: impl FnMut(&Event) -> bool,
+        mut keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<Vec<Event>> {
         let mut out = Vec::new();
         if limit == 0 {
             return Ok(out);
         }
-        self.scan(filter, |ev| {
-            if keep(&ev) {
+        self.scan(filter, |ev, r| {
+            if keep(&ev, r) {
                 out.push(ev);
             }
             out.len() < limit
@@ -296,10 +323,14 @@ impl Store {
     }
 
     /// How many events match `filter` and `keep`.
-    pub fn count(&self, filter: &Filter, mut keep: impl FnMut(&Event) -> bool) -> Result<usize> {
+    fn count(
+        &self,
+        filter: &Filter,
+        mut keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<usize> {
         let mut n = 0;
-        self.scan(filter, |ev| {
-            if keep(&ev) {
+        self.scan(filter, |ev, r| {
+            if keep(&ev, r) {
                 n += 1;
             }
             true
@@ -309,8 +340,12 @@ impl Store {
 
     /// Calls `visit` with each matching, unexpired event, newest first, until
     /// it returns false.
-    fn scan(&self, f: &Filter, mut visit: impl FnMut(Event) -> bool) -> Result<()> {
+    fn scan(&self, f: &Filter, mut visit: impl FnMut(Event, &Reader) -> bool) -> Result<()> {
         let r = self.env.read_txn()?;
+        let reader = Reader {
+            inner: self,
+            txn: &r,
+        };
         let now = Timestamp::now().as_secs();
         let matches = |ev: &Event| f.match_event(ev, MatchEventOptions::new()) && !expired(ev, now);
 
@@ -325,7 +360,7 @@ impl Store {
             }
             evs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
             for ev in evs {
-                if !visit(ev) {
+                if !visit(ev, &reader) {
                     break;
                 }
             }
@@ -396,26 +431,37 @@ impl Store {
             let Some(ev) = self.get_in(&r, &id)? else {
                 continue;
             };
-            if matches(&ev) && !visit(ev) {
+            if matches(&ev) && !visit(ev, &reader) {
                 break;
             }
         }
         Ok(())
     }
 
-    /// Up to `limit` events of `kind` created at or before `until`, newest
-    /// first, from the kind index alone. For retention paging.
-    pub fn kind_page(&self, kind: Kind, until: Timestamp, limit: usize) -> Result<Vec<Stub>> {
+    /// Up to `limit` events of `kind`, newest first, from the kind index
+    /// alone: those created at or before `until`, or, given the last stub of
+    /// the previous page, those after it. For retention paging.
+    fn kind_page(&self, kind: Kind, from: Cursor, limit: usize) -> Result<Vec<Stub>> {
         let r = self.env.read_txn()?;
         let k = kind.as_u16().to_be_bytes();
         let mut lo = k.to_vec();
-        lo.extend_from_slice(&inv(until.as_secs()));
+        let lo_bound = match from {
+            Cursor::Until(until) => {
+                lo.extend_from_slice(&inv(until.as_secs()));
+                Bound::Included(&lo[..])
+            }
+            Cursor::After(last) => {
+                lo.extend_from_slice(&inv(last.created_at.as_secs()));
+                lo.extend_from_slice(last.id.as_bytes());
+                Bound::Excluded(&lo[..])
+            }
+        };
         let mut hi = k.to_vec();
         hi.extend_from_slice(&[0xff; TS + ID]);
         let mut out = Vec::new();
         for item in self
             .kinds
-            .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?
+            .range(&r, &(lo_bound, Bound::Included(&hi[..])))?
             .take(limit)
         {
             let (key, val) = item?;
@@ -436,19 +482,19 @@ impl Store {
 
     /// Bytes of pages in use; the rest of the file is free pages LMDB will
     /// reuse but never return to the OS.
-    pub fn used_bytes(&self) -> Result<u64> {
+    fn used_bytes(&self) -> Result<u64> {
         Ok(self.env.non_free_pages_size()?)
     }
 
     /// Size of the data file on disk.
-    pub fn file_bytes(&self) -> Result<u64> {
+    fn file_bytes(&self) -> Result<u64> {
         Ok(self.env.real_disk_size()?)
     }
 
     /// Write a compacted copy of the live store into `dir` (created; must not
     /// hold a store already). Readers and writers carry on meanwhile; the copy
     /// is a consistent snapshot.
-    pub fn copy_compact_to(&self, dir: &Path) -> Result<()> {
+    fn copy_compact_to(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         let file = self
             .env
@@ -456,6 +502,208 @@ impl Store {
         file.sync_all()?;
         Ok(())
     }
+}
+
+/// The event store. Every operation goes to the open LMDB environment under
+/// a read lock; [`Store::compact`] swaps in a compacted copy under the write
+/// lock, so callers never see the change.
+pub struct Store {
+    dir: PathBuf,
+    map_size: usize,
+    /// None only inside a compaction swap, under the write lock.
+    inner: RwLock<Option<Inner>>,
+    /// Writers hold this. Compaction takes it for the whole copy, so no write
+    /// can land after the copy's snapshot and be lost in the swap. Always
+    /// taken before `inner`.
+    writes: Mutex<()>,
+}
+
+impl Store {
+    /// Open (creating if needed) the store in `dir`. `map_size` is the most the
+    /// file may grow to; LMDB only uses what it needs. Finishes or undoes a
+    /// compaction swap that a crash interrupted.
+    pub fn open(dir: &Path, map_size: usize) -> Result<Store> {
+        recover_swap(dir)?;
+        Ok(Store {
+            dir: dir.to_path_buf(),
+            map_size,
+            inner: RwLock::new(Some(Inner::open(dir, map_size)?)),
+            writes: Mutex::new(()),
+        })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        let g = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        f(g.as_ref().ok_or(Error::Closed)?)
+    }
+
+    fn writing<T>(&self, f: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.with(f)
+    }
+
+    /// Close the environment and wait until heed has released it.
+    pub fn close(self) {
+        let inner = self
+            .inner
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(inner) = inner {
+            inner.close();
+        }
+    }
+
+    /// Save one event, replacing older versions of a replaceable or
+    /// addressable one. Callers decide what may be stored: ephemeral kinds and
+    /// deletion requests are the relay's business.
+    pub fn save(&self, ev: &Event) -> Result<Saved> {
+        self.writing(|i| i.save(ev))
+    }
+
+    /// Save many events in one transaction (one disk sync).
+    pub fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
+        self.writing(|i| i.save_many(evs))
+    }
+
+    /// Delete events by id in one transaction. Missing ids are skipped.
+    /// Returns how many were removed.
+    pub fn delete(&self, ids: &[EventId]) -> Result<usize> {
+        self.writing(|i| i.delete(ids))
+    }
+
+    /// One event by id, expired or not.
+    pub fn get(&self, id: &EventId) -> Result<Option<Event>> {
+        self.with(|i| i.get(id))
+    }
+
+    /// Up to `limit` events matching `filter` that `keep` accepts, newest
+    /// first. `filter.limit` is ignored: the caller decides the limit. `keep`
+    /// gets a [`Reader`] for lookups on the same snapshot.
+    pub fn query(
+        &self,
+        filter: &Filter,
+        limit: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<Vec<Event>> {
+        self.with(|i| i.query(filter, limit, keep))
+    }
+
+    /// How many events match `filter` and `keep`.
+    pub fn count(
+        &self,
+        filter: &Filter,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<usize> {
+        self.with(|i| i.count(filter, keep))
+    }
+
+    /// Up to `limit` events of `kind`, newest first, from the kind index
+    /// alone (no event bodies). For retention paging.
+    pub fn kind_page(&self, kind: Kind, from: Cursor, limit: usize) -> Result<Vec<Stub>> {
+        self.with(|i| i.kind_page(kind, from, limit))
+    }
+
+    /// Bytes of pages in use; the rest of the file is free pages LMDB will
+    /// reuse but never return to the OS.
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.with(|i| i.used_bytes())
+    }
+
+    /// Size of the data file on disk.
+    pub fn file_bytes(&self) -> Result<u64> {
+        self.with(|i| i.file_bytes())
+    }
+
+    /// Write a compacted copy of the live store into `dir` (created; must not
+    /// hold a store already). Readers and writers carry on meanwhile; the copy
+    /// is a consistent snapshot.
+    pub fn copy_compact_to(&self, dir: &Path) -> Result<()> {
+        self.with(|i| i.copy_compact_to(dir))
+    }
+
+    /// Compact in place if the file is at least `floor_bytes` and at least
+    /// `min_free` of it is free pages. Writes wait during the copy; reads
+    /// carry on, and only pause for the swap itself (close, two renames,
+    /// reopen). Returns the file size before and after, if it compacted.
+    ///
+    /// If anything fails, the original store is put back. A crash midway is
+    /// sorted out by the next [`Store::open`].
+    pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {
+        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tmp, old) = (sibling(&self.dir, "compact"), sibling(&self.dir, "old"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&old);
+
+        let before = self.with(|i| {
+            let file = i.file_bytes()?;
+            let used = i.used_bytes()?;
+            if file < floor_bytes
+                || file == 0
+                || ((file - used.min(file)) as f64 / file as f64) < min_free
+            {
+                return Ok(None);
+            }
+            i.copy_compact_to(&tmp)?;
+            Ok(Some(file))
+        });
+        let before = match before {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        };
+
+        let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(live) = g.take() {
+            live.close();
+        }
+        let swapped = std::fs::rename(&self.dir, &old).and_then(|()| {
+            std::fs::rename(&tmp, &self.dir).inspect_err(|_| {
+                let _ = std::fs::rename(&old, &self.dir);
+            })
+        });
+        if let Err(e) = swapped {
+            let _ = std::fs::remove_dir_all(&tmp);
+            *g = Some(Inner::open(&self.dir, self.map_size)?);
+            return Err(e.into());
+        }
+        match Inner::open(&self.dir, self.map_size) {
+            Ok(inner) => *g = Some(inner),
+            Err(e) => {
+                // The copy won't open: put the original back.
+                let _ = std::fs::rename(&self.dir, &tmp);
+                std::fs::rename(&old, &self.dir)?;
+                let _ = std::fs::remove_dir_all(&tmp);
+                *g = Some(Inner::open(&self.dir, self.map_size)?);
+                return Err(e);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&old);
+        let after = g.as_ref().ok_or(Error::Closed)?.file_bytes()?;
+        Ok(Some((before, after)))
+    }
+}
+
+/// `<dir>.<suffix>`, beside the store directory.
+fn sibling(dir: &Path, suffix: &str) -> PathBuf {
+    let mut s = dir.as_os_str().to_os_string();
+    s.push(".");
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// After a crash during a compaction swap: if the live directory is gone but
+/// the pre-swap original survives, put it back. Then clear leftovers.
+fn recover_swap(dir: &Path) -> Result<()> {
+    let (tmp, old) = (sibling(dir, "compact"), sibling(dir, "old"));
+    if !dir.exists() && old.exists() {
+        std::fs::rename(&old, dir)?;
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+    let _ = std::fs::remove_dir_all(old);
+    Ok(())
 }
 
 /// Which index prefixes to walk for a filter (ids are handled before this).

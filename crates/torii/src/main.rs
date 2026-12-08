@@ -9,6 +9,7 @@ mod net;
 mod nip86;
 mod outbox;
 mod pool;
+mod retention;
 mod scope;
 
 use std::path::PathBuf;
@@ -166,6 +167,8 @@ async fn main() -> anyhow::Result<()> {
     });
 
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
+    tokio::spawn(retention::run(state.clone()));
+    tokio::spawn(retention::compact_loop(state.clone()));
 
     let app = Router::new()
         .route("/", get(root).post(management))

@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
 
 use nostr::prelude::*;
-use torii_store::Store;
+use torii_store::{Cursor, Store, Stub};
 
 /// Kinds where a p-tag means "addressed to you" (the inbox), as in Go torii.
 const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
@@ -83,6 +83,26 @@ fn tag_filter(mut f: Filter, letter: char, value: String) -> Filter {
     f
 }
 
+/// A note or comment whose e-tags name one of `me`'s notes or comments.
+fn replies_to_own_note(
+    me: PublicKey,
+    ev: &Event,
+    lookup: impl Fn(&EventId) -> Option<Event>,
+) -> bool {
+    if !matches!(ev.kind.as_u16(), 1 | 1111) {
+        return false;
+    }
+    ev.tags
+        .iter()
+        .filter(|t| t.kind() == "e")
+        .filter_map(|t| t.content().and_then(|v| EventId::from_hex(v).ok()))
+        .any(|id| {
+            lookup(&id).is_some_and(|parent| {
+                parent.pubkey == me && matches!(parent.kind.as_u16(), 1 | 1111)
+            })
+        })
+}
+
 /// The only read surface connection code gets.
 pub struct View {
     store: Store,
@@ -137,14 +157,19 @@ impl View {
 
     /// Entitled, and not an inbox event the web-of-trust filter hides. Every
     /// read path uses this, so REQ, live, COUNT and negentropy agree.
-    fn visible(&self, m: &Member, ev: &Event) -> bool {
-        self.entitled(m, ev) && !self.suppressed(m, ev)
+    fn visible(&self, m: &Member, ev: &Event, lookup: impl Fn(&EventId) -> Option<Event>) -> bool {
+        self.entitled(m, ev) && !self.suppressed(m, ev, lookup)
     }
 
     /// An inbox event from outside the member's web of trust, as in Go torii:
     /// not from the member, a follow, or a follow of a follow, unless it is a
     /// direct reply to one of the member's own notes.
-    fn suppressed(&self, m: &Member, ev: &Event) -> bool {
+    fn suppressed(
+        &self,
+        m: &Member,
+        ev: &Event,
+        lookup: impl Fn(&EventId) -> Option<Event>,
+    ) -> bool {
         let me = m.pubkey();
         if !self.wot_inbox || !INBOX_KINDS.contains(&ev.kind.as_u16()) || ev.pubkey == me {
             return false;
@@ -162,22 +187,7 @@ impl View {
             None => return false,
             Some(set) => set.is_empty() || set.contains(&wot_key(&ev.pubkey)),
         };
-        !trusted && !self.replies_to_own_note(me, ev)
-    }
-
-    /// A note or comment whose e-tags name one of `me`'s notes or comments.
-    fn replies_to_own_note(&self, me: PublicKey, ev: &Event) -> bool {
-        if !matches!(ev.kind.as_u16(), 1 | 1111) {
-            return false;
-        }
-        ev.tags
-            .iter()
-            .filter(|t| t.kind() == "e")
-            .filter_map(|t| t.content().and_then(|v| EventId::from_hex(v).ok()))
-            .any(|id| {
-                matches!(self.store.get(&id), Ok(Some(parent))
-                    if parent.pubkey == me && matches!(parent.kind.as_u16(), 1 | 1111))
-            })
+        !trusted && !replies_to_own_note(me, ev, lookup)
     }
 
     pub fn access(&self) -> &Access {
@@ -209,7 +219,8 @@ impl View {
 
     /// Live delivery check: the same rules, plus NIP-40.
     pub fn can_serve(&self, m: &Member, ev: &Event) -> bool {
-        !torii_store::expired(ev, Timestamp::now().as_secs()) && self.visible(m, ev)
+        !torii_store::expired(ev, Timestamp::now().as_secs())
+            && self.visible(m, ev, |id| self.store.get(id).ok().flatten())
     }
 
     /// REQ. A pure by-id lookup passes through: the caller already holds the
@@ -217,21 +228,26 @@ impl View {
     pub fn read(&self, m: &Member, filter: &Filter) -> Result<Vec<Event>> {
         let limit = filter.limit.unwrap_or(self.max_limit).min(self.max_limit);
         let by_id = filter.ids.as_ref().is_some_and(|ids| !ids.is_empty());
-        self.store
-            .query(filter, limit, |e| by_id || self.visible(m, e))
+        self.store.query(filter, limit, |e, r| {
+            by_id || self.visible(m, e, |id| r.get(id).ok().flatten())
+        })
     }
 
     /// COUNT: exactly how many events a REQ would let this member see, so it
     /// can never reveal anything a REQ wouldn't.
     pub fn count(&self, m: &Member, filter: &Filter) -> Result<usize> {
-        self.store.count(filter, |e| self.visible(m, e))
+        self.store.count(filter, |e, r| {
+            self.visible(m, e, |id| r.get(id).ok().flatten())
+        })
     }
 
     /// NIP-77 items: the member's scoped view, unlimited.
     pub fn negentropy_items(&self, m: &Member, filter: &Filter) -> Result<Vec<(u64, [u8; 32])>> {
         Ok(self
             .store
-            .query(filter, usize::MAX, |e| self.visible(m, e))?
+            .query(filter, usize::MAX, |e, r| {
+                self.visible(m, e, |id| r.get(id).ok().flatten())
+            })?
             .into_iter()
             .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
             .collect())
@@ -295,7 +311,7 @@ impl View {
         let mine = Filter::new().author(ev.pubkey).kind(Kind::EventDeletion);
         if self
             .store
-            .count(&tag_filter(mine.clone(), 'e', ev.id.to_hex()), |_| true)?
+            .count(&tag_filter(mine.clone(), 'e', ev.id.to_hex()), |_, _| true)?
             > 0
         {
             return Ok(true);
@@ -308,7 +324,7 @@ impl View {
                 tag_value(ev, "d").unwrap_or("")
             );
             let f = tag_filter(mine, 'a', coord).since(ev.created_at);
-            return Ok(self.store.count(&f, |_| true)? > 0);
+            return Ok(self.store.count(&f, |_, _| true)? > 0);
         }
         Ok(false)
     }
@@ -349,7 +365,7 @@ impl View {
                     .until(del.created_at);
                     doomed.extend(
                         self.store
-                            .query(&f, usize::MAX, |_| true)?
+                            .query(&f, usize::MAX, |_, _| true)?
                             .iter()
                             .map(|e| e.id),
                     );
@@ -368,13 +384,57 @@ impl View {
     /// served to a connection from here.
     pub fn latest(&self, pk: PublicKey, kind: Kind) -> Option<Event> {
         let f = Filter::new().author(pk).kind(kind);
-        match self.store.query(&f, 1, |_| true) {
+        match self.store.query(&f, 1, |_, _| true) {
             Ok(mut evs) => evs.pop(),
             Err(e) => {
                 eprintln!("store: reading kind {} of {pk}: {e}", kind.as_u16());
                 None
             }
         }
+    }
+
+    // Retention. These return ids, authors and times, never events, so they
+    // can't serve anything to a connection.
+
+    /// A page of `kind` for the prune walk, from the kind index alone.
+    pub fn retention_page(&self, kind: Kind, from: Cursor, limit: usize) -> Result<Vec<Stub>> {
+        self.store.kind_page(kind, from, limit)
+    }
+
+    pub fn delete_ids(&self, ids: &[EventId]) -> Result<usize> {
+        self.store.delete(ids)
+    }
+
+    /// The event ids members' bookmark, pin and curation lists point at, kept
+    /// past their window. At most `cap` lists are read.
+    pub fn listed_ids(
+        &self,
+        members: &[PublicKey],
+        kinds: &[u16],
+        cap: usize,
+    ) -> Result<(HashSet<EventId>, bool)> {
+        if members.is_empty() {
+            return Ok((HashSet::new(), false));
+        }
+        let f = Filter::new()
+            .authors(members.to_vec())
+            .kinds(kinds.iter().map(|k| Kind::from(*k)));
+        let lists = self.store.query(&f, cap, |_, _| true)?;
+        let ids = lists
+            .iter()
+            .flat_map(|l| l.tags.iter())
+            .filter(|t| t.kind() == "e")
+            .filter_map(|t| t.content().and_then(|v| EventId::from_hex(v).ok()))
+            .collect();
+        Ok((ids, lists.len() >= cap))
+    }
+
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.store.used_bytes()
+    }
+
+    pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {
+        self.store.compact(floor_bytes, min_free)
     }
 
     /// Load members' follow lists from the store (at startup).
@@ -384,7 +444,7 @@ impl View {
             return;
         }
         let f = Filter::new().authors(members).kind(Kind::ContactList);
-        match self.store.query(&f, usize::MAX, |_| true) {
+        match self.store.query(&f, usize::MAX, |_, _| true) {
             Ok(lists) => lists.iter().for_each(|ev| self.note_follows(ev)),
             Err(e) => eprintln!("store: loading follow lists: {e}"),
         }
