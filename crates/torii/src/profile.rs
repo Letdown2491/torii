@@ -1,0 +1,313 @@
+//! How well each source relay feeds torii, as Go torii's profile package and
+//! reputation.go measure it.
+//!
+//! The [`Profiler`] covers the current routing generation: for each relay the
+//! feed subscribes to, how many authors it was asked about, how many events
+//! it delivered, how long its first EOSE took and when it last delivered. The
+//! owner's dashboard shows it.
+//!
+//! The [`Reputation`] outlives restarts (relay-reputation.json, Go's file
+//! and format). Every few minutes each relay's new deliveries become one
+//! sample of an average. A relay that has delivered next to nothing across
+//! enough recent samples is dead weight, and routing avoids it while
+//! `avoid_dead_relays` is on. A verdict expires after six hours so the relay
+//! is tried again.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// A routed relay with nothing delivered this long after its subscription
+/// is dead weight on the dashboard.
+const DEAD_AFTER: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+pub struct RelayStat {
+    pub url: String,
+    pub authors: usize,
+    pub events: u64,
+    pub subbed_at: Instant,
+    pub last_event_at: Option<Instant>,
+    pub eose_ms: u64,
+    eosed: bool,
+    generation: u64,
+}
+
+impl RelayStat {
+    /// Routed some authors, and has delivered nothing for a while.
+    pub fn dead_weight(&self) -> bool {
+        self.authors > 0 && self.events == 0 && self.subbed_at.elapsed() > DEAD_AFTER
+    }
+}
+
+#[derive(Default)]
+pub struct Profiler {
+    inner: Mutex<ProfilerInner>,
+}
+
+#[derive(Default)]
+struct ProfilerInner {
+    relays: HashMap<String, RelayStat>,
+    generation: u64,
+}
+
+/// The fleet in numbers: relays, productive, dead weight, events delivered.
+pub struct Totals {
+    pub relays: usize,
+    pub productive: usize,
+    pub dead: usize,
+    pub events: u64,
+}
+
+impl Profiler {
+    /// A new routing table: relays not subscribed under it stop counting.
+    pub fn start_generation(&self) {
+        self.inner.lock().unwrap().generation += 1;
+    }
+
+    pub fn on_subscribe(&self, url: &str, authors: usize) {
+        let mut p = self.inner.lock().unwrap();
+        let generation = p.generation;
+        let s = p
+            .relays
+            .entry(url.to_string())
+            .or_insert_with(|| fresh(url));
+        s.authors = authors;
+        s.subbed_at = Instant::now();
+        s.eosed = false;
+        s.generation = generation;
+    }
+
+    pub fn on_event(&self, url: &str) {
+        let mut p = self.inner.lock().unwrap();
+        let s = p
+            .relays
+            .entry(url.to_string())
+            .or_insert_with(|| fresh(url));
+        s.events += 1;
+        s.last_event_at = Some(Instant::now());
+    }
+
+    /// The relay's first EOSE this generation, `latency` after subscribing.
+    pub fn on_eose(&self, url: &str, latency: Duration) {
+        let mut p = self.inner.lock().unwrap();
+        if let Some(s) = p.relays.get_mut(url)
+            && !s.eosed
+        {
+            s.eosed = true;
+            s.eose_ms = latency.as_millis() as u64;
+        }
+    }
+
+    /// This generation's relays, most productive first.
+    pub fn snapshot(&self) -> Vec<RelayStat> {
+        let p = self.inner.lock().unwrap();
+        let mut out: Vec<RelayStat> = p
+            .relays
+            .values()
+            .filter(|s| s.generation == p.generation)
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| std::cmp::Reverse(s.events));
+        out
+    }
+
+    pub fn totals(&self) -> Totals {
+        let mut t = Totals {
+            relays: 0,
+            productive: 0,
+            dead: 0,
+            events: 0,
+        };
+        for s in self.snapshot() {
+            t.relays += 1;
+            t.events += s.events;
+            if s.events > 0 {
+                t.productive += 1;
+            } else if s.dead_weight() {
+                t.dead += 1;
+            }
+        }
+        t
+    }
+}
+
+fn fresh(url: &str) -> RelayStat {
+    RelayStat {
+        url: url.to_string(),
+        authors: 0,
+        events: 0,
+        subbed_at: Instant::now(),
+        last_event_at: None,
+        eose_ms: 0,
+        eosed: false,
+        generation: 0,
+    }
+}
+
+/// Weight of a new sample in the average.
+const ALPHA: f64 = 0.3;
+/// Samples before a relay's average is trusted.
+const MIN_SAMPLES: u32 = 5;
+/// Fewer events per sample than this is "empty for this feed".
+const EMPTY_BELOW: f64 = 1.0;
+const MAX_RELAYS: usize = 2000;
+/// A verdict older than this is stale and the relay gets another chance.
+const RECOVERY_SECS: u64 = 6 * 3600;
+
+pub const REPUTATION_FILE: &str = "relay-reputation.json";
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Rep {
+    ev: f64,
+    n: u32,
+    at: u64,
+}
+
+pub struct Reputation {
+    path: PathBuf,
+    inner: Mutex<RepInner>,
+}
+
+#[derive(Default)]
+struct RepInner {
+    m: HashMap<String, Rep>,
+    /// The cumulative count seen at the last sample, this run only.
+    last: HashMap<String, u64>,
+    dirty: bool,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Reputation {
+    /// Read the saved profile; missing or corrupt means empty.
+    pub fn load(path: PathBuf) -> Self {
+        let m = crate::personal::load_json(&path);
+        Self {
+            path,
+            inner: Mutex::new(RepInner {
+                m,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Record a relay's cumulative delivered count; what's new since the last
+    /// sample is one observation.
+    pub fn sample(&self, url: &str, cumulative: u64) {
+        let mut r = self.inner.lock().unwrap();
+        let prev = r.last.insert(url.to_string(), cumulative).unwrap_or(0);
+        // A count that went down was reset (a new run): it's all new.
+        let delta = if cumulative < prev {
+            cumulative
+        } else {
+            cumulative - prev
+        } as f64;
+        let at = now();
+        match r.m.get_mut(url) {
+            Some(rep) => {
+                rep.ev = rep.ev * (1.0 - ALPHA) + delta * ALPHA;
+                rep.n += 1;
+                rep.at = at;
+            }
+            None => {
+                r.m.insert(
+                    url.to_string(),
+                    Rep {
+                        ev: delta,
+                        n: 1,
+                        at,
+                    },
+                );
+                while r.m.len() > MAX_RELAYS {
+                    let Some(oldest) = r.m.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    r.m.remove(&oldest);
+                }
+            }
+        }
+        r.dirty = true;
+    }
+
+    /// Proven to deliver next to nothing: enough samples, a low average, and
+    /// sampled recently enough that the verdict still holds.
+    pub fn is_empty(&self, url: &str) -> bool {
+        let r = self.inner.lock().unwrap();
+        let Some(rep) = r.m.get(url) else {
+            return false;
+        };
+        rep.n >= MIN_SAMPLES
+            && now().saturating_sub(rep.at) <= RECOVERY_SECS
+            && rep.ev < EMPTY_BELOW
+    }
+
+    pub fn save(&self) {
+        let bytes = {
+            let mut r = self.inner.lock().unwrap();
+            if !r.dirty {
+                return;
+            }
+            r.dirty = false;
+            serde_json::to_vec(&r.m)
+        };
+        if let Ok(b) = bytes {
+            crate::personal::save_atomic(&self.path, &b);
+        }
+    }
+}
+
+/// "12s", "5m", "3h": how long ago, as the dashboard shows it.
+pub fn short_dur(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{}h", s / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_is_dead_weight_only_after_enough_empty_samples() {
+        let dir = std::env::temp_dir().join(format!("torii-rep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Reputation::load(dir.join(REPUTATION_FILE));
+        for _ in 0..MIN_SAMPLES - 1 {
+            r.sample("wss://empty", 0);
+            r.sample("wss://busy", 0);
+        }
+        assert!(!r.is_empty("wss://empty"), "judged before enough samples");
+        r.sample("wss://empty", 0);
+        assert!(r.is_empty("wss://empty"));
+        // Twenty new events since the last sample lift the average well clear.
+        r.sample("wss://busy", 20);
+        assert!(!r.is_empty("wss://busy"));
+        // The verdict survives a restart.
+        r.save();
+        let again = Reputation::load(dir.join(REPUTATION_FILE));
+        assert!(again.is_empty("wss://empty"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_durations() {
+        assert_eq!(short_dur(Duration::from_secs(5)), "5s");
+        assert_eq!(short_dur(Duration::from_secs(300)), "5m");
+        assert_eq!(short_dur(Duration::from_secs(7300)), "2h");
+    }
+}

@@ -8,9 +8,13 @@
 //! authors), and one subscription per relay and chunk of authors. A refresh
 //! re-resolves and replaces the generation if the author set changed.
 //!
-//! TODO(port), from Go's ingest: relay reputation and dead-relay avoidance,
-//! the per-relay profiler, negentropy reconcile, reference hydration, thread
-//! and comment backfill, history import, own-notes for the WoT exception.
+//! Feed relays are profiled (see profile.rs): routing skips relays that have
+//! proven to deliver nothing while `avoid_dead_relays` is on, and an author
+//! whose relays are all dead weight is also asked about on the discovery
+//! relays.
+//!
+//! TODO(port), from Go's ingest: negentropy reconcile, reference hydration,
+//! thread and comment backfill, own-notes for the WoT exception.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -42,6 +46,8 @@ const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKFILL_PAGE_TIMEOUT: Duration = Duration::from_secs(90);
 const BACKFILL_CONCURRENCY: usize = 8;
 const WOT_REFRESH: Duration = Duration::from_secs(3600);
+/// How often relays' deliveries are sampled into their reputation.
+const REPUTATION_SAMPLE: Duration = Duration::from_secs(180);
 /// Follows per follow-list query when loading a web of trust.
 const WOT_FETCH_CHUNK: usize = 200;
 
@@ -89,6 +95,7 @@ impl Ingest {
                 eprintln!("tor: WARNING no circuit after 120s, resolution may be degraded");
             }
         }
+        tokio::spawn(sample_reputation(self.state.clone()));
         let authors = self.resolve_authors().await;
         self.clone().start(authors, false).await;
         tokio::spawn(self.clone().wot_loop());
@@ -283,29 +290,34 @@ impl Ingest {
 
         let mut tasks = JoinSet::new();
         let mut subs = 0;
+        let prof = &self.state.profiler;
+        prof.start_generation();
         for (url, batch) in &feed {
+            prof.on_subscribe(url, batch.len());
             for chunk in batch.chunks(cfg.ingest.max_authors_per_req) {
                 let f = Filter::new()
                     .authors(chunk.to_vec())
                     .kinds(kinds.clone())
                     .since(since);
-                self.spawn_sub(&mut tasks, url, f, &gate);
+                self.spawn_sub(&mut tasks, url, f, &gate, true);
                 subs += 1;
             }
         }
+        // Inbox and DM relays are the members' own, not the source fleet, so
+        // they aren't profiled.
         for (url, mems) in &inbox {
             let f = Filter::new()
                 .pubkeys(mems.clone())
                 .kinds(INBOX_KINDS.map(Kind::from))
                 .since(since);
-            self.spawn_sub(&mut tasks, url, f, &gate);
+            self.spawn_sub(&mut tasks, url, f, &gate, false);
         }
         for (url, mems) in &dms {
             let f = Filter::new()
                 .pubkeys(mems.clone())
                 .kind(Kind::from(GIFT_WRAP))
                 .since(dm_since);
-            self.spawn_sub(&mut tasks, url, f, &gate);
+            self.spawn_sub(&mut tasks, url, f, &gate, false);
         }
         if backfill {
             let this = self.clone();
@@ -331,14 +343,25 @@ impl Ingest {
         url: &str,
         f: Filter,
         gate: &pool::DialGate,
+        profiled: bool,
     ) {
         let this = self.clone();
+        let (url, started) = (url.to_string(), std::time::Instant::now());
         tasks.spawn(pool::subscribe(
-            url.to_string(),
+            url.clone(),
             f,
             gate.clone(),
-            move |ev| {
-                this.keep(&ev);
+            move |got| match got {
+                pool::Got::Event(ev) => {
+                    this.keep(&ev);
+                    if profiled {
+                        this.state.profiler.on_event(&url);
+                    }
+                }
+                pool::Got::Eose if profiled => {
+                    this.state.profiler.on_eose(&url, started.elapsed());
+                }
+                pool::Got::Eose => {}
             },
         ));
     }
@@ -352,19 +375,55 @@ impl Ingest {
         crate::outbox::parse_relay_list(&ev)
     }
 
-    /// Each author's declared write relays (the first two usable), or the
-    /// discovery relays for authors with no kind:10002.
+    /// Each author's declared write relays (two usable ones, skipping dead
+    /// weight), or the discovery relays for authors with no kind:10002. An
+    /// author whose relays are all dead weight keeps them, so they're still
+    /// sampled and can recover, and is asked about on the discovery relays
+    /// too, where copies of their notes may turn up.
     fn feed_routing(&self, authors: &BTreeSet<PublicKey>, disc: &[String]) -> Routing {
+        let avoid = self.conf().ingest.avoid_dead_relays;
+        let rep = &self.state.reputation;
+        let pick = |urls: Vec<String>| -> Vec<String> {
+            let live: Vec<String> = if avoid {
+                urls.iter()
+                    .filter(|u| !rep.is_empty(u))
+                    .take(RELAYS_PER_AUTHOR)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if live.is_empty() {
+                urls.into_iter().take(RELAYS_PER_AUTHOR).collect()
+            } else {
+                live
+            }
+        };
         let mut routing: Routing = HashMap::new();
+        let mut uncovered = 0;
         for a in authors {
             let (_, write) = self.relay_list(*a);
-            let mut picked = self.usable(write);
-            if picked.is_empty() {
-                picked = self.usable(disc.to_vec());
+            let mut usable = self.usable(write);
+            if usable.is_empty() {
+                usable = self.usable(disc.to_vec());
             }
-            for url in picked.into_iter().take(RELAYS_PER_AUTHOR) {
-                routing.entry(url).or_default().push(*a);
+            let all_dead = avoid && !usable.is_empty() && usable.iter().all(|u| rep.is_empty(u));
+            let mut picked = pick(usable);
+            if all_dead {
+                uncovered += 1;
+                picked.extend(pick(self.usable(disc.to_vec())));
             }
+            for url in picked {
+                let authors = routing.entry(url).or_default();
+                if !authors.contains(a) {
+                    authors.push(*a);
+                }
+            }
+        }
+        if uncovered > 0 {
+            eprintln!(
+                "coverage: {uncovered} follow(s) whose relays all look dead from here; also routing them via the discovery relays"
+            );
         }
         routing
     }
@@ -418,7 +477,8 @@ impl Ingest {
                 .unwrap_or_else(|| cfg.max_retention_days());
             inbox_depth.entry(days).or_default().push(Kind::from(k));
         }
-        let mut jobs: Vec<(String, Filter, Timestamp)> = Vec::new();
+        // (relay, filter, horizon, whether its deliveries count in its profile)
+        let mut jobs: Vec<(String, Filter, Timestamp, bool)> = Vec::new();
         let horizon =
             |days: u64| Timestamp::from(Timestamp::now().as_secs().saturating_sub(days * 86_400));
         for (days, kinds) in &by_depth {
@@ -428,6 +488,7 @@ impl Ingest {
                         url.clone(),
                         Filter::new().authors(chunk.to_vec()).kinds(kinds.clone()),
                         horizon(*days),
+                        true,
                     ));
                 }
             }
@@ -438,12 +499,13 @@ impl Ingest {
                     url.clone(),
                     Filter::new().pubkeys(mems.clone()).kinds(kinds.clone()),
                     horizon(*days),
+                    false,
                 ));
             }
         }
         let sem = Arc::new(Semaphore::new(BACKFILL_CONCURRENCY));
         let mut set = JoinSet::new();
-        for (url, base, h) in jobs {
+        for (url, base, h, profiled) in jobs {
             if from <= h {
                 continue;
             }
@@ -453,7 +515,8 @@ impl Ingest {
                 let Ok(_permit) = sem.acquire().await else {
                     return 0;
                 };
-                this.backfill_pages(&url, base, from, h, pages, size).await
+                this.backfill_pages(&url, base, from, h, (pages, size), profiled)
+                    .await
             });
         }
         let mut total = 0;
@@ -473,8 +536,8 @@ impl Ingest {
         base: Filter,
         from: Timestamp,
         horizon: Timestamp,
-        pages: usize,
-        size: usize,
+        (pages, size): (usize, usize),
+        profiled: bool,
     ) -> usize {
         let mut until = from;
         let mut added = 0;
@@ -491,6 +554,9 @@ impl Ingest {
                 if self.keep_quietly(ev) {
                     added += 1;
                 }
+                if profiled {
+                    self.state.profiler.on_event(url);
+                }
             }
             if oldest >= until {
                 break;
@@ -498,6 +564,20 @@ impl Ingest {
             until = Timestamp::from(oldest.as_secs().saturating_sub(1));
         }
         added
+    }
+}
+
+/// Every few minutes, turn each feed relay's deliveries into a reputation
+/// sample, and save.
+async fn sample_reputation(state: Arc<AppState>) {
+    let mut tick = tokio::time::interval(REPUTATION_SAMPLE);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        for st in state.profiler.snapshot() {
+            state.reputation.sample(&st.url, st.events);
+        }
+        tokio::task::block_in_place(|| state.reputation.save());
     }
 }
 

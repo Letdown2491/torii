@@ -310,6 +310,13 @@ pub async fn fetch_many(urls: &[String], filter: &Filter, timeout: Duration) -> 
         .collect()
 }
 
+/// What a [`subscribe`] callback hears about.
+pub enum Got {
+    Event(Event),
+    /// The relay has sent everything it had stored (on each connection).
+    Eose,
+}
+
 /// Bounds how many subscriptions connect at once. A subscription holds a
 /// slot until its first EOSE, or [`DIAL_HOLD`] at most.
 pub type DialGate = std::sync::Arc<tokio::sync::Semaphore>;
@@ -322,12 +329,7 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// events first, then live ones. Reconnects with back-off, asking only for
 /// what it may have missed. Events must verify and match `filter`; anything
 /// else a relay sends is dropped.
-pub async fn subscribe(
-    url: String,
-    mut filter: Filter,
-    gate: DialGate,
-    mut on_event: impl FnMut(Event),
-) {
+pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: impl FnMut(Got)) {
     let mut wait = RETRY_MIN;
     loop {
         let started = Timestamp::now();
@@ -346,11 +348,14 @@ pub async fn subscribe(
                 match next {
                     Err(_) => continue,
                     Ok(None) | Ok(Some(Msg::Closed)) => break,
-                    Ok(Some(Msg::Eose)) => slot = None,
+                    Ok(Some(Msg::Eose)) => {
+                        slot = None;
+                        on(Got::Eose);
+                    }
                     Ok(Some(Msg::Event(v))) => {
                         if let Some(ev) = checked(v, &filter) {
                             got_any = true;
-                            on_event(ev);
+                            on(Got::Event(ev));
                         }
                     }
                 }

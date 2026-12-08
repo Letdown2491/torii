@@ -47,6 +47,7 @@ CI runs the suite against the Go build on every push and pull request.
 | `dashboard_member.rs` | Members' own lists, follows and deletions (signed by them, sent to their write relays), inbox and outbox pages with dismissals and delivery, export and file import, private lists kept from retention, trust overrides on what clients get, suggestions, history import |
 | `tor.rs` | With Tor on, every relay is reached through the SOCKS proxy, with names resolved by the proxy |
 | `pool.rs` | One connection per relay is reused for many events, and a relay that refuses connections isn't redialed for each one |
+| `profile.rs` | The owner's per-relay feed numbers (authors, events, last delivery, dead weight), and routing that skips relays a saved reputation shows deliver nothing, while keeping an author whose relays are all dead |
 
 ## Writing tests
 

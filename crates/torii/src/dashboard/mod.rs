@@ -3,8 +3,6 @@
 //! response shapes. The page shell is open to everyone and carries no data;
 //! every `/api/` route but sign-in is gated by role. Members see their own
 //! numbers; only the owner sees the relay's and changes its settings.
-//!
-//! TODO(port): the relay profiler's numbers in the owner's stats.
 
 mod auth;
 mod import;
@@ -454,7 +452,35 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.db_bytes = view.file_bytes();
     out.series = Some(st.series());
     out.kinds = Some(kinds);
-    out.relay_rows = Some(Vec::new());
+    let t = d.app.profiler.totals();
+    out.relays = t.relays;
+    out.productive = t.productive;
+    out.dead = t.dead;
+    out.idle = t.relays - t.productive - t.dead;
+    out.delivered = t.events;
+    // TODO(port): the neg and negGained columns, with negentropy.
+    out.relay_rows = Some(
+        d.app
+            .profiler
+            .snapshot()
+            .into_iter()
+            .map(|st| {
+                json!({
+                    "url": st.url,
+                    "authors": st.authors,
+                    "events": st.events,
+                    "eoseMs": st.eose_ms,
+                    "lastEventAgo": st
+                        .last_event_at
+                        .map(|t| crate::profile::short_dur(t.elapsed()))
+                        .unwrap_or_else(|| "-".into()),
+                    "dead": st.dead_weight(),
+                    "neg": "",
+                    "negGained": 0,
+                })
+            })
+            .collect(),
+    );
     json_ok(out)
 }
 

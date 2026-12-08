@@ -11,6 +11,7 @@ mod nip86;
 mod outbox;
 mod personal;
 mod pool;
+mod profile;
 mod retention;
 mod scope;
 mod stats;
@@ -51,6 +52,10 @@ pub struct AppState {
     pub wake: stats::Wake,
     pub personal: Arc<personal::Personal>,
     pub ingest_stats: Arc<stats::IngestStats>,
+    /// How the current routing's relays are doing.
+    pub profiler: Arc<profile::Profiler>,
+    /// Which relays have proven to deliver nothing, across restarts.
+    pub reputation: Arc<profile::Reputation>,
 }
 
 impl AppState {
@@ -213,6 +218,10 @@ async fn main() -> anyhow::Result<()> {
         wake: stats::Wake::default(),
         personal,
         ingest_stats: Arc::default(),
+        profiler: Arc::default(),
+        reputation: Arc::new(profile::Reputation::load(
+            cfg.data_dir.join(profile::REPUTATION_FILE),
+        )),
     });
 
     tokio::spawn(ingest::Ingest::new(state.clone()).run());

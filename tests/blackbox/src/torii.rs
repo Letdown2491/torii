@@ -39,6 +39,11 @@ pub struct ToriiConfig {
     pub retention_default_days: Option<u32>,
     /// `[tor] socks5`, with Tor enabled.
     pub tor_socks5: Option<String>,
+    /// `[ingest] avoid_dead_relays`, off unless a test is about it, so a
+    /// relay's history can't steer routing in other tests.
+    pub avoid_dead_relays: bool,
+    /// Files put in the data dir before the first start: (name, contents).
+    pub data_files: Vec<(String, Vec<u8>)>,
 }
 
 impl Default for ToriiConfig {
@@ -52,6 +57,8 @@ impl Default for ToriiConfig {
             retention_tiers: None,
             retention_default_days: None,
             tor_socks5: None,
+            data_files: Vec::new(),
+            avoid_dead_relays: false,
         }
     }
 }
@@ -82,6 +89,18 @@ impl ToriiConfig {
         self
     }
 
+    pub fn avoid_dead_relays(mut self, on: bool) -> Self {
+        self.avoid_dead_relays = on;
+        self
+    }
+
+    /// Put a state file in the data dir before torii first starts, as if an
+    /// earlier run had left it.
+    pub fn data_file(mut self, name: &str, contents: &[u8]) -> Self {
+        self.data_files.push((name.to_string(), contents.to_vec()));
+        self
+    }
+
     fn render(&self, port: u16, data_dir: &str) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "listen_addr = \"127.0.0.1:{port}\"");
@@ -99,8 +118,8 @@ impl ToriiConfig {
         let _ = writeln!(s, "\n[discovery]\nrelays = [{}]", disc.join(", "));
         let _ = writeln!(
             s,
-            "\n[ingest]\nnegentropy_sync = false\nwot_inbox = {}\nthread_completion = false\ncomment_backfill = false\navoid_dead_relays = false",
-            self.wot_inbox
+            "\n[ingest]\nnegentropy_sync = false\nwot_inbox = {}\nthread_completion = false\ncomment_backfill = false\navoid_dead_relays = {}",
+            self.wot_inbox, self.avoid_dead_relays
         );
         let _ = writeln!(s, "\n[retention]\ngc_interval_minutes = 60\nglobal_max_gb = 0");
         if let Some(d) = self.retention_default_days {
@@ -161,6 +180,9 @@ impl Torii {
         // (NIP-86 membership changes), and a restart must keep those.
         if !self.config_path().exists() {
             std::fs::write(self.config_path(), self.config.render(self.port, data.to_str().unwrap())).unwrap();
+            for (name, contents) in &self.config.data_files {
+                std::fs::write(data.join(name), contents).unwrap();
+            }
         }
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.log_path()).unwrap();
         let child = Command::new(binary())
