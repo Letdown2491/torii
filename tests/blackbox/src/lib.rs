@@ -11,11 +11,13 @@
 //! - [`fake::FakeRelay`] is an in-memory upstream relay on a loopback IP, standing
 //!   in for the public relays torii routes to and ingests from.
 //! - [`http`] covers NIP-11, `/healthz` and the NIP-86 management API.
+//! - [`socks::FakeSocks`] is a SOCKS5 proxy standing in for Tor.
 //! - [`dashboard::Dash`] is a browser session on the dashboard's `/api/` routes.
 
 pub mod client;
 pub mod dashboard;
 pub mod fake;
+pub mod socks;
 pub mod http;
 pub mod torii;
 pub mod util;

@@ -63,6 +63,14 @@ impl AppState {
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();
+        // Tor can be switched on live; switching it off needs a restart.
+        if cfg.tor.enabled && net::tor_proxy().is_none() {
+            net::enable_tor(&cfg.tor.socks5);
+            eprintln!(
+                "tor: outbound routing enabled via settings ({})",
+                cfg.tor.socks5
+            );
+        }
         eprintln!("settings: reloaded and applied live");
         Ok(())
     }
@@ -159,6 +167,13 @@ async fn main() -> anyhow::Result<()> {
     if net::loopback_relays_allowed() {
         eprintln!(
             "WARNING: TORII_TEST_ALLOW_LOOPBACK_RELAYS=1: dialing relays on loopback IPs. Black-box suite only."
+        );
+    }
+    if cfg.tor.enabled {
+        net::enable_tor(&cfg.tor.socks5);
+        eprintln!(
+            "tor: outbound connections routed through SOCKS5 {}",
+            cfg.tor.socks5
         );
     }
     let store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;

@@ -37,6 +37,8 @@ pub struct ToriiConfig {
     /// `[[retention.tiers]]` as (days, kinds). None keeps torii's defaults.
     pub retention_tiers: Option<Vec<(u32, Vec<u16>)>>,
     pub retention_default_days: Option<u32>,
+    /// `[tor] socks5`, with Tor enabled.
+    pub tor_socks5: Option<String>,
 }
 
 impl Default for ToriiConfig {
@@ -49,6 +51,7 @@ impl Default for ToriiConfig {
             max_query_limit: 500,
             retention_tiers: None,
             retention_default_days: None,
+            tor_socks5: None,
         }
     }
 }
@@ -71,6 +74,11 @@ impl ToriiConfig {
 
     pub fn wot_inbox(mut self, on: bool) -> Self {
         self.wot_inbox = on;
+        self
+    }
+
+    pub fn tor(mut self, socks5: &str) -> Self {
+        self.tor_socks5 = Some(socks5.to_string());
         self
     }
 
@@ -103,6 +111,9 @@ impl ToriiConfig {
                 let k: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
                 let _ = writeln!(s, "\n[[retention.tiers]]\ndays = {days}\nkinds = [{}]", k.join(", "));
             }
+        }
+        if let Some(proxy) = &self.tor_socks5 {
+            let _ = writeln!(s, "\n[tor]\nenabled = true\nsocks5 = {proxy:?}");
         }
         s
     }

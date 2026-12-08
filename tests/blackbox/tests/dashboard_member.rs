@@ -334,7 +334,9 @@ async fn suggestions_come_from_the_circle() {
     let d = Dash::signed_in(&t, &a).await;
     // A blocked account is never suggested.
     assert_eq!(d.post("/api/trust", &json!({"pubkey": pk(&dd), "mode": "block"})).await.status, 204);
-    let got = eventually(ROUTE, "suggestions from A's follows", || async {
+    // Go caches an answer for 30 s, an empty one too if it came before A's
+    // follows were resolved, so this waits past that.
+    let got = eventually(Duration::from_secs(90), "suggestions from A's follows", || async {
         let s = d.get("/api/wot/suggest").await.json();
         s.as_array().filter(|a| !a.is_empty()).cloned()
     })

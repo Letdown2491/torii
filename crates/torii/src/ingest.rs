@@ -81,6 +81,14 @@ impl Ingest {
     }
 
     pub async fn run(self: Arc<Self>) {
+        if let Some(proxy) = crate::net::tor_proxy() {
+            eprintln!("tor: waiting for a circuit before resolving the follow graph...");
+            if crate::net::wait_for_tor(&proxy, Duration::from_secs(120)).await {
+                eprintln!("tor: circuit ready");
+            } else {
+                eprintln!("tor: WARNING no circuit after 120s, resolution may be degraded");
+            }
+        }
         let authors = self.resolve_authors().await;
         self.clone().start(authors, false).await;
         tokio::spawn(self.clone().wot_loop());

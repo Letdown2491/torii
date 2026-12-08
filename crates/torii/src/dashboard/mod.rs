@@ -304,7 +304,21 @@ async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
                 return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
             }
         }
-        let Ok(mut resp) = d.avatars.get(url).send().await else {
+        // Under Tor the picture is fetched through the proxy, which resolves
+        // the name, so the picture's host never sees torii's address.
+        let client = match crate::net::tor_proxy() {
+            Some(proxy) => reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(12))
+                .proxy(
+                    reqwest::Proxy::all(format!("socks5h://{proxy}"))
+                        .map_err(|_| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
+                )
+                .build()
+                .map_err(|_| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
+            None => d.avatars.clone(),
+        };
+        let Ok(mut resp) = client.get(url).send().await else {
             return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"));
         };
         let ct = resp

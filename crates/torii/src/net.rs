@@ -10,11 +10,13 @@
 //! Literal loopback IPs are allowed under `TORII_TEST_ALLOW_LOOPBACK_RELAYS=1`
 //! for the black-box suite, which runs its fake relays on 127.0.0.2.
 //!
-//! TODO(port): dial through Tor's SOCKS proxy when `[tor] enabled`, without
-//! resolving names locally.
+//! With `[tor] enabled`, every dial goes through Tor's SOCKS5 proxy and host
+//! names (.onion ones included) are resolved inside Tor, never locally: a
+//! local lookup would tell the resolver which relays torii talks to. The exit
+//! can't reach torii's LAN, and literal private addresses are still refused.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -26,6 +28,88 @@ pub const LOOPBACK_RELAYS_ENV: &str = "TORII_TEST_ALLOW_LOOPBACK_RELAYS";
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+static TOR: RwLock<Option<String>> = RwLock::new(None);
+
+/// Route every later dial through the SOCKS5 proxy at `addr`.
+pub fn enable_tor(addr: &str) {
+    *TOR.write().unwrap() = Some(addr.to_string());
+}
+
+/// The SOCKS5 proxy dials go through, when Tor is on.
+pub fn tor_proxy() -> Option<String> {
+    TOR.read().unwrap().clone()
+}
+
+/// Open a TCP stream to `host:port` through a SOCKS5 proxy, handing the
+/// proxy the name to resolve.
+pub async fn socks_connect(proxy: &str, host: &str, port: u16) -> Result<TcpStream, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let io = |e: std::io::Error| format!("socks: {e}");
+    let mut s = TcpStream::connect(proxy).await.map_err(io)?;
+    s.write_all(&[5, 1, 0]).await.map_err(io)?;
+    let mut hello = [0u8; 2];
+    s.read_exact(&mut hello).await.map_err(io)?;
+    if hello != [5, 0] {
+        return Err("socks: the proxy wants authentication".into());
+    }
+    let mut req = vec![5, 1, 0];
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            req.push(1);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            req.push(4);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let name = host.as_bytes();
+            let len = u8::try_from(name.len()).map_err(|_| "socks: host name too long")?;
+            req.push(3);
+            req.push(len);
+            req.extend_from_slice(name);
+        }
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).await.map_err(io)?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await.map_err(io)?;
+    if head[1] != 0 {
+        return Err(format!(
+            "socks: the proxy refused {host}:{port} (code {})",
+            head[1]
+        ));
+    }
+    // Skip the bound address the proxy reports.
+    let rest = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut len = [0u8; 1];
+            s.read_exact(&mut len).await.map_err(io)?;
+            usize::from(len[0]) + 2
+        }
+        _ => return Err("socks: bad reply".into()),
+    };
+    let mut skip = vec![0u8; rest];
+    s.read_exact(&mut skip).await.map_err(io)?;
+    Ok(s)
+}
+
+/// Wait until the proxy can open a circuit (Tor has bootstrapped), up to
+/// `limit`, so the first resolve doesn't fail and cache empty answers.
+pub async fn wait_for_tor(proxy: &str, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
+        let probe = socks_connect(proxy, "relay.primal.net", 443);
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(20), probe).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    false
+}
 
 pub fn loopback_relays_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
@@ -121,6 +205,29 @@ pub async fn lookup_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, Str
 /// Open a websocket to a relay, through the guard.
 pub async fn connect(url: &str) -> Result<Ws, String> {
     let u = Url::parse(url).map_err(|e| e.to_string())?;
+    if let Some(proxy) = tor_proxy() {
+        let dial = async {
+            let host = u.host_str().ok_or("no host")?;
+            let port = u.port_or_known_default().ok_or("no port")?;
+            if host.eq_ignore_ascii_case("localhost") {
+                return Err("refused: localhost".to_string());
+            }
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+                && is_private_ip(ip)
+            {
+                return Err(format!("refused: {ip} is a private address"));
+            }
+            let tcp = socks_connect(&proxy, host, port).await?;
+            let (ws, _) = tokio_tungstenite::client_async_tls(url, tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ws)
+        };
+        // Circuits are slower to build than direct connections.
+        return tokio::time::timeout(DIAL_TIMEOUT * 3, dial)
+            .await
+            .map_err(|_| "timed out".to_string())?;
+    }
     let dial = async {
         let addrs = resolve(&u).await?;
         let mut last = String::from("no addresses");

@@ -111,7 +111,7 @@ fn yes() -> bool {
     true
 }
 
-/// `[tor]`. TODO(port): dial through the SOCKS proxy when enabled.
+/// `[tor]`: route outbound connections through a SOCKS5 proxy (see net.rs).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Tor {
     #[serde(default)]
