@@ -77,6 +77,11 @@ func main() {
 	put("long", mk(a, 1, strings.Repeat("long note. ", 5900), nil)) // 64 900 bytes
 	put("empty", mk(a, 1, "", nil))
 	put("many_items", mk(a, 1, "a tag with many items", nostr.Tags{{"x", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, {"t", "torii"}, {"t", ""}}))
+	// The tag-offset edge cases: the last tag starts before a 64 KiB boundary
+	// and ends past it (so only the section length wraps), and one tag is
+	// bigger than 64 KiB on its own.
+	put("edge_tag", mk(a, 1, "content after a tag across 64 KiB", nostr.Tags{{"x", strings.Repeat("a", 65000)}, {"y", strings.Repeat("b", 1000)}}))
+	put("huge_tag", mk(a, 1, "content after a huge tag", nostr.Tags{{"x", strings.Repeat("a", 40000), strings.Repeat("b", 40000)}, {"t", "z"}}))
 	put("article", mk(a, 30023, "# An article", nostr.Tags{{"d", "my-article"}, {"title", "An article"}}))
 	put("app_data", mk(a, 30078, "secret settings", nostr.Tags{{"d", "com.example.app"}}))
 	put("reply", mk(b, 1, "a reply from b", nostr.Tags{{"e", note.ID.Hex(), "", "root"}, {"p", pk(a)}}))

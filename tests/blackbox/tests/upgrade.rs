@@ -72,7 +72,7 @@ async fn the_first_start_moves_0_38s_events_over() {
     let o = Dash::signed_in(&t, &a).await;
     let up = o.get("/api/stats").await.json()["upgrade"].clone();
     assert_eq!(up["done"], true, "{up}");
-    assert_eq!(up["moved"], 1512, "{up}"); // 12 events besides the expired one, and the feed
+    assert_eq!(up["moved"], 1514, "{up}"); // 14 events besides the expired one, and the feed
     assert_eq!(up["expired"], 1, "{up}");
     assert_eq!(up["unreadable"], 0, "{up}");
     let member = Dash::signed_in(&t, &b).await;

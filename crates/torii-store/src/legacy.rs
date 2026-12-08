@@ -19,9 +19,9 @@
 //! then     content: u16 length + bytes
 //! ```
 //!
-//! Offsets are u16 and wrap on follow lists past 64 KiB of tags; the Go
-//! decoder counts the wraps (an offset smaller than the one before) and so
-//! does this one.
+//! Offsets are u16 and wrap on follow lists past 64 KiB of tags. Tags are
+//! contiguous, so this decoder walks them from the first and uses the stored
+//! offsets only as a check; the content starts where the last tag ends.
 
 use std::ops::Bound;
 use std::path::Path;
@@ -134,29 +134,34 @@ pub fn decode(d: &[u8]) -> Option<Event> {
     let pubkey = PublicKey::from_slice(d.get(39..71)?).ok()?;
     let sig = Signature::from_slice(d.get(71..TAGS)?).ok()?;
 
-    let mut section = u16_at(d, TAGS)?;
+    let section = u16_at(d, TAGS)?;
     let ntags = u16_at(d, TAGS + 2)?;
     let mut tags = Vec::with_capacity(ntags.min(4096));
-    let (mut prev, mut wraps) = (0, 0);
+    // Tags are laid out one after another, so each starts where the last
+    // ended. The stored offsets (and the section length) are u16s that
+    // wrap, so they only confirm the position: counting their drops misses
+    // a single tag past 64 KiB, or a last tag that crosses a boundary.
+    let mut cur = TAGS + 4 + ntags * 2;
     for t in 0..ntags {
         let raw = u16_at(d, TAGS + 4 + t * 2)?;
-        if raw < prev {
-            wraps += 1;
+        if (cur - TAGS) as u16 as usize != raw {
+            return None;
         }
-        prev = raw;
-        let at = TAGS + raw + (wraps << 16);
-        let items = *d.get(at)? as usize;
-        let mut cur = at + 1;
+        let items = *d.get(cur)? as usize;
+        cur += 1;
         let mut tag = Vec::with_capacity(items);
         for _ in 0..items {
             let (s, next) = text(d, cur)?;
             tag.push(s);
             cur = next;
         }
+        // An empty tag has no nostr-rs form: the event can't be moved.
         tags.push(Tag::parse(tag).ok()?);
     }
-    section += wraps << 16;
-    let (content, _) = text(d, TAGS + section)?;
+    if (cur - TAGS) as u16 as usize != section {
+        return None;
+    }
+    let (content, _) = text(d, cur)?;
     Some(Event::new(
         id,
         pubkey,
@@ -270,4 +275,53 @@ mod tests {
         flipped[last] ^= 1;
         assert!(decode(&flipped).is_some_and(|e| e.verify().is_err()));
     }
+
+    fn round_trips(ev: &Event, what: &str) {
+        let got = decode(&encode(ev)).unwrap_or_else(|| panic!("{what}: didn't decode"));
+        assert!(got.verify().is_ok(), "{what}: decoded wrong");
+        assert_eq!(got.content, ev.content, "{what}: content read from the wrong place");
+    }
+
+    #[test]
+    fn a_last_tag_crossing_64_kib_keeps_the_content() {
+        // The first tag ends just short of 65536; the second starts before
+        // it and ends past it, so only the section length wraps.
+        let ev = signed(
+            3,
+            "the content",
+            vec![
+                Tag::parse(["x", &"a".repeat(65000)]).unwrap(),
+                Tag::parse(["y", &"b".repeat(1000)]).unwrap(),
+            ],
+        );
+        round_trips(&ev, "last tag across the boundary");
+    }
+
+    #[test]
+    fn a_single_tag_past_64_kib_decodes() {
+        // One tag of 80 KB: the next offset wraps without going below the
+        // one before, so counting drops in the offsets misses it.
+        let ev = signed(
+            1,
+            "after a huge tag",
+            vec![
+                Tag::parse(["x", &"a".repeat(40000), &"b".repeat(40000)]).unwrap(),
+                Tag::parse(["t", "z"]).unwrap(),
+            ],
+        );
+        round_trips(&ev, "a tag over 64 KiB");
+    }
+
+    #[test]
+    fn an_empty_tag_is_refused_without_panicking() {
+        // nostr-rs has no empty tag, so such an event can't verify here; it
+        // must be refused (and counted as unreadable), never misread.
+        let ev = signed(1, "x", vec![Tag::parse(["t", "z"]).unwrap()]);
+        let mut rec = encode(&ev);
+        // Make the one tag empty: item count 0.
+        let off = u16_at(&rec, TAGS + 4).unwrap();
+        rec[TAGS + off] = 0;
+        assert!(decode(&rec).is_none_or(|e| e.verify().is_err()));
+    }
+
 }
