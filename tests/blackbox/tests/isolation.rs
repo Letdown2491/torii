@@ -164,3 +164,28 @@ async fn negentropy_is_scoped() {
         Err(_) => {} // refusing outright is fine too
     }
 }
+
+/// A NIP-04 DM (kind 4) is readable by its author and its recipient only:
+/// not by the author's followers, not by id, and the recipient gets it even
+/// without following the author.
+#[tokio::test]
+async fn nip04_dms_are_for_their_sender_and_recipient_alone() {
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&a, &b, &c])).await;
+    let dm = event(&a, 4, "ciphertext?iv=x", &[&["p", &pk(&b)]]);
+    let id = dm.id.to_hex();
+    {
+        let mut ca = t.authed(&c).await;
+        ca.publish_ok(&follow_list(&c, &[&a])).await;
+    }
+    t.authed(&a).await.publish_ok(&dm).await;
+
+    let mut sender = t.authed(&a).await;
+    assert!(has_id(&sender.query(json!({"kinds": [4]})).await, &id), "the sender can't read their DM");
+    let mut recipient = t.authed(&b).await;
+    assert!(has_id(&recipient.query(json!({"kinds": [4], "#p": [pk(&b)]})).await, &id), "the recipient can't read it");
+    let mut follower = t.authed(&c).await;
+    assert!(!has_id(&follower.query(json!({"authors": [pk(&a)]})).await, &id), "a follower of the sender sees the DM");
+    assert!(!has_id(&follower.query(json!({"ids": [id]})).await, &id), "the DM passed through by id");
+    assert_eq!(follower.count(json!({"kinds": [4]})).await.unwrap(), CountResult::Count(0));
+}

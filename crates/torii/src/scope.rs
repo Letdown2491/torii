@@ -22,6 +22,10 @@ const AUTHOR_ONLY: [u16; 5] = [78, 1234, 10013, 30078, 31234];
 /// How far ahead of the clock an event from another relay may be dated.
 const MAX_FUTURE_SECS: u64 = 15 * 60;
 
+/// NIP-04's encrypted direct message. Deprecated, but clients still send
+/// it, and its tags name who talks to whom.
+const NIP04_DM: u16 = 4;
+
 fn is_gift_wrap(k: u16) -> bool {
     k == GIFT_WRAP || k == EPHEMERAL_GIFT_WRAP
 }
@@ -34,7 +38,7 @@ pub fn is_author_only(k: u16) -> bool {
 /// Kinds only their author or their recipient may read, whoever else holds
 /// the id.
 fn is_private(k: u16) -> bool {
-    is_gift_wrap(k) || AUTHOR_ONLY.contains(&k)
+    is_gift_wrap(k) || k == NIP04_DM || AUTHOR_ONLY.contains(&k)
 }
 
 /// NIP-01: an empty list in a filter (`"authors": []`) can't be satisfied,
@@ -790,6 +794,9 @@ impl View {
 
     /// The entitlement rule, as in Go torii's isolation.go: your own events,
     /// your follows' events, and inbox kinds (or gift wraps) that p-tag you.
+    /// A NIP-04 DM is its author's and its recipients' alone: following its
+    /// author doesn't show it to you, since even its ciphertext says who is
+    /// writing to whom.
     pub fn entitled(&self, m: &Member, ev: &Event) -> bool {
         let me = m.pubkey();
         let k = ev.kind.as_u16();
@@ -800,7 +807,7 @@ impl View {
             return true;
         }
         // A wrap's author is a throwaway key: only the recipient counts.
-        if is_gift_wrap(k) {
+        if is_gift_wrap(k) || k == NIP04_DM {
             return ev.tags.public_keys().any(|p| p == me);
         }
         if self
@@ -959,6 +966,14 @@ impl View {
                 .tags
                 .public_keys()
                 .any(|pk| self.access.admit(pk).is_some());
+        }
+        // A DM no member wrote or receives is of no use to anyone here.
+        if k == NIP04_DM {
+            return self.access.admit(ev.pubkey).is_some()
+                || ev
+                    .tags
+                    .public_keys()
+                    .any(|pk| self.access.admit(pk).is_some());
         }
         !AUTHOR_ONLY.contains(&k) || self.access.admit(ev.pubkey).is_some()
     }
