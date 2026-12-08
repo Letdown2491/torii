@@ -287,7 +287,14 @@ pub async fn private_lists(
     let Ok(b) = serde_json::from_slice::<PrivateBody>(&body) else {
         return text_error(StatusCode::BAD_REQUEST, "malformed body");
     };
+    let ptrs: Vec<crate::hydrate::Pointer> = b
+        .tags
+        .iter()
+        .filter_map(|t| crate::hydrate::pointer_from_tag(t))
+        .collect();
     d.app.personal.set_private_refs(&m.pubkey(), b.tags);
+    // Fetch what they point at, in the background.
+    tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
     StatusCode::NO_CONTENT.into_response()
 }
 

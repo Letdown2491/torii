@@ -82,6 +82,17 @@ pub struct Ingest {
 /// relay URL -> who to ask it about
 type Routing = HashMap<String, Vec<PublicKey>>;
 
+/// Which part of ingest a subscription serves.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    /// Follows' write relays: profiled, and hydrated.
+    Feed,
+    /// Members' read relays: hydrated.
+    Inbox,
+    /// Members' DM relays.
+    Dms,
+}
+
 impl Ingest {
     pub fn new(state: Arc<AppState>) -> Arc<Self> {
         Arc::new(Self {
@@ -323,7 +334,7 @@ impl Ingest {
                     .authors(chunk.to_vec())
                     .kinds(kinds.clone())
                     .since(since);
-                self.spawn_sub(&mut tasks, url, f, &gate, true);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Feed);
                 subs += 1;
             }
         }
@@ -334,14 +345,14 @@ impl Ingest {
                 .pubkeys(mems.clone())
                 .kinds(INBOX_KINDS.map(Kind::from))
                 .since(since);
-            self.spawn_sub(&mut tasks, url, f, &gate, false);
+            self.spawn_sub(&mut tasks, url, f, &gate, Source::Inbox);
         }
         for (url, mems) in &dms {
             let f = Filter::new()
                 .pubkeys(mems.clone())
                 .kind(Kind::from(GIFT_WRAP))
                 .since(dm_since);
-            self.spawn_sub(&mut tasks, url, f, &gate, false);
+            self.spawn_sub(&mut tasks, url, f, &gate, Source::Dms);
         }
         if backfill {
             let this = self.clone();
@@ -368,10 +379,11 @@ impl Ingest {
         url: &str,
         f: Filter,
         gate: &pool::DialGate,
-        profiled: bool,
+        source: Source,
     ) {
         let this = self.clone();
         let (url, started) = (url.to_string(), std::time::Instant::now());
+        let profiled = source == Source::Feed;
         tasks.spawn(pool::subscribe(
             url.clone(),
             f,
@@ -381,6 +393,11 @@ impl Ingest {
                     this.keep(&ev);
                     if profiled {
                         this.state.profiler.on_event(&url);
+                    }
+                    // Fetch what feed and inbox events point at. (Gift
+                    // wraps are opaque.)
+                    if source != Source::Dms {
+                        this.state.hydrator.enqueue(&ev);
                     }
                 }
                 pool::Got::Eose if profiled => {

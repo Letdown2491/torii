@@ -145,6 +145,8 @@ pub async fn import(
             let d = d.clone();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(TIMEOUT, run(&d, pk, b.relays, page, &job)).await;
+                // Imported lists point at notes torii never saw.
+                crate::hydrate::hydrate_member_lists(&d.app, pk);
                 job.running.store(false, Ordering::Relaxed);
             });
         }

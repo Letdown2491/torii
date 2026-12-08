@@ -581,6 +581,27 @@ impl View {
             .collect())
     }
 
+    /// Whether an event is stored. For fetching only what's missing; never
+    /// served from here.
+    pub fn has(&self, id: &EventId) -> bool {
+        self.store.get(id).ok().flatten().is_some()
+    }
+
+    /// Whether anything matches `filter`. Same use.
+    pub fn query_any(&self, filter: &Filter) -> bool {
+        self.store
+            .query(filter, 1, |_, _| true)
+            .is_ok_and(|v| !v.is_empty())
+    }
+
+    /// A member's own newest events of `kinds`, for re-reading their lists.
+    pub fn own_events(&self, member: PublicKey, kinds: &[u16], limit: usize) -> Vec<Event> {
+        let f = Filter::new()
+            .author(member)
+            .kinds(kinds.iter().map(|k| Kind::from(*k)));
+        self.store.query(&f, limit, |_, _| true).unwrap_or_default()
+    }
+
     /// (created_at, id) of up to `cap` stored events matching `filter`,
     /// unscoped: what torii already holds, for reconciling with a relay.
     pub fn local_ids(&self, filter: &Filter, cap: usize) -> Vec<(u64, [u8; 32])> {

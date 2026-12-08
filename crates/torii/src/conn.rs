@@ -160,6 +160,10 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
                 state.outbox.on_member_publish(m.pubkey(), ev);
                 return vec![json!(["OK", id, true, ""])];
             }
+            // Fetch the notes a bookmark or pin list points at.
+            if crate::hydrate::is_content_list(ev.kind) {
+                state.hydrator.enqueue(&ev);
+            }
             match view.save(&m, &ev) {
                 Saved::New => {
                     let _ = state.live.send(Arc::new(ev.clone()));

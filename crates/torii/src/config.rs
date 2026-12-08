@@ -343,6 +343,18 @@ impl Config {
             .fold(self.retention.default_days, u64::max)
     }
 
+    /// `[discovery] relays`, or the defaults when none are set.
+    pub fn discovery_relays(&self) -> Vec<String> {
+        if self.discovery.relays.is_empty() {
+            crate::DEFAULT_DISCOVERY_RELAYS
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            self.discovery.relays.clone()
+        }
+    }
+
     pub fn member_keys(&self) -> Vec<PublicKey> {
         self.members
             .iter()

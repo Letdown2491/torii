@@ -219,14 +219,7 @@ async fn metadata(d: &Dash, cfg: &Config, pk: PublicKey, wait: Duration) -> Opti
 }
 
 fn discovery(cfg: &Config) -> Vec<String> {
-    if cfg.discovery.relays.is_empty() {
-        crate::DEFAULT_DISCOVERY_RELAYS
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        cfg.discovery.relays.clone()
-    }
+    cfg.discovery_relays()
 }
 
 fn npub_short(pk: &PublicKey) -> String {

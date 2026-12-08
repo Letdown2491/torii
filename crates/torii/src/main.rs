@@ -5,6 +5,7 @@
 mod config;
 mod conn;
 mod dashboard;
+mod hydrate;
 mod ingest;
 mod net;
 mod nip86;
@@ -56,9 +57,17 @@ pub struct AppState {
     pub profiler: Arc<profile::Profiler>,
     /// Which relays have proven to deliver nothing, across restarts.
     pub reputation: Arc<profile::Reputation>,
+    /// Fetches what ingested events point at.
+    pub hydrator: Arc<hydrate::Hydrator>,
 }
 
 impl AppState {
+    /// The config as it is on disk now (the dashboard and NIP-86 change it),
+    /// or the startup one if the file can't be read.
+    pub fn config(&self) -> Config {
+        Config::load(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
+    }
+
     /// Apply a saved config to the running relay: the member list, the WoT
     /// filter switch, and a fresh resolve and trust load. Retention reads the
     /// file on each pass.
@@ -219,11 +228,13 @@ async fn main() -> anyhow::Result<()> {
         personal,
         ingest_stats: Arc::default(),
         profiler: Arc::default(),
+        hydrator: Arc::default(),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),
     });
 
+    hydrate::start(state.clone());
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
     tokio::spawn(retention::run(state.clone()));
     tokio::spawn(retention::compact_loop(state.clone()));

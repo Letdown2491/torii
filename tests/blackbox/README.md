@@ -49,6 +49,7 @@ CI runs the suite against the Go build on every push and pull request.
 | `pool.rs` | One connection per relay is reused for many events, and a relay that refuses connections isn't redialed for each one |
 | `profile.rs` | The owner's per-relay feed numbers (authors, events, last delivery, dead weight), and routing that skips relays a saved reputation shows deliver nothing, while keeping an author whose relays are all dead |
 | `negentropy.rs` | A NIP-77 reconcile fetches an event the live feed missed, the relay table shows which relays can do NIP-77, and one that can't is asked once and then left alone |
+| `hydrate.rs` | Notes a follow's reply, quote, repost or `nostr:` link points at, and notes a member bookmarks publicly or privately, are fetched from their hints and readable by id; saved private bookmarks are fetched at startup. The author's profile too (ignored on Go 0.38, which never stores it) |
 
 ## Writing tests
 

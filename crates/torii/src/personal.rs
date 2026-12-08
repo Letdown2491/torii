@@ -121,6 +121,16 @@ impl Personal {
         }
     }
 
+    /// Every member's private-list references, to fetch at startup.
+    pub fn all_private_refs(&self) -> Vec<Vec<String>> {
+        self.private
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|r| r.tags.iter().cloned())
+            .collect()
+    }
+
     /// Every event id any member listed privately: retention keeps them.
     /// Addressable (a) references are never age-pruned, so only e ones count.
     pub fn protected_ids(&self) -> HashSet<EventId> {
