@@ -208,11 +208,29 @@ impl Outbox {
         tokio::spawn(async move { this.blast(ev).await });
     }
 
-    /// Only events a member wrote, and not ephemeral or DM kinds.
+    /// Only events a member wrote, and not ephemeral, DM or author-only
+    /// kinds (app data, drafts, the private-relay list), NIP-70 protected
+    /// events (only their author may publish those elsewhere), or a relay
+    /// list naming one of torii's private addresses.
     fn blastable(&self, ev: &Event) -> bool {
+        let k = ev.kind.as_u16();
         self.view.access().admit(ev.pubkey).is_some()
             && !ev.kind.is_ephemeral()
-            && !matches!(ev.kind.as_u16(), 4 | 1059 | 1060)
+            && !matches!(k, 4 | 1059 | 1060)
+            && !crate::scope::is_author_only(k)
+            && !ev.is_protected()
+            && !self.names_private_address(ev)
+    }
+
+    /// A relay list (NIP-65, NIP-17 DM relays) that names one of torii's
+    /// addresses other than its public `service_url`. torii stores it, but
+    /// announcing it would publish a private address.
+    pub fn names_private_address(&self, ev: &Event) -> bool {
+        matches!(ev.kind.as_u16(), 10002 | 10050)
+            && ev.tags.iter().any(|t| {
+                matches!(&*t.kind(), "r" | "relay")
+                    && t.content().is_some_and(|u| self.own.is_private_url(u))
+            })
     }
 
     async fn blast(&self, ev: Event) {
@@ -320,6 +338,14 @@ impl Outbox {
         relays: Vec<String>,
         announce: bool,
     ) -> (Vec<String>, Vec<String>) {
+        if self.names_private_address(ev) {
+            eprintln!(
+                "outbox: not publishing kind {} {}: it names one of torii's private addresses",
+                ev.kind.as_u16(),
+                &ev.id.to_hex()[..8]
+            );
+            return (Vec::new(), Vec::new());
+        }
         let mut set = UrlSet {
             own: &self.own,
             out: Vec::new(),

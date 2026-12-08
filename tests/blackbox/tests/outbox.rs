@@ -132,3 +132,48 @@ async fn gift_wraps_for_members_are_kept_for_them() {
     let got = ca.query(json!({"kinds": [1059]})).await;
     assert!(!has_id(&got, &wrap.id.to_hex()), "A sees B's DMs");
 }
+
+/// Drafts, app data and the private-relay list are served to their author
+/// alone, and a NIP-70 protected event is the author's to publish elsewhere:
+/// none of them leave torii.
+#[tokio::test]
+async fn private_kinds_and_protected_events_stay_home() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let kept = [
+        event(&w.a, 31234, "draft", &[&["d", "d1"], &["k", "1"]]),
+        event(&w.a, 30078, "app data", &[&["d", "app"]]),
+        event(&w.a, 78, "app data", &[]),
+        event(&w.a, 10013, "private relays", &[]),
+        event(&w.a, 1, "protected", &[&["-"]]),
+    ];
+    for ev in &kept {
+        a.publish_ok(ev).await;
+    }
+    let note = event(&w.a, 1, "control", &[]);
+    a.publish_ok(&note).await;
+    arrives(&w.a_write, &note.id.to_hex(), "the control note").await;
+    never(SETTLE, "a private or protected event on the write relay", || async {
+        kept.iter().any(|ev| w.a_write.got(&ev.id.to_hex()))
+    })
+    .await;
+}
+
+/// torii's private addresses are never announced: a relay list naming one is
+/// stored, not forwarded.
+#[tokio::test]
+async fn relay_lists_naming_torii_privately_are_not_forwarded() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let note = event(&w.a, 1, "control", &[]);
+    a.publish_ok(&note).await;
+    arrives(&w.a_write, &note.id.to_hex(), "the control note").await;
+    let list = relay_list(&w.a, &[&w.a_write.url, &w.t.ws_url()], &[]);
+    a.publish_ok(&list).await;
+    let dm = event(&w.a, 10050, "", &[&["relay", &w.t.ws_url()]]);
+    a.publish_ok(&dm).await;
+    never(SETTLE, "a relay list naming torii's address forwarded", || async {
+        w.a_write.got(&list.id.to_hex()) || w.a_write.got(&dm.id.to_hex())
+    })
+    .await;
+}

@@ -31,6 +31,8 @@ const IFACE_TTL: Duration = Duration::from_secs(60);
 pub struct OwnHosts {
     /// service_url's host and private_hosts, lowercased.
     named: Vec<String>,
+    /// service_url's host: the one address torii may be announced at.
+    public: Option<String>,
     onion_file: String,
     in_container: bool,
     cache: Mutex<Cache>,
@@ -54,6 +56,7 @@ impl OwnHosts {
             }
         }
         Self {
+            public: host_of(&cfg.service_url),
             named,
             onion_file: cfg.tor.onion_file.clone(),
             in_container: std::path::Path::new("/.dockerenv").exists()
@@ -73,6 +76,12 @@ impl OwnHosts {
             || host.ends_with(".localhost")
             || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
         loopback || self.is_named_or_found(host)
+    }
+
+    /// Is this one of torii's addresses other than the public `service_url`?
+    /// Those are never announced: a relay list naming one isn't forwarded.
+    pub fn is_private_url(&self, url: &str) -> bool {
+        host_of(url).is_some_and(|h| self.public.as_ref() != Some(&h) && self.is_own_host(&h))
     }
 
     /// Should a relay URL be skipped as torii itself? Loopback isn't
@@ -187,6 +196,15 @@ mod tests {
         assert!(o.is_own_url("ws://localhost:3334"));
         assert!(o.is_own_url("ws://127.0.0.1:3334"));
         assert!(o.is_own_url("ws://[::1]:3334"));
+    }
+
+    #[test]
+    fn only_the_public_address_may_be_announced() {
+        let o = own("wss://relay.example", &["torii.lan"]);
+        assert!(!o.is_private_url("wss://relay.example"));
+        assert!(o.is_private_url("ws://torii.lan:3334"));
+        assert!(o.is_private_url("ws://127.0.0.1:3334"));
+        assert!(!o.is_private_url("wss://other.example"));
     }
 
     #[test]

@@ -24,6 +24,11 @@ fn is_gift_wrap(k: u16) -> bool {
     k == GIFT_WRAP || k == EPHEMERAL_GIFT_WRAP
 }
 
+/// Kinds served to their author alone. The outbox never republishes them.
+pub fn is_author_only(k: u16) -> bool {
+    AUTHOR_ONLY.contains(&k)
+}
+
 /// Kinds only their author or their recipient may read, whoever else holds
 /// the id.
 fn is_private(k: u16) -> bool {
