@@ -27,6 +27,8 @@ struct State {
     received: Vec<Value>,
     /// Every REQ filter a client sent.
     reqs: Vec<Value>,
+    /// Websocket connections accepted.
+    connections: usize,
 }
 
 pub struct FakeRelay {
@@ -57,6 +59,7 @@ impl FakeRelay {
                     let live = live.clone();
                     tokio::spawn(async move {
                         if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                            state.lock().unwrap().connections += 1;
                             serve(ws, state, live).await;
                         }
                     });
@@ -91,6 +94,11 @@ impl FakeRelay {
     }
 
     /// REQ filters clients have sent.
+    /// How many websocket connections torii has opened to this relay.
+    pub fn connections(&self) -> usize {
+        self.state.lock().unwrap().connections
+    }
+
     pub fn reqs(&self) -> Vec<Value> {
         self.state.lock().unwrap().reqs.clone()
     }
@@ -205,4 +213,41 @@ pub fn matches(f: &Value, e: &Value) -> bool {
         }
     }
     true
+}
+
+/// A relay that is down: it takes the TCP connection and hangs up before the
+/// websocket handshake, counting each attempt.
+pub struct DeadRelay {
+    pub url: String,
+    attempts: Arc<Mutex<usize>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DeadRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl DeadRelay {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.2:0").await.expect("bind 127.0.0.2");
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(Mutex::new(0));
+        let task = {
+            let attempts = attempts.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    *attempts.lock().unwrap() += 1;
+                    drop(stream);
+                }
+            })
+        };
+        Self { url, attempts, task }
+    }
+
+    /// How many times torii has tried to connect.
+    pub fn attempts(&self) -> usize {
+        *self.attempts.lock().unwrap()
+    }
 }

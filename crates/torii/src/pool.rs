@@ -1,51 +1,266 @@
-//! Talking to other relays: publish an event, fetch by filter. One connection
-//! per call for now.
+//! Talking to other relays: publish an event, fetch by filter, keep a
+//! subscription open.
 //!
-//! TODO(port): keep connections open and back off from relays that keep
-//! failing, as Go's pool and penalty box do, once ingest needs it.
+//! Each relay gets one connection, shared by every request to it and kept
+//! open while it's in use, as Go torii's pool does. A relay that refuses a
+//! connection goes in the penalty box: no dial is tried for 30 s × 1.5 per
+//! failure in a row, up to 10 minutes, so a dead relay in someone's list
+//! isn't redialed for every event.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
 use nostr::prelude::*;
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::net;
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(20);
+/// A connection that has been quiet this long is pinged if something is
+/// using it, and closed if nothing is.
+const IDLE: Duration = Duration::from_secs(120);
+const PENALTY_BASE: f64 = 30.0;
+const PENALTY_MAX: f64 = 600.0;
+
+static POOL: LazyLock<Pool> = LazyLock::new(Pool::default);
+
+#[derive(Default)]
+struct Pool {
+    /// One slot per relay; its lock makes concurrent callers share one dial.
+    conns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Conn>>>>>,
+    /// Failures in a row, and when the next dial may be tried.
+    penalty: Mutex<HashMap<String, (u32, Instant)>>,
+    next_sub: AtomicU64,
+}
+
+/// A handle on a live connection's task.
+#[derive(Clone)]
+struct Conn {
+    tx: mpsc::UnboundedSender<Cmd>,
+}
+
+enum Cmd {
+    Req {
+        id: String,
+        msg: String,
+        out: mpsc::UnboundedSender<Msg>,
+    },
+    Close(String),
+    Publish {
+        id: String,
+        msg: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+/// What a subscription receives.
+enum Msg {
+    Event(Value),
+    Eose,
+    Closed,
+}
+
+/// The shared connection to `url`, dialing it if there is none.
+async fn conn(url: &str) -> Result<Conn, String> {
+    let key = net::normalize(url).unwrap_or_else(|| url.to_string());
+    let slot = POOL
+        .conns
+        .lock()
+        .unwrap()
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    let mut slot = slot.lock().await;
+    if let Some(c) = slot.as_ref()
+        && !c.tx.is_closed()
+    {
+        return Ok(c.clone());
+    }
+    if let Some((_, until)) = POOL.penalty.lock().unwrap().get(&key)
+        && *until > Instant::now()
+    {
+        let left = until.duration_since(Instant::now()).as_secs();
+        return Err(format!("in penalty box, {left}s remaining"));
+    }
+    match net::connect(url).await {
+        Ok(ws) => {
+            POOL.penalty.lock().unwrap().remove(&key);
+            let c = run_conn(ws);
+            *slot = Some(c.clone());
+            Ok(c)
+        }
+        Err(e) => {
+            let mut p = POOL.penalty.lock().unwrap();
+            let entry = p.entry(key).or_insert((0, Instant::now()));
+            entry.0 += 1;
+            let secs = (PENALTY_BASE * 1.5f64.powi(entry.0 as i32)).min(PENALTY_MAX);
+            entry.1 = Instant::now() + Duration::from_secs_f64(secs);
+            Err(e)
+        }
+    }
+}
+
+/// Run one connection: send what callers ask, and route what the relay says
+/// back to them by subscription id or event id. Ends when the relay hangs up
+/// or nothing has used it for [`IDLE`]; every waiting caller then sees its
+/// channel close.
+fn run_conn(ws: net::Ws) -> Conn {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+    tokio::spawn(async move {
+        let (mut sink, mut stream) = ws.split();
+        let mut subs: HashMap<String, mpsc::UnboundedSender<Msg>> = HashMap::new();
+        let mut oks: HashMap<String, Vec<oneshot::Sender<Result<(), String>>>> = HashMap::new();
+        loop {
+            tokio::select! {
+                cmd = rx.recv() => {
+                    let sent = match cmd {
+                        None => break,
+                        Some(Cmd::Req { id, msg, out }) => {
+                            subs.insert(id, out);
+                            sink.send(Message::text(msg)).await
+                        }
+                        Some(Cmd::Close(id)) => {
+                            if subs.remove(&id).is_none() {
+                                continue;
+                            }
+                            sink.send(Message::text(json!(["CLOSE", id]).to_string())).await
+                        }
+                        Some(Cmd::Publish { id, msg, reply }) => {
+                            oks.entry(id).or_default().push(reply);
+                            sink.send(Message::text(msg)).await
+                        }
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+                next = tokio::time::timeout(IDLE, stream.next()) => {
+                    let t = match next {
+                        Err(_) => {
+                            subs.retain(|_, out| !out.is_closed());
+                            if subs.is_empty() && oks.is_empty() {
+                                break;
+                            }
+                            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(Some(Ok(Message::Text(t)))) => t,
+                        Ok(Some(Ok(_))) => continue,
+                        Ok(_) => break,
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
+                        continue;
+                    };
+                    let id = v[1].as_str().unwrap_or_default();
+                    match v[0].as_str() {
+                        Some("EVENT") => {
+                            if let Some(out) = subs.get(id) {
+                                let _ = out.send(Msg::Event(v[2].clone()));
+                            }
+                        }
+                        Some("EOSE") => {
+                            if let Some(out) = subs.get(id) {
+                                let _ = out.send(Msg::Eose);
+                            }
+                        }
+                        Some("CLOSED") => {
+                            if let Some(out) = subs.remove(id) {
+                                let _ = out.send(Msg::Closed);
+                            }
+                        }
+                        Some("OK") => {
+                            let res = if v[2] == true {
+                                Ok(())
+                            } else {
+                                Err(v[3].as_str().unwrap_or("rejected").to_string())
+                            };
+                            for reply in oks.remove(id).into_iter().flatten() {
+                                let _ = reply.send(res.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = sink.close().await;
+    });
+    Conn { tx }
+}
+
+/// An open REQ. Dropping it sends CLOSE.
+struct Sub {
+    conn: Conn,
+    id: String,
+    rx: mpsc::UnboundedReceiver<Msg>,
+}
+
+impl Drop for Sub {
+    fn drop(&mut self) {
+        let _ = self.conn.tx.send(Cmd::Close(self.id.clone()));
+    }
+}
+
+/// Open a REQ for `filter` on the shared connection to `url`. A connection
+/// that closed just as it was handed out is redialed once.
+async fn open_sub(url: &str, filter: &Filter) -> Result<Sub, String> {
+    for _ in 0..2 {
+        let conn = conn(url).await?;
+        let id = format!("torii-{}", POOL.next_sub.fetch_add(1, Ordering::Relaxed));
+        let (out, rx) = mpsc::unbounded_channel();
+        let msg = json!(["REQ", id, filter]).to_string();
+        if conn
+            .tx
+            .send(Cmd::Req {
+                id: id.clone(),
+                msg,
+                out,
+            })
+            .is_ok()
+        {
+            return Ok(Sub { conn, id, rx });
+        }
+    }
+    Err("connection closed".into())
+}
 
 /// Publish `ev` to one relay and wait for its OK.
 pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
-    let id = ev.id.to_hex();
     let run = async {
-        let mut ws = net::connect(url).await?;
         let msg = json!(["EVENT", ev]).to_string();
-        ws.send(Message::text(msg))
-            .await
-            .map_err(|e| e.to_string())?;
-        while let Some(msg) = ws.next().await {
-            let Message::Text(t) = msg.map_err(|e| e.to_string())? else {
-                continue;
+        for _ in 0..2 {
+            let conn = conn(url).await?;
+            let (reply, rx) = oneshot::channel();
+            let cmd = Cmd::Publish {
+                id: ev.id.to_hex(),
+                msg: msg.clone(),
+                reply,
             };
-            let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
-                continue;
-            };
-            if v[0] == "OK" && v[1] == id.as_str() {
-                let _ = ws.close(None).await;
-                return if v[2] == true {
-                    Ok(())
-                } else {
-                    Err(v[3].as_str().unwrap_or("rejected").to_string())
-                };
+            if conn.tx.send(cmd).is_ok() {
+                return rx.await.map_err(|_| "closed before OK".to_string())?;
             }
         }
-        Err("closed before OK".to_string())
+        Err("connection closed".to_string())
     };
     tokio::time::timeout(PUBLISH_TIMEOUT, run)
         .await
         .map_err(|_| "timed out".to_string())?
+}
+
+/// A relay's EVENT payload as an event, if it verifies and matches `filter`.
+fn checked(v: Value, filter: &Filter) -> Option<Event> {
+    serde_json::from_value::<Event>(v)
+        .ok()
+        .filter(|ev| filter.match_event(ev, MatchEventOptions::new()) && ev.verify().is_ok())
 }
 
 /// Publish to every relay at once. Returns (accepted, failed) URLs.
@@ -71,32 +286,15 @@ pub async fn publish_many(urls: &[String], ev: &Event) -> (Vec<String>, Vec<Stri
 pub async fn fetch(url: &str, filter: &Filter, timeout: Duration) -> Vec<Event> {
     let mut out = Vec::new();
     let run = async {
-        let Ok(mut ws) = net::connect(url).await else {
+        let Ok(mut sub) = open_sub(url, filter).await else {
             return;
         };
-        let req = json!(["REQ", "torii", filter]).to_string();
-        if ws.send(Message::text(req)).await.is_err() {
-            return;
-        }
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(t) = msg else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
-                continue;
-            };
-            match v[0].as_str() {
-                Some("EVENT") => {
-                    if let Ok(ev) = serde_json::from_value::<Event>(v[2].clone())
-                        && ev.verify().is_ok()
-                        && filter.match_event(&ev, MatchEventOptions::new())
-                    {
-                        out.push(ev);
-                    }
-                }
-                Some("EOSE") | Some("CLOSED") => break,
-                _ => {}
+        while let Some(m) = sub.rx.recv().await {
+            match m {
+                Msg::Event(v) => out.extend(checked(v, filter)),
+                Msg::Eose | Msg::Closed => break,
             }
         }
-        let _ = ws.close(None).await;
     };
     let _ = tokio::time::timeout(timeout, run).await;
     out
@@ -119,8 +317,6 @@ pub type DialGate = std::sync::Arc<tokio::sync::Semaphore>;
 pub const DIAL_HOLD: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
-/// A connection that has been quiet this long is checked with a ping.
-const IDLE: Duration = Duration::from_secs(120);
 
 /// Keep a subscription open on one relay until the task is dropped: stored
 /// events first, then live ones. Reconnects with back-off, asking only for
@@ -140,43 +336,22 @@ pub async fn subscribe(
             .ok()
             .and_then(Result::ok);
         let mut got_any = false;
-        if let Ok(mut ws) = net::connect(&url).await {
-            let req = json!(["REQ", "torii", filter]).to_string();
-            if ws.send(Message::text(req)).await.is_ok() {
-                let held = tokio::time::Instant::now();
-                loop {
-                    let next = tokio::time::timeout(IDLE, ws.next()).await;
-                    if slot.is_some() && held.elapsed() > DIAL_HOLD {
-                        slot = None;
-                    }
-                    let msg = match next {
-                        Err(_) => {
-                            // Quiet: make sure the connection is still there.
-                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
-                                break;
-                            }
-                            continue;
+        if let Ok(mut sub) = open_sub(&url, &filter).await {
+            let held = tokio::time::Instant::now();
+            loop {
+                let next = tokio::time::timeout(DIAL_HOLD, sub.rx.recv()).await;
+                if slot.is_some() && held.elapsed() > DIAL_HOLD {
+                    slot = None;
+                }
+                match next {
+                    Err(_) => continue,
+                    Ok(None) | Ok(Some(Msg::Closed)) => break,
+                    Ok(Some(Msg::Eose)) => slot = None,
+                    Ok(Some(Msg::Event(v))) => {
+                        if let Some(ev) = checked(v, &filter) {
+                            got_any = true;
+                            on_event(ev);
                         }
-                        Ok(Some(Ok(m))) => m,
-                        Ok(_) => break,
-                    };
-                    let Message::Text(t) = msg else { continue };
-                    let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
-                        continue;
-                    };
-                    match v[0].as_str() {
-                        Some("EVENT") => {
-                            if let Ok(ev) = serde_json::from_value::<Event>(v[2].clone())
-                                && filter.match_event(&ev, MatchEventOptions::new())
-                                && ev.verify().is_ok()
-                            {
-                                got_any = true;
-                                on_event(ev);
-                            }
-                        }
-                        Some("EOSE") => slot = None,
-                        Some("CLOSED") => break,
-                        _ => {}
                     }
                 }
             }

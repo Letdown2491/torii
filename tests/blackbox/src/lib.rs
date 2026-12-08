@@ -23,7 +23,7 @@ pub mod torii;
 pub mod util;
 
 pub use client::{Client, CountResult, Query};
-pub use fake::FakeRelay;
+pub use fake::{DeadRelay, FakeRelay};
 pub use nostr::prelude::{Event, Keys};
 pub use torii::{Torii, ToriiConfig};
 pub use util::*;

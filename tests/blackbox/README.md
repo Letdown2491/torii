@@ -46,12 +46,13 @@ CI runs the suite against the Go build on every push and pull request.
 | `dashboard.rs` | The dashboard page and its CSP, NIP-98 sign-in and its refusals, role gating, members' scoped stats, settings applied live and persisted |
 | `dashboard_member.rs` | Members' own lists, follows and deletions (signed by them, sent to their write relays), inbox and outbox pages with dismissals and delivery, export and file import, private lists kept from retention, trust overrides on what clients get, suggestions, history import |
 | `tor.rs` | With Tor on, every relay is reached through the SOCKS proxy, with names resolved by the proxy |
+| `pool.rs` | One connection per relay is reused for many events, and a relay that refuses connections isn't redialed for each one |
 
 ## Writing tests
 
 - Each test starts its own torii (`Torii::start`) with a fresh data dir and port, so tests run in parallel. When a test panics, the last 80 lines of torii's log are printed.
 - `FakeSocks` stands in for Tor's SOCKS proxy; `onion_style` gives a fake relay a `.test` name only the proxy can resolve.
-- `FakeRelay` stands in for public relays. `seed` puts events on it before torii starts, `push` delivers one live, and `got` and `reqs` show what torii sent it.
+- `FakeRelay` stands in for public relays, and counts the connections torii opens; `DeadRelay` hangs up on every attempt and counts them. `seed` puts events on it before torii starts, `push` delivers one live, and `got` and `reqs` show what torii sent it.
 - Anything torii does in the background (ingest, routing, the WoT filter) needs polling: use `query_until` or `eventually`, never a fixed sleep.
 - For "this must not happen", first prove the path works with a positive control, then use `never` or a short `live_has` wait. Otherwise a broken path passes by doing nothing.
 - Assert what clients and the network can observe, not how torii does it. Where the Go build and NIP text allow more than one answer (for example a refused COUNT, which khatru answers with `0` and a NOTICE instead of CLOSED), accept each answer that keeps the property under test.
