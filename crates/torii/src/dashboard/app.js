@@ -72,7 +72,7 @@ function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'-';
   const filtered=(d.inboxTotal||0)-(d.inbox||0);
-  const inboxVal=fmt(d.inbox)+(filtered>0?` <small style="color:var(--dim);font-weight:400">· ${fmt(filtered)} filtered</small>`:'');
+  const inboxVal=fmt(d.inbox)+(filtered>0?` <small style="color:var(--dim);font-weight:400">· ${fmt(filtered)} held back</small>`:'');
   const cells = d.scoped
     ? [['following',fmt(d.following),true,'The accounts you follow. torii keeps their posts coming in for you.'],['your notes',fmt(d.notes),false,'Events you wrote that torii keeps. Your own events are never pruned.'],['your inbox',inboxVal,false,'Replies, mentions, reactions and zaps addressed to you.'+(filtered>0?' The web-of-trust filter is holding back '+filtered+' more from outside your circle.':'')]]
     : [['events stored',fmt(d.stored),true,"Every event torii holds: members' feeds and inboxes, their own archives, and DMs."],['authors',fmt(d.authors),false,'How many different people have events stored here, mostly the accounts members follow.'],
@@ -538,7 +538,7 @@ function idAv(pk,name){
 function idNm(pk,name){ return name&&name.trim()?esc(name):`<span style="font-family:var(--mono);font-size:11px">${esc(trustShort(pk))}</span>`; }
 function senderCard(s){
   const sample=s.sample&&s.sample.trim()?s.sample:kindName(s.kind);
-  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} filtered · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact"><button class="rbtn" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="rbtn danger" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
+  return `<div class="srow">${idAv(s.pubkey,s.name)}<div class="sinfo"><div class="sname"><b>${idNm(s.pubkey,s.name)}</b><span class="scount">${s.count} held back · ${agoShort(s.last)}</span></div><div class="ssample">${esc(sample)}</div></div><div class="sact"><button class="rbtn" data-trust="allow" data-pk="${esc(s.pubkey)}" title="always show this account">allow</button><button class="rbtn danger" data-trust="block" data-pk="${esc(s.pubkey)}" title="never show this account">block</button></div></div>`;
 }
 function trustRow(o){
   return `<div class="mem">${idAv(o.pubkey,o.name)}<span class="mname">${idNm(o.pubkey,o.name)}</span><button class="rm" data-trust="clear" data-pk="${esc(o.pubkey)}" title="remove">✕</button></div>`;
@@ -546,12 +546,12 @@ function trustRow(o){
 async function refreshTrustLists(){
   let ov; try{ ov=await (await fetch('/api/trust')).json(); }catch(e){ ov={}; }
   const senders=ov.senders||[];
-  $('trust-senders').innerHTML=senders.length?senders.map(senderCard).join(''):'<p class="hint">Nothing filtered right now.</p>';
+  $('trust-senders').innerHTML=senders.length?senders.map(senderCard).join(''):'<p class="hint">Nothing held back right now.</p>';
   $('trust-allow').innerHTML=(ov.allow&&ov.allow.length)?ov.allow.map(trustRow).join(''):'<p class="hint">none yet</p>';
   $('trust-block').innerHTML=(ov.block&&ov.block.length)?ov.block.map(trustRow).join(''):'<p class="hint">none yet</p>';
   const flt=(ov.inboxTotal||0)-(ov.inbox||0), parts=[];
   if(ov.wotSize) parts.push(fmt(ov.wotSize)+' accounts');
-  if(flt>0) parts.push(fmt(flt)+' filtered');
+  if(flt>0) parts.push(fmt(flt)+' held back');
   parts.push((ov.allow||[]).length+' allowed');
   parts.push((ov.block||[]).length+' blocked');
   $('trust-status').textContent='Web of trust: '+parts.join(' · ')+'.';
