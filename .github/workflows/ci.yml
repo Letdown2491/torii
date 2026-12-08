@@ -92,3 +92,22 @@ jobs:
             sleep 1
           done
           docker logs torii-ci; exit 1
+
+      - name: Set up Rust
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tests/blackbox
+
+      # Part of the black-box suite against torii in the image users run:
+      # signing in, publishing and reading, isolation, and the dashboard. A
+      # missing system package or a path problem shows up here.
+      - name: Black-box tests against the image
+        working-directory: tests/blackbox
+        env:
+          TORII_BIN: ${{ github.workspace }}/tests/blackbox/image-torii.sh
+          TORII_CONTAINER: docker
+          TORII_IMAGE: torii:ci
+        run: cargo test --locked --test auth --test nip01 --test isolation --test dashboard

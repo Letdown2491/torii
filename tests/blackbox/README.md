@@ -62,3 +62,15 @@ CI runs the whole suite on every push and pull request.
 - Anything torii does in the background (ingest, routing, the WoT filter) needs polling: use `query_until` or `eventually`, never a fixed sleep.
 - For "this must not happen", first prove the path works with a positive control, then use `never` or a short `live_has` wait. Otherwise a broken path passes by doing nothing.
 - Assert what clients and the network can observe, not how torii does it. Where the NIPs allow more than one answer (for example a refused COUNT, which Go torii answered with `0` and a NOTICE instead of CLOSED), accept each answer that keeps the property under test.
+
+## Against the Docker image
+
+`image-torii.sh` stands in for the binary and runs torii from an image instead, so the suite can test what users run. CI runs part of the suite this way:
+
+```sh
+docker build -t torii:ci .
+TORII_BIN=$PWD/tests/blackbox/image-torii.sh cargo test --manifest-path tests/blackbox/Cargo.toml --test auth --test nip01
+```
+
+It shares the host's network and `/tmp` with the container. `TORII_IMAGE` picks another image, and `TORII_CONTAINER` picks Docker or Podman.
+
