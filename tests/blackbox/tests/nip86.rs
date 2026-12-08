@@ -105,3 +105,25 @@ async fn auth_header_for_another_site_is_refused_whatever_the_host_header() {
         .unwrap_or(json!({"error": "unparseable"}));
     assert!(is_error(&resp), "NIP-98 signed for evil.example was accepted: {resp}");
 }
+
+/// A member added while torii runs reads their follows' notes at once, even
+/// when torii already held their follow list (it keeps the lists of everyone
+/// members follow).
+#[tokio::test]
+async fn a_member_added_live_gets_their_feed_at_once() {
+    let (owner, newcomer, friend) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let note = event(&friend, 1, "from a friend", &[]);
+    {
+        // The owner passes on the newcomer's signed follow list and the
+        // friend's note, as ingest would have stored them.
+        let mut c = t.authed(&owner).await;
+        c.publish_ok(&follow_list(&newcomer, &[&friend])).await;
+        c.publish_ok(&note).await;
+    }
+    let resp = nip86(&t, Some(&owner), "allowpubkey", json!([pk(&newcomer)])).await;
+    assert!(!is_error(&resp), "allowpubkey failed: {resp}");
+    let mut c = t.authed(&newcomer).await;
+    let got = c.query(json!({"authors": [pk(&friend)]})).await;
+    assert!(has_id(&got, &note.id.to_hex()), "the new member's feed was empty: {got:?}");
+}

@@ -1341,6 +1341,21 @@ impl View {
     }
 
     /// Load members' follow lists from the store (at startup).
+    /// Change who the members are. Their follow lists come from the store
+    /// at once: a new member's kind 3 is usually stored already (torii keeps
+    /// the follow lists of everyone members follow), so waiting for a new one
+    /// to arrive would leave them without a feed. A removed member's list is
+    /// dropped, so a re-added one starts fresh.
+    pub fn set_members(&self, keys: Vec<PublicKey>) {
+        self.access.set(keys.iter().copied());
+        let keep: HashSet<PublicKey> = keys.into_iter().collect();
+        self.follows
+            .write()
+            .unwrap()
+            .retain(|pk, _| keep.contains(pk));
+        self.load_follows();
+    }
+
     pub fn load_follows(&self) {
         let members = self.access.list();
         if members.is_empty() {

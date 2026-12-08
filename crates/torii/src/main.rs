@@ -87,7 +87,7 @@ impl AppState {
     /// file on each pass.
     pub fn apply_config(&self) -> anyhow::Result<()> {
         let cfg = Config::load(&self.config_path)?;
-        self.view.access().set(cfg.member_keys());
+        self.view.set_members(cfg.member_keys());
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();

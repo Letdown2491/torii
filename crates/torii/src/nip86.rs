@@ -97,7 +97,6 @@ async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
             .as_str()
             .and_then(|s| PublicKey::parse(s).ok())
     };
-    let access = state.view.access();
     match req["method"].as_str().unwrap_or("") {
         "supportedmethods" => {
             // The others, as NIP-86 asks.
@@ -126,7 +125,12 @@ async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
             if let Err(e) = save_members(&state.config_path, &keys) {
                 return err(format!("saving config: {e}"));
             }
-            access.set(keys);
+            // As the dashboard does: members, follows, ingest and the web of
+            // trust all take the change now.
+            if let Err(e) = state.apply_config() {
+                eprintln!("nip86: applying the member change: {e}");
+                state.view.set_members(keys);
+            }
             json!({"result": true})
         }
         other => err(format!("method {other} not supported")),
