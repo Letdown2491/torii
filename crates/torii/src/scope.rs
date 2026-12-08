@@ -279,6 +279,20 @@ impl View {
         Ok(())
     }
 
+    /// The newest replaceable event of `kind` by `pk`, whoever they are. For
+    /// relay lists and DM relay lists, which are public routing data; never
+    /// served to a connection from here.
+    pub fn latest(&self, pk: PublicKey, kind: Kind) -> Option<Event> {
+        let f = Filter::new().author(pk).kind(kind);
+        match self.store.query(&f, 1, |_| true) {
+            Ok(mut evs) => evs.pop(),
+            Err(e) => {
+                eprintln!("store: reading kind {} of {pk}: {e}", kind.as_u16());
+                None
+            }
+        }
+    }
+
     /// Load members' follow lists from the store (at startup).
     pub fn load_follows(&self) {
         let members = self.access.list();

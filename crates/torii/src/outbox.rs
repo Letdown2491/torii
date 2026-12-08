@@ -1,0 +1,347 @@
+//! The outbox: torii as a keyless write proxy. When a member publishes a
+//! signed event, torii sends that same event on to the member's NIP-65 write
+//! relays, and for replies, mentions, reactions and reposts to each tagged
+//! person's read relays. Gift wraps (NIP-17) go only to their recipients'
+//! kind:10050 DM relays, and a wrap for a non-member is routed but not kept.
+//! torii never signs anything.
+//!
+//! TODO(port): the dashboard's record of recent blasts (blasts.json).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nostr::prelude::*;
+use tokio::sync::Semaphore;
+
+use crate::scope::View;
+use crate::{net, pool};
+
+const BLAST_RATE_MAX: usize = 60; // events a member may fan out per window
+const DM_RATE_MAX: usize = 120; // gift wraps a member may send per window
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_BLASTS: usize = 16;
+const MAX_RECIPIENTS: usize = 8; // tagged people notified per event
+const MAX_WRITE_RELAYS: usize = 10; // a bloated kind:10002 can't amplify every post
+const MAX_INBOX_RELAYS: usize = 4; // per tagged person
+const MAX_DM_RELAYS: usize = 8;
+const MAX_DM_SEEN: usize = 4096;
+const NEGATIVE_TTL: Duration = Duration::from_secs(1800); // "has no list", remembered
+const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Where kind:10050 lists are looked up when torii doesn't have one.
+const DM_LIST_INDEXERS: [&str; 3] = [
+    "wss://purplepag.es",
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+];
+
+/// Kinds whose p-tags mean "tell this person": they also go to the tagged
+/// people's read relays. Follow lists, profiles and relay lists carry p-tags
+/// too, but must not.
+fn notify_kind(k: u16) -> bool {
+    matches!(k, 1 | 1111 | 6 | 16 | 7 | 9802)
+}
+
+fn is_gift_wrap(ev: &Event) -> bool {
+    ev.kind.as_u16() == 1059
+}
+
+fn tagged(ev: &Event) -> Vec<PublicKey> {
+    let mut seen = HashSet::new();
+    ev.tags
+        .iter()
+        .filter(|t| t.kind() == "p")
+        .filter_map(|t| t.content().and_then(|v| PublicKey::from_hex(v).ok()))
+        .filter(|pk| seen.insert(*pk))
+        .collect()
+}
+
+/// A sliding-window count per member.
+#[derive(Default)]
+struct Rate(HashMap<PublicKey, VecDeque<Instant>>);
+
+impl Rate {
+    fn allow(&mut self, who: PublicKey, max: usize) -> bool {
+        let now = Instant::now();
+        let q = self.0.entry(who).or_default();
+        while q
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > RATE_WINDOW)
+        {
+            q.pop_front();
+        }
+        if q.len() >= max {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+#[derive(Default)]
+struct State {
+    blast_rate: Rate,
+    dm_rate: Rate,
+    /// Gift wraps already routed: a wrap for a non-member isn't stored, so
+    /// the store can't catch a replay.
+    dm_seen: HashSet<EventId>,
+    /// Who has no kind:10002 or kind:10050 that torii could find, and when it
+    /// last looked.
+    no_list: HashMap<(PublicKey, u16), Instant>,
+}
+
+pub struct Outbox {
+    view: Arc<View>,
+    discovery: Vec<String>,
+    /// torii's own host, never a target.
+    self_host: String,
+    sem: Semaphore,
+    state: Mutex<State>,
+}
+
+/// Normalized, deduplicated relay URLs that pass the quick SSRF check and
+/// aren't torii itself.
+struct UrlSet<'a> {
+    self_host: &'a str,
+    out: Vec<String>,
+}
+
+impl UrlSet<'_> {
+    fn add(&mut self, urls: impl IntoIterator<Item = String>) {
+        for u in urls {
+            let Some(n) = net::normalize(&u) else {
+                continue;
+            };
+            if self.out.contains(&n)
+                || (!self.self_host.is_empty() && n.contains(self.self_host))
+                || !net::plausible(&n)
+            {
+                continue;
+            }
+            self.out.push(n);
+        }
+    }
+}
+
+impl Outbox {
+    pub fn new(view: Arc<View>, discovery: Vec<String>, service_url: &str) -> Self {
+        let self_host = service_url
+            .trim_start_matches("wss://")
+            .trim_start_matches("ws://")
+            .trim_end_matches('/')
+            .to_lowercase();
+        Self {
+            view,
+            discovery,
+            self_host,
+            sem: Semaphore::new(MAX_CONCURRENT_BLASTS),
+            state: Mutex::default(),
+        }
+    }
+
+    /// A gift wrap that p-tags no member: route it, don't keep it. No member
+    /// could ever read it.
+    pub fn route_only(&self, ev: &Event) -> bool {
+        is_gift_wrap(ev)
+            && !tagged(ev)
+                .into_iter()
+                .any(|pk| self.view.access().admit(pk).is_some())
+    }
+
+    /// An event member `who` published was accepted (stored, or already
+    /// held). Send it on, in the background.
+    pub fn on_member_publish(self: &Arc<Self>, who: PublicKey, ev: Event) {
+        let this = self.clone();
+        if is_gift_wrap(&ev) {
+            // The wrap's author is a throwaway key: the gate is the member's
+            // connection, so rate-limit by who sent it.
+            let allowed = {
+                let mut s = self.state.lock().unwrap();
+                if s.dm_seen.contains(&ev.id) || !s.dm_rate.allow(who, DM_RATE_MAX) {
+                    false
+                } else {
+                    if s.dm_seen.len() >= MAX_DM_SEEN {
+                        s.dm_seen.clear();
+                    }
+                    s.dm_seen.insert(ev.id);
+                    true
+                }
+            };
+            if allowed {
+                tokio::spawn(async move { this.blast_dm(ev).await });
+            }
+            return;
+        }
+        if !self.blastable(&ev) {
+            return;
+        }
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .blast_rate
+            .allow(ev.pubkey, BLAST_RATE_MAX)
+        {
+            eprintln!(
+                "outbox: rate-limited blasts for {}",
+                &ev.pubkey.to_hex()[..8]
+            );
+            return;
+        }
+        tokio::spawn(async move { this.blast(ev).await });
+    }
+
+    /// Only events a member wrote, and not ephemeral or DM kinds.
+    fn blastable(&self, ev: &Event) -> bool {
+        self.view.access().admit(ev.pubkey).is_some()
+            && !ev.kind.is_ephemeral()
+            && !matches!(ev.kind.as_u16(), 4 | 1059 | 1060)
+    }
+
+    async fn blast(&self, ev: Event) {
+        let Ok(_permit) = self.sem.acquire().await else {
+            return;
+        };
+        let targets = self.blast_targets(&ev).await;
+        let short = &ev.id.to_hex()[..8];
+        if targets.is_empty() {
+            eprintln!("outbox: no relays for {short} (kind {})", ev.kind.as_u16());
+            return;
+        }
+        let (mut ok, mut failed) = pool::publish_many(&targets, &ev).await;
+        if !failed.is_empty() {
+            // One retry for the flaky ones.
+            tokio::time::sleep(RETRY_DELAY).await;
+            let (ok2, failed2) = pool::publish_many(&failed, &ev).await;
+            ok.extend(ok2);
+            failed = failed2;
+        }
+        eprintln!(
+            "outbox: blasted {short} (kind {}) to {}/{} relays",
+            ev.kind.as_u16(),
+            ok.len(),
+            ok.len() + failed.len()
+        );
+    }
+
+    /// The author's write relays, plus each tagged person's read relays for
+    /// kinds that notify.
+    async fn blast_targets(&self, ev: &Event) -> Vec<String> {
+        let mut set = UrlSet {
+            self_host: &self.self_host,
+            out: Vec::new(),
+        };
+        let (_, write) = self.relay_list(ev.pubkey).await;
+        set.add(write.into_iter().take(MAX_WRITE_RELAYS));
+        if notify_kind(ev.kind.as_u16()) {
+            for pk in tagged(ev)
+                .into_iter()
+                .filter(|pk| *pk != ev.pubkey)
+                .take(MAX_RECIPIENTS)
+            {
+                let (read, _) = self.relay_list(pk).await;
+                set.add(read.into_iter().take(MAX_INBOX_RELAYS));
+            }
+        }
+        set.out
+    }
+
+    async fn blast_dm(&self, ev: Event) {
+        let Ok(_permit) = self.sem.acquire().await else {
+            return;
+        };
+        let mut set = UrlSet {
+            self_host: &self.self_host,
+            out: Vec::new(),
+        };
+        for pk in tagged(&ev).into_iter().take(MAX_RECIPIENTS) {
+            let relays = self.dm_relays(pk).await;
+            set.add(relays.into_iter().take(MAX_DM_RELAYS));
+        }
+        let short = &ev.id.to_hex()[..8];
+        if set.out.is_empty() {
+            eprintln!("dm: no DM relays for gift wrap {short}, not routed");
+            return;
+        }
+        // No record of where it went: that would be a trail of who gets DMs.
+        let (ok, failed) = pool::publish_many(&set.out, &ev).await;
+        eprintln!(
+            "dm: routed gift wrap {short} to {}/{} DM relays",
+            ok.len(),
+            ok.len() + failed.len()
+        );
+    }
+
+    /// (read, write) relays from someone's kind:10002: torii's copy, else one
+    /// fetched from the discovery relays (and kept).
+    async fn relay_list(&self, pk: PublicKey) -> (Vec<String>, Vec<String>) {
+        let parse = |ev: Event| {
+            let (mut read, mut write) = (Vec::new(), Vec::new());
+            for t in ev.tags.iter().filter(|t| t.kind() == "r") {
+                let s = t.as_slice();
+                let Some(url) = s.get(1) else { continue };
+                match s.get(2).map(String::as_str) {
+                    Some("read") => read.push(url.clone()),
+                    Some("write") => write.push(url.clone()),
+                    _ => {
+                        read.push(url.clone());
+                        write.push(url.clone());
+                    }
+                }
+            }
+            (read, write)
+        };
+        let ev = self.list(pk, Kind::RelayList, &self.discovery).await;
+        ev.map(parse).unwrap_or_default()
+    }
+
+    /// Someone's kind:10050 DM relays. Empty if they haven't opted in.
+    async fn dm_relays(&self, pk: PublicKey) -> Vec<String> {
+        let indexers: Vec<String> = DM_LIST_INDEXERS.iter().map(|s| s.to_string()).collect();
+        let Some(ev) = self.list(pk, Kind::from(10050), &indexers).await else {
+            return Vec::new();
+        };
+        ev.tags
+            .iter()
+            .filter(|t| t.kind() == "relay")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect()
+    }
+
+    /// The newest replaceable list of `kind` by `pk`: torii's copy, else
+    /// fetched from `from` and kept. A miss is remembered for a while.
+    async fn list(&self, pk: PublicKey, kind: Kind, from: &[String]) -> Option<Event> {
+        let lookup = || tokio::task::block_in_place(|| self.view.latest(pk, kind));
+        if let Some(ev) = lookup() {
+            return Some(ev);
+        }
+        let key = (pk, kind.as_u16());
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .no_list
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < NEGATIVE_TTL)
+        {
+            return None;
+        }
+        let from: Vec<String> = from.iter().filter(|u| net::plausible(u)).cloned().collect();
+        let filter = Filter::new().author(pk).kind(kind).limit(1);
+        let fetched = pool::fetch_many(&from, &filter, LIST_FETCH_TIMEOUT).await;
+        if let Some(newest) = fetched.into_iter().max_by_key(|e| e.created_at) {
+            tokio::task::block_in_place(|| self.view.ingest(&newest));
+        }
+        let found = lookup();
+        if found.is_none() {
+            let mut s = self.state.lock().unwrap();
+            if s.no_list.len() > 10_000 {
+                s.no_list.clear();
+            }
+            s.no_list.insert(key, Instant::now());
+        }
+        found
+    }
+}

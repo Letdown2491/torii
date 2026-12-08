@@ -5,7 +5,10 @@
 mod config;
 mod conn;
 mod follows;
+mod net;
 mod nip86;
+mod outbox;
+mod pool;
 mod scope;
 
 use std::path::PathBuf;
@@ -25,8 +28,17 @@ use tokio::sync::broadcast;
 use crate::config::Config;
 use crate::scope::{Access, View};
 
+/// Where relay lists and follow lists are looked up when `[discovery] relays`
+/// is empty, as in Go torii.
+const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
+    "wss://purplepag.es",
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+];
+
 pub struct AppState {
-    pub view: View,
+    pub view: Arc<View>,
+    pub outbox: Arc<outbox::Outbox>,
     pub live: broadcast::Sender<Arc<Event>>,
     pub config_path: PathBuf,
     pub cfg: Config,
@@ -115,7 +127,9 @@ async fn management(
 async fn main() -> anyhow::Result<()> {
     let path = config_path();
     let cfg = Config::load(&path)?;
-    if std::env::var("TORII_TEST_ALLOW_LOOPBACK_RELAYS").as_deref() == Ok("1") {
+    // rustls needs a crypto provider chosen before the first TLS dial.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    if net::loopback_relays_allowed() {
         eprintln!(
             "WARNING: TORII_TEST_ALLOW_LOOPBACK_RELAYS=1: dialing relays on loopback IPs. Black-box suite only."
         );
@@ -123,18 +137,30 @@ async fn main() -> anyhow::Result<()> {
     let store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
     let view = View::new(store, Access::new(cfg.member_keys()), cfg.max_query_limit);
     view.load_follows();
+    let view = Arc::new(view);
+    let discovery: Vec<String> = if cfg.discovery.relays.is_empty() {
+        DEFAULT_DISCOVERY_RELAYS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        cfg.discovery.relays.clone()
+    };
+    let outbox = Arc::new(outbox::Outbox::new(
+        view.clone(),
+        discovery.clone(),
+        &cfg.service_url,
+    ));
     let (live, _) = broadcast::channel(4096);
     let state = Arc::new(AppState {
         view,
+        outbox,
         live,
         config_path: path,
         cfg: cfg.clone(),
     });
 
-    tokio::spawn(follows::fetch_member_follows(
-        state.clone(),
-        cfg.discovery.relays.clone(),
-    ));
+    tokio::spawn(follows::fetch_member_follows(state.clone(), discovery));
 
     let app = Router::new()
         .route("/", get(root).post(management))

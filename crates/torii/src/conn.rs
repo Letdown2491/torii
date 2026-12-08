@@ -153,12 +153,27 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Vec<Value> {
                     "blocked: must be published by the event author"
                 ])];
             }
+            let ev = ev.as_ref().clone();
+            // A gift wrap for a non-member: route it, don't keep it.
+            if state.outbox.route_only(&ev) {
+                let id = ev.id;
+                state.outbox.on_member_publish(m.pubkey(), ev);
+                return vec![json!(["OK", id, true, ""])];
+            }
             match view.save(&m, &ev) {
                 Saved::New => {
-                    let _ = state.live.send(Arc::new(ev.as_ref().clone()));
-                    vec![json!(["OK", ev.id, true, ""])]
+                    let _ = state.live.send(Arc::new(ev.clone()));
+                    let id = ev.id;
+                    state.outbox.on_member_publish(m.pubkey(), ev);
+                    vec![json!(["OK", id, true, ""])]
                 }
-                Saved::Duplicate(why) => vec![json!(["OK", ev.id, true, why])],
+                // Already held here doesn't mean it reached the member's
+                // other relays: send it on again.
+                Saved::Duplicate(why) => {
+                    let id = ev.id;
+                    state.outbox.on_member_publish(m.pubkey(), ev);
+                    vec![json!(["OK", id, true, why])]
+                }
                 Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],
                 Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")])],
             }
