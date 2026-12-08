@@ -36,6 +36,11 @@ pub struct Config {
     /// Proxies whose X-Forwarded-For is believed (CIDRs or addresses).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Websocket connections one client address may hold. Missing or 0
+    /// means 32; negative turns the cap off. Loopback and trusted proxies
+    /// are never capped.
+    #[serde(default)]
+    pub max_conns_per_ip: i64,
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -46,6 +51,10 @@ pub struct RelayInfo {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub contact: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -257,6 +266,11 @@ impl Config {
         if cfg.map_size_gb == 0 {
             cfg.map_size_gb = default_map_size_gb();
         }
+        cfg.max_conns_per_ip = match cfg.max_conns_per_ip {
+            n if n < 0 => 0,
+            0 => 32,
+            n => n.min(100_000),
+        };
         let i = &mut cfg.ingest;
         if i.kinds.is_empty() {
             i.kinds = DEFAULT_INGEST_KINDS.to_vec();

@@ -1,5 +1,7 @@
 //! NIP-42 gating: every read, count and write needs an authenticated member.
 
+use std::time::Duration;
+
 use serde_json::json;
 use torii_blackbox::*;
 
@@ -119,4 +121,51 @@ async fn auth_is_per_connection() {
         Query::Closed(m) => assert!(m.starts_with("auth-required:"), "reason: {m}"),
         Query::Events(_) => panic!("a second connection inherited another connection's AUTH"),
     }
+}
+
+/// On a public instance behind a proxy, one client address may hold only
+/// `max_conns_per_ip` sockets: more are refused before the upgrade. Closing
+/// one frees its slot, and other addresses aren't affected.
+#[tokio::test]
+async fn connections_per_address_are_capped() {
+    let a = Keys::generate();
+    let cfg = ToriiConfig::members(&[&a]).setting("max_conns_per_ip = 2").setting(r#"trusted_proxies = ["127.0.0.1"]"#);
+    let t = Torii::start(cfg).await;
+    let url = t.ws_url();
+    let from = |ip: &'static str| [("X-Forwarded-For", ip)];
+    let one = Client::connect_with(&url, &from("203.0.113.5")).await.expect("first connection");
+    let _two = Client::connect_with(&url, &from("203.0.113.5")).await.expect("second connection");
+    let err = Client::connect_with(&url, &from("203.0.113.5")).await.err().expect("a third connection was let in");
+    assert!(format!("{err:#}").contains("429"), "refused without 429: {err:#}");
+    Client::connect_with(&url, &from("203.0.113.6")).await.expect("another address was refused");
+
+    drop(one);
+    eventually(Duration::from_secs(5), "a closed connection to free its slot", || async {
+        Client::connect_with(&url, &from("203.0.113.5")).await.ok()
+    })
+    .await;
+    // Loopback without a forwarded address is never capped.
+    let mut local = Vec::new();
+    for _ in 0..4 {
+        local.push(t.connect().await);
+    }
+}
+
+/// A client that stops answering (a phone that changed networks) is dropped
+/// after about a minute of silence, so it doesn't hold its slot for good.
+/// This one never reads, so it never answers torii's pings.
+#[tokio::test]
+async fn a_silent_connection_is_dropped() {
+    let a = Keys::generate();
+    let cfg = ToriiConfig::members(&[&a]).setting("max_conns_per_ip = 1").setting(r#"trusted_proxies = ["127.0.0.1"]"#);
+    let t = Torii::start(cfg).await;
+    let url = t.ws_url();
+    let from = [("X-Forwarded-For", "203.0.113.7")];
+    let _silent = Client::connect_with(&url, &from).await.expect("first connection");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(Client::connect_with(&url, &from).await.is_err(), "the cap let a second connection in");
+    eventually(Duration::from_secs(120), "the silent connection to be dropped", || async {
+        Client::connect_with(&url, &from).await.ok()
+    })
+    .await;
 }

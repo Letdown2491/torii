@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -15,6 +16,12 @@ use crate::AppState;
 use crate::scope::{Member, Saved, View};
 
 const AUTH_WINDOW_SECS: u64 = 600;
+/// Keepalive as Go torii's relay framework: a ping every 30 s, the
+/// connection dropped after 60 s with nothing from the client (a pong
+/// counts), and 10 s for each write.
+const PING_EVERY: Duration = Duration::from_secs(30);
+const SILENCE: Duration = Duration::from_secs(60);
+const WRITE_WAIT: Duration = Duration::from_secs(10);
 
 struct Session {
     challenge: String,
@@ -66,23 +73,41 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, relay_url: String) {
     };
     let (mut tx, mut rx) = ws.split();
     let mut live = state.live.subscribe();
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+    let mut heard = Instant::now();
     loop {
-        let out: Vec<Value> = tokio::select! {
-            msg = rx.next() => match msg {
-                // Store reads and writes block briefly (a write syncs to disk).
-                Some(Ok(Message::Text(t))) => tokio::task::block_in_place(|| handle(&mut s, &state, t.as_str())),
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
-                Some(Ok(_)) => continue,
+        let out: Vec<Message> = tokio::select! {
+            msg = rx.next() => {
+                heard = Instant::now();
+                match msg {
+                    // Store reads and writes block briefly (a write syncs to disk).
+                    Some(Ok(Message::Text(t))) => tokio::task::block_in_place(|| handle(&mut s, &state, t.as_str()))
+                        .into_iter()
+                        .map(|m| Message::text(m.to_string()))
+                        .collect(),
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(_)) => continue,
+                }
             },
             ev = live.recv() => match ev {
-                Ok(ev) => deliver(&s, &state.view, &ev),
+                Ok(ev) => deliver(&s, &state.view, &ev)
+                    .into_iter()
+                    .map(|m| Message::text(m.to_string()))
+                    .collect(),
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => return,
             },
+            _ = ping.tick() => {
+                if heard.elapsed() >= SILENCE {
+                    return;
+                }
+                vec![Message::Ping(Default::default())]
+            },
         };
         for m in out {
-            if tx.send(Message::text(m.to_string())).await.is_err() {
-                return;
+            match tokio::time::timeout(WRITE_WAIT, tx.send(m)).await {
+                Ok(Ok(())) => {}
+                _ => return,
             }
         }
     }

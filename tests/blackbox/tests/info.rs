@@ -26,10 +26,13 @@ async fn nip11_advertises_a_private_relay() {
     let a = Keys::generate();
     let mut cfg = ToriiConfig::members(&[&a]);
     cfg.max_query_limit = 123;
+    cfg.relay_info = vec![r#"contact = "ops@example.org""#.into(), r#"icon = "https://example.org/icon.png""#.into()];
     let t = Torii::start(cfg).await;
     let info = nip11(&t).await;
 
     assert_eq!(info["name"], "torii-blackbox");
+    assert_eq!(info["contact"], "ops@example.org", "{info}");
+    assert_eq!(info["icon"], "https://example.org/icon.png", "{info}");
     let lim = &info["limitation"];
     assert_eq!(lim["auth_required"], true, "reads must be advertised as auth-gated: {info}");
     assert_eq!(lim["restricted_writes"], true, "writes must be advertised as restricted: {info}");

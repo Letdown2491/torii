@@ -4,6 +4,7 @@
 
 mod config;
 mod conn;
+mod connlimit;
 mod dashboard;
 mod hydrate;
 mod ingest;
@@ -62,6 +63,8 @@ pub struct AppState {
     pub hydrator: Arc<hydrate::Hydrator>,
     /// Fetches conversations members are in.
     pub threads: Arc<thread::Threads>,
+    /// Caps websocket connections per client address.
+    pub conn_limit: Arc<connlimit::ConnLimiter>,
 }
 
 impl AppState {
@@ -208,17 +211,24 @@ const MAX_MESSAGE_BYTES: usize = 512_000;
 
 async fn root(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     if let Ok(ws) = ws {
+        let Some(slot) = state.conn_limit.acquire(peer.ip(), &headers) else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
         let url = base_url(&state, &headers, "ws");
         // Go torii's (khatru's) cap: a bigger message ends the connection
         // before it is buffered, AUTH or not.
         return ws
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
-            .on_upgrade(move |socket| conn::serve(socket, state, url));
+            .on_upgrade(move |socket| async move {
+                conn::serve(socket, state, url).await;
+                drop(slot);
+            });
     }
     let wants_nip11 = headers
         .get(header::ACCEPT)
@@ -228,6 +238,8 @@ async fn root(
         let info = json!({
             "name": state.cfg.relay_info.name,
             "description": state.cfg.relay_info.description,
+            "icon": state.cfg.relay_info.icon,
+            "contact": state.cfg.relay_info.contact,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
             "supported_nips": [1, 9, 11, 40, 42, 45, 70, 77, 86],
@@ -334,6 +346,10 @@ async fn main() -> anyhow::Result<()> {
         profiler: Arc::default(),
         hydrator: Arc::default(),
         threads: Arc::default(),
+        conn_limit: connlimit::ConnLimiter::new(
+            cfg.max_conns_per_ip as usize,
+            cfg.trusted_proxies.clone(),
+        ),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),

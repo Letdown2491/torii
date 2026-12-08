@@ -153,7 +153,7 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[String]) -> IpAdd
 }
 
 /// Whether `ip` is in `prefix`, a CIDR or a bare address.
-fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
+pub fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
     let (addr, bits) = match prefix.trim().split_once('/') {
         Some((a, b)) => (a, b.parse::<u32>().ok()),
         None => (prefix.trim(), None),

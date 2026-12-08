@@ -62,6 +62,21 @@ impl Client {
         Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
     }
 
+    /// Connect with extra HTTP headers on the upgrade request, as a reverse
+    /// proxy would add. A refused upgrade comes back as an error.
+    pub async fn connect_with(url: &str, headers: &[(&str, &str)]) -> Result<Self> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = url.into_client_request()?;
+        for (k, v) in headers {
+            req.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes())?,
+                v.parse()?,
+            );
+        }
+        let (ws, _) = connect_async(req).await.with_context(|| format!("connect {url}"))?;
+        Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
+    }
+
     /// The URL this client connected to (what a NIP-42 `relay` tag should carry).
     pub fn url(&self) -> &str {
         &self.url

@@ -50,6 +50,10 @@ pub struct ToriiConfig {
     pub comment_backfill: bool,
     /// Files put in the data dir before the first start: (name, contents).
     pub data_files: Vec<(String, Vec<u8>)>,
+    /// Extra top-level config lines, such as `max_conns_per_ip = 2`.
+    pub settings: Vec<String>,
+    /// Extra `[relay_info]` lines, such as `contact = "..."`.
+    pub relay_info: Vec<String>,
 }
 
 impl Default for ToriiConfig {
@@ -64,6 +68,8 @@ impl Default for ToriiConfig {
             retention_default_days: None,
             tor_socks5: None,
             data_files: Vec::new(),
+            settings: Vec::new(),
+            relay_info: Vec::new(),
             avoid_dead_relays: false,
             negentropy_sync: false,
             thread_completion: false,
@@ -118,6 +124,12 @@ impl ToriiConfig {
         self
     }
 
+    /// Add a top-level config line, as written in config.toml.
+    pub fn setting(mut self, line: &str) -> Self {
+        self.settings.push(line.to_string());
+        self
+    }
+
     /// Put a state file in the data dir before torii first starts, as if an
     /// earlier run had left it.
     pub fn data_file(mut self, name: &str, contents: &[u8]) -> Self {
@@ -131,7 +143,13 @@ impl ToriiConfig {
         let _ = writeln!(s, "data_dir = {data_dir:?}");
         let _ = writeln!(s, "max_query_limit = {}", self.max_query_limit);
         let _ = writeln!(s, "map_size_gb = 1");
+        for line in &self.settings {
+            let _ = writeln!(s, "{line}");
+        }
         let _ = writeln!(s, "\n[relay_info]\nname = \"torii-blackbox\"");
+        for line in &self.relay_info {
+            let _ = writeln!(s, "{line}");
+        }
         for (m, ingest) in &self.members {
             let _ = writeln!(s, "\n[[members]]\npubkey = \"{m}\"\ningest = {ingest}");
         }

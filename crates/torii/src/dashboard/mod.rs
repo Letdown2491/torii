@@ -4,7 +4,7 @@
 //! every `/api/` route but sign-in is gated by role. Members see their own
 //! numbers; only the owner sees the relay's and changes its settings.
 
-mod auth;
+pub mod auth;
 mod import;
 mod member;
 
