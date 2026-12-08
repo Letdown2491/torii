@@ -1,0 +1,340 @@
+//! Random events and random filters, checked against a plain in-memory model.
+//! The model uses the same `Filter::match_event`, so this tests what the store
+//! adds: index planning, the cursor merge, ordering, limits, replacement and
+//! deletion.
+
+use std::collections::BTreeSet;
+
+use nostr::prelude::*;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+use torii_store::{Saved, Store, expired};
+
+const KINDS: [u16; 10] = [0, 1, 3, 5, 6, 7, 1059, 1111, 10002, 30023];
+const BASE: u64 = 1_700_000_000;
+
+#[derive(Default)]
+struct Model {
+    events: Vec<Event>,
+}
+
+impl Model {
+    fn save(&mut self, ev: &Event) -> Saved {
+        if self.events.iter().any(|e| e.id == ev.id) {
+            return Saved::Duplicate;
+        }
+        let d = |e: &Event| {
+            e.tags
+                .iter()
+                .find(|t| t.kind() == "d")
+                .and_then(|t| t.content())
+                .unwrap_or("")
+                .to_string()
+        };
+        let mut replaced = Vec::new();
+        if ev.kind.is_replaceable() || ev.kind.is_addressable() {
+            let same = |o: &Event| {
+                o.kind == ev.kind
+                    && o.pubkey == ev.pubkey
+                    && (!ev.kind.is_addressable() || d(o) == d(ev))
+            };
+            for o in self.events.iter().filter(|o| same(o)) {
+                if o.created_at > ev.created_at || (o.created_at == ev.created_at && o.id < ev.id) {
+                    return Saved::Superseded;
+                }
+                replaced.push(o.clone());
+            }
+            self.events.retain(|o| !same(o));
+        }
+        self.events.push(ev.clone());
+        replaced.sort_by_key(|e| e.id);
+        Saved::Stored { replaced }
+    }
+
+    fn query(&self, f: &Filter, limit: usize, keep: impl Fn(&Event) -> bool) -> Vec<EventId> {
+        let now = Timestamp::now().as_secs();
+        let mut hits: Vec<&Event> = self
+            .events
+            .iter()
+            .filter(|e| f.match_event(e, MatchEventOptions::new()) && !expired(e, now) && keep(e))
+            .collect();
+        hits.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        hits.into_iter().take(limit).map(|e| e.id).collect()
+    }
+}
+
+fn random_event(rng: &mut StdRng, keys: &[Keys], ids: &[EventId]) -> Event {
+    let author = keys.choose(rng).unwrap();
+    let kind = *KINDS.choose(rng).unwrap();
+    let pk = |rng: &mut StdRng| keys.choose(rng).unwrap().public_key();
+    let mut tags = Vec::new();
+    match kind {
+        3 => {
+            for _ in 0..rng.gen_range(1..6) {
+                tags.push(Tag::public_key(pk(rng)));
+            }
+        }
+        30023 => tags.push(Tag::identifier(
+            ["x", "y", ""].choose(rng).unwrap().to_string(),
+        )),
+        _ => {
+            if rng.gen_bool(0.5) {
+                tags.push(Tag::public_key(pk(rng)));
+            }
+            if rng.gen_bool(0.3) {
+                // the same key twice must not confuse the index
+                let p = pk(rng);
+                tags.push(Tag::public_key(p));
+                tags.push(Tag::public_key(p));
+            }
+            if rng.gen_bool(0.4) && !ids.is_empty() {
+                tags.push(Tag::event(*ids.choose(rng).unwrap()));
+            }
+        }
+    }
+    if rng.gen_bool(0.3) {
+        tags.push(Tag::hashtag(*["nostr", "rust", "Go"].choose(rng).unwrap()));
+    }
+    if rng.gen_bool(0.05) {
+        tags.push(Tag::expiration(Timestamp::from(BASE)));
+    }
+    if rng.gen_bool(0.05) {
+        tags.push(Tag::expiration(Timestamp::from(u64::MAX / 2)));
+    }
+    let ts = BASE + rng.gen_range(0..300);
+    EventBuilder::new(Kind::from(kind), "hi")
+        .tags(tags)
+        .custom_created_at(Timestamp::from(ts))
+        .finalize(author)
+        .unwrap()
+}
+
+fn random_filter(rng: &mut StdRng, keys: &[Keys], evs: &[Event]) -> Filter {
+    let mut f = Filter::new();
+    if rng.gen_bool(0.1) {
+        // Ids sharing a timestamp, half the time, so the tie order is tested.
+        let pick = evs.choose(rng).unwrap();
+        let mut ids: Vec<EventId> = (0..rng.gen_range(1..4))
+            .map(|_| evs.choose(rng).unwrap().id)
+            .collect();
+        if rng.gen_bool(0.5) {
+            ids.extend(
+                evs.iter()
+                    .filter(|e| e.created_at == pick.created_at)
+                    .map(|e| e.id),
+            );
+        }
+        f = f.ids(ids);
+    }
+    if rng.gen_bool(0.4) {
+        let a: Vec<PublicKey> = (0..rng.gen_range(1..4))
+            .map(|_| keys.choose(rng).unwrap().public_key())
+            .collect();
+        f = f.authors(a);
+    }
+    if rng.gen_bool(0.5) {
+        let k: Vec<Kind> = (0..rng.gen_range(1..4))
+            .map(|_| Kind::from(*KINDS.choose(rng).unwrap()))
+            .collect();
+        f = f.kinds(k);
+    } else if rng.gen_bool(0.05) {
+        f.kinds = Some(BTreeSet::new());
+    }
+    if rng.gen_bool(0.3) {
+        let p: Vec<PublicKey> = (0..rng.gen_range(1..3))
+            .map(|_| keys.choose(rng).unwrap().public_key())
+            .collect();
+        f = f.pubkeys(p);
+    }
+    if rng.gen_bool(0.15) {
+        f = f.event(evs.choose(rng).unwrap().id);
+    }
+    if rng.gen_bool(0.15) {
+        f = f.hashtag(
+            ["nostr", "rust", "Go", "none"]
+                .choose(rng)
+                .unwrap()
+                .to_string(),
+        );
+    }
+    if rng.gen_bool(0.1) {
+        f = f.identifier(["x", "y", ""].choose(rng).unwrap().to_string());
+    }
+    if rng.gen_bool(0.3) {
+        f = f.since(Timestamp::from(BASE + rng.gen_range(0..300)));
+    }
+    if rng.gen_bool(0.3) {
+        f = f.until(Timestamp::from(BASE + rng.gen_range(0..300)));
+    }
+    f
+}
+
+fn check(
+    store: &Store,
+    model: &Model,
+    rng: &mut StdRng,
+    keys: &[Keys],
+    evs: &[Event],
+    rounds: usize,
+) {
+    for _ in 0..rounds {
+        let f = random_filter(rng, keys, evs);
+        let limit = *[1, 3, 20, 10_000].choose(rng).unwrap();
+        let got: Vec<EventId> = store
+            .query(&f, limit, |_| true)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            got,
+            model.query(&f, limit, |_| true),
+            "query {}",
+            f.as_json()
+        );
+
+        let keep = |e: &Event| e.kind != Kind::Reaction;
+        let got: Vec<EventId> = store
+            .query(&f, limit, keep)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            got,
+            model.query(&f, limit, keep),
+            "query with keep {}",
+            f.as_json()
+        );
+
+        assert_eq!(
+            store.count(&f, |_| true).unwrap(),
+            model.query(&f, usize::MAX, |_| true).len(),
+            "count {}",
+            f.as_json()
+        );
+    }
+}
+
+#[test]
+fn matches_the_model() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let keys: Vec<Keys> = (0..8).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    let mut model = Model::default();
+
+    let mut evs: Vec<Event> = Vec::new();
+    for _ in 0..1500 {
+        let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
+        let ev = random_event(&mut rng, &keys, &ids);
+        let mut got = store.save(&ev).unwrap();
+        if let Saved::Stored { replaced } = &mut got {
+            replaced.sort_by_key(|e| e.id);
+        }
+        assert_eq!(got, model.save(&ev));
+        evs.push(ev);
+    }
+    // Re-saving is a duplicate (or superseded, if it was replaced since).
+    for ev in evs.choose_multiple(&mut rng, 50) {
+        assert_eq!(store.save(ev).unwrap(), model.save(ev));
+    }
+    check(&store, &model, &mut rng, &keys, &evs, 600);
+
+    // Delete a fifth, including some ids that are already gone.
+    let doomed: Vec<EventId> = evs.choose_multiple(&mut rng, 300).map(|e| e.id).collect();
+    let present = doomed
+        .iter()
+        .filter(|id| model.events.iter().any(|e| e.id == **id))
+        .count();
+    assert_eq!(store.delete(&doomed).unwrap(), present);
+    model.events.retain(|e| !doomed.contains(&e.id));
+    check(&store, &model, &mut rng, &keys, &evs, 600);
+
+    // The retention page agrees with a kind + until query.
+    for _ in 0..50 {
+        let kind = Kind::from(*KINDS.choose(&mut rng).unwrap());
+        let until = Timestamp::from(BASE + rng.gen_range(0..300));
+        let page = store.kind_page(kind, until, 25).unwrap();
+        let mut want: Vec<&Event> = model
+            .events
+            .iter()
+            .filter(|e| e.kind == kind && e.created_at <= until)
+            .collect();
+        want.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        let want: Vec<(EventId, PublicKey, Timestamp)> = want
+            .iter()
+            .take(25)
+            .map(|e| (e.id, e.pubkey, e.created_at))
+            .collect();
+        let got: Vec<(EventId, PublicKey, Timestamp)> = page
+            .iter()
+            .map(|s| (s.id, s.pubkey, s.created_at))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    // Everything survives a close and reopen.
+    store.close();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    check(&store, &model, &mut rng, &keys, &evs, 200);
+}
+
+#[test]
+fn compacted_copy_holds_the_same_events() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let keys: Vec<Keys> = (0..4).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("live"), 1 << 30).unwrap();
+    let evs: Vec<Event> = (0..400)
+        .map(|_| random_event(&mut rng, &keys, &[]))
+        .collect();
+    store.save_many(&evs).unwrap();
+    let ids: Vec<EventId> = evs.iter().take(200).map(|e| e.id).collect();
+    store.delete(&ids).unwrap();
+    assert!(store.used_bytes().unwrap() <= store.file_bytes().unwrap());
+
+    let copy_dir = dir.path().join("copy");
+    store.copy_compact_to(&copy_dir).unwrap();
+    let all = Filter::new();
+    let live: Vec<EventId> = store
+        .query(&all, usize::MAX, |_| true)
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    let copy = Store::open(&copy_dir, 1 << 30).unwrap();
+    let copied: Vec<EventId> = copy
+        .query(&all, usize::MAX, |_| true)
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(live, copied);
+    assert!(!live.is_empty());
+}
+
+#[test]
+fn refuses_another_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    Store::open(dir.path(), 1 << 20).unwrap().close();
+    {
+        let env = unsafe {
+            heed::EnvOpenOptions::new()
+                .max_dbs(8)
+                .open(dir.path())
+                .unwrap()
+        };
+        let mut w = env.write_txn().unwrap();
+        let meta: heed::Database<heed::types::Bytes, heed::types::Bytes> =
+            env.open_database(&w, Some("meta")).unwrap().unwrap();
+        meta.put(&mut w, b"schema", &99u32.to_be_bytes()).unwrap();
+        w.commit().unwrap();
+        env.prepare_for_closing().wait();
+    }
+    assert!(matches!(
+        Store::open(dir.path(), 1 << 20),
+        Err(torii_store::Error::Schema(99))
+    ));
+}

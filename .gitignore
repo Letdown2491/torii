@@ -8,3 +8,6 @@
 
 # soak-watch output
 soak-*.csv
+
+# Rust build output
+/target/

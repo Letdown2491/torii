@@ -1,0 +1,17 @@
+[package]
+name = "torii-store"
+description = "torii's event store: LMDB through heed, with its own indexes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+heed.workspace = true
+nostr.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+heed.workspace = true
+rand.workspace = true
+tempfile.workspace = true
