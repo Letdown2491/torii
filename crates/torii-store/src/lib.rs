@@ -94,12 +94,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, PartialEq)]
 pub enum Saved {
     /// Stored. `replaced` holds the older versions of a replaceable or
-    /// addressable event that it removed.
-    Stored { replaced: Vec<Event> },
+    /// addressable event that it removed; `deleted` counts the events a
+    /// NIP-09 deletion removed.
+    Stored {
+        replaced: Vec<Event>,
+        deleted: usize,
+    },
     /// Already stored.
     Duplicate,
     /// A newer version of this replaceable or addressable event is stored.
     Superseded,
+    /// Its author deleted it (NIP-09): a stored deletion names it.
+    Deleted,
 }
 
 /// An event as the kind index sees it, without reading the body.
@@ -212,8 +218,9 @@ impl Inner {
     }
 
     /// Save one event, replacing older versions of a replaceable or
-    /// addressable one. Callers decide what may be stored: ephemeral kinds and
-    /// deletion requests are the relay's business.
+    /// addressable one, and applying NIP-09: a deletion removes what it names
+    /// in the same transaction, and an event its author deleted is refused.
+    /// Callers decide what else may be stored (ephemeral kinds, scoping).
     fn save(&self, ev: &Event) -> Result<Saved> {
         let mut w = self.env.write_txn()?;
         let saved = self.save_in(&mut w, ev)?;
@@ -236,6 +243,20 @@ impl Inner {
         let id = ev.id.as_bytes();
         if self.events.get(w, id)?.is_some() {
             return Ok(Saved::Duplicate);
+        }
+        // NIP-09 in the same transaction as the save, so a deletion can't
+        // land between the check and the write, and a deletion's targets
+        // can't go without its tombstone staying.
+        if ev.kind == Kind::EventDeletion {
+            let deleted = self.apply_deletion(w, ev)?;
+            self.put(w, ev)?;
+            return Ok(Saved::Stored {
+                replaced: Vec::new(),
+                deleted,
+            });
+        }
+        if self.tombstoned(w, ev)? {
+            return Ok(Saved::Deleted);
         }
         let mut replaced = Vec::new();
         if ev.kind.is_replaceable() || ev.kind.is_addressable() {
@@ -265,11 +286,135 @@ impl Inner {
                 self.remove_in(w, old)?;
             }
         }
-        self.events.put(w, id, ev.as_json().as_bytes())?;
+        self.put(w, ev)?;
+        Ok(Saved::Stored {
+            replaced,
+            deleted: 0,
+        })
+    }
+
+    fn put(&self, w: &mut RwTxn, ev: &Event) -> Result<()> {
+        self.events
+            .put(w, ev.id.as_bytes(), ev.as_json().as_bytes())?;
         for (ix, key, val) in entries(ev) {
             self.db(ix).put(w, &key, &val)?;
         }
-        Ok(Saved::Stored { replaced })
+        Ok(())
+    }
+
+    /// The deletions (kind 5) whose `letter` tag is `value`, as stored.
+    fn deletions_tagging(&self, txn: &RoTxn, letter: char, value: &str) -> Result<Vec<Event>> {
+        let Ok(letter) = SingleLetterTag::from_char(letter) else {
+            return Ok(Vec::new());
+        };
+        let prefix = tag_key(letter, value);
+        let del = Kind::EventDeletion.as_u16().to_be_bytes();
+        let mut ids = Vec::new();
+        for item in self.tags.prefix_iter(txn, &prefix)? {
+            let (key, kind) = item?;
+            if kind == del {
+                ids.push(tail_id(key));
+            }
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(ev) = self.get_in(txn, &id)? {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    /// NIP-09: has the author deleted `ev`, by id, or by address at or
+    /// after its time?
+    fn tombstoned(&self, txn: &RoTxn, ev: &Event) -> Result<bool> {
+        let mine = |d: &Event| d.pubkey == ev.pubkey && d.kind == Kind::EventDeletion;
+        if self
+            .deletions_tagging(txn, 'e', &ev.id.to_hex())?
+            .iter()
+            .any(mine)
+        {
+            return Ok(true);
+        }
+        if !(ev.kind.is_replaceable() || ev.kind.is_addressable()) {
+            return Ok(false);
+        }
+        let base = format!("{}:{}", ev.kind.as_u16(), ev.pubkey.to_hex());
+        let mut coords = vec![format!("{base}:{}", d_tag(ev))];
+        if ev.kind.is_replaceable() {
+            // A replaceable event's address has no d; clients write it with
+            // or without the trailing colon.
+            coords.push(base);
+        }
+        for coord in coords {
+            if self
+                .deletions_tagging(txn, 'a', &coord)?
+                .iter()
+                .any(|d| mine(d) && d.created_at >= ev.created_at)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// NIP-09: remove the author's own events that `del` names, by id (any
+    /// kind but a deletion) or by address (versions up to its time). Returns
+    /// how many it removed.
+    fn apply_deletion(&self, w: &mut RwTxn, del: &Event) -> Result<usize> {
+        let mut doomed: Vec<Event> = Vec::new();
+        for tag in del.tags.iter() {
+            let Some(value) = tag.content() else { continue };
+            match tag.kind() {
+                "e" => {
+                    if let Some(raw) = unhex32(value)
+                        && let Some(target) = self.get_in(w, &raw)?
+                        && target.pubkey == del.pubkey
+                        && target.kind != Kind::EventDeletion
+                    {
+                        doomed.push(target);
+                    }
+                }
+                "a" => {
+                    let mut parts = value.splitn(3, ':');
+                    let (Some(k), Some(p), d) = (parts.next(), parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let (Ok(k), Ok(p)) = (k.parse::<u16>(), PublicKey::from_hex(p)) else {
+                        continue;
+                    };
+                    let kind = Kind::from(k);
+                    if p != del.pubkey || !(kind.is_replaceable() || kind.is_addressable()) {
+                        continue;
+                    }
+                    let d = d.unwrap_or("");
+                    let mut prefix = p.to_bytes().to_vec();
+                    prefix.extend_from_slice(&k.to_be_bytes());
+                    let mut ids = Vec::new();
+                    for item in self.author_kinds.prefix_iter(w, &prefix)? {
+                        ids.push(tail_id(item?.0));
+                    }
+                    for id in ids {
+                        if let Some(old) = self.get_in(w, &id)?
+                            && old.created_at <= del.created_at
+                            && (kind.is_replaceable() || d_tag(&old) == d)
+                        {
+                            doomed.push(old);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        let mut gone = HashSet::new();
+        for ev in doomed {
+            if gone.insert(ev.id) {
+                self.remove_in(w, &ev)?;
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// Delete events by id in one transaction. Missing ids are skipped.
@@ -683,8 +828,9 @@ impl Store {
     }
 
     /// Save one event, replacing older versions of a replaceable or
-    /// addressable one. Callers decide what may be stored: ephemeral kinds and
-    /// deletion requests are the relay's business.
+    /// addressable one, and applying NIP-09: a deletion removes what it names
+    /// in the same transaction, and an event its author deleted is refused.
+    /// Callers decide what else may be stored (ephemeral kinds, scoping).
     ///
     /// Saves from many threads share commits (group commit). Each queues its
     /// event; one at a time leads, saving everything queued in one

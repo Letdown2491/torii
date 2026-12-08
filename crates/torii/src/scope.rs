@@ -4,7 +4,7 @@
 //! so an unscoped read from a connection is a compile error: REQ, live
 //! delivery, COUNT and negentropy all go through `entitled`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -114,20 +114,6 @@ pub enum Saved {
 }
 
 pub type Result<T> = std::result::Result<T, torii_store::Error>;
-
-/// The value of the first tag named `name`.
-fn tag_value<'a>(ev: &'a Event, name: &str) -> Option<&'a str> {
-    ev.tags
-        .iter()
-        .find(|t| t.kind() == name)
-        .and_then(|t| t.content())
-}
-
-fn tag_filter(mut f: Filter, letter: char, value: String) -> Filter {
-    let letter = SingleLetterTag::from_char(letter).expect("a letter");
-    f.generic_tags.insert(letter, BTreeSet::from([value]));
-    f
-}
 
 /// A note or comment whose e-tags name one of `me`'s notes or comments.
 fn replies_to_own_note(
@@ -1091,16 +1077,6 @@ impl View {
     }
 
     fn store_event(&self, ev: &Event) -> Result<Saved> {
-        if self.deleted(ev)? {
-            return Ok(Saved::Rejected("blocked: deleted by its author".into()));
-        }
-        if ev.kind == Kind::EventDeletion {
-            self.apply_deletion(ev)?;
-        }
-        self.save_checked(ev)
-    }
-
-    fn save_checked(&self, ev: &Event) -> Result<Saved> {
         Ok(match self.store.save(ev)? {
             torii_store::Saved::Stored { .. } => {
                 self.note_follows(ev);
@@ -1110,96 +1086,18 @@ impl View {
             torii_store::Saved::Superseded => {
                 Saved::Duplicate("duplicate: a newer version is stored")
             }
+            torii_store::Saved::Deleted => Saved::Rejected("blocked: deleted by its author".into()),
         })
     }
 
-    /// NIP-09: has the author asked to delete this event (by id, or by
-    /// address at or after its time)?
-    fn deleted(&self, ev: &Event) -> Result<bool> {
-        if ev.kind == Kind::EventDeletion {
-            return Ok(false);
-        }
-        let mine = Filter::new().author(ev.pubkey).kind(Kind::EventDeletion);
-        if self
-            .store
-            .count(&tag_filter(mine.clone(), 'e', ev.id.to_hex()), |_, _| true)?
-            > 0
-        {
-            return Ok(true);
-        }
-        if ev.kind.is_replaceable() || ev.kind.is_addressable() {
-            let coord = format!(
-                "{}:{}:{}",
-                ev.kind.as_u16(),
-                ev.pubkey.to_hex(),
-                tag_value(ev, "d").unwrap_or("")
-            );
-            let f = tag_filter(mine, 'a', coord).since(ev.created_at);
-            return Ok(self.store.count(&f, |_, _| true)? > 0);
-        }
-        Ok(false)
-    }
-
-    /// NIP-09: remove the author's own events named by `e` and `a` tags.
-    /// Returns how many e-tagged events it removed.
-    fn apply_deletion(&self, del: &Event) -> Result<usize> {
-        let mut doomed = Vec::new();
-        let mut by_id = 0;
-        for tag in del.tags.iter() {
-            let Some(value) = tag.content() else { continue };
-            match tag.kind() {
-                "e" => {
-                    if let Ok(id) = EventId::from_hex(value)
-                        && let Some(target) = self.store.get(&id)?
-                        && target.pubkey == del.pubkey
-                        && target.kind != Kind::EventDeletion
-                    {
-                        doomed.push(id);
-                        by_id += 1;
-                    }
-                }
-                "a" => {
-                    let mut parts = value.splitn(3, ':');
-                    let (Some(k), Some(p), d) =
-                        (parts.next(), parts.next(), parts.next().unwrap_or(""))
-                    else {
-                        continue;
-                    };
-                    let (Ok(k), Ok(p)) = (k.parse::<u16>(), PublicKey::from_hex(p)) else {
-                        continue;
-                    };
-                    if p != del.pubkey {
-                        continue;
-                    }
-                    let f = tag_filter(
-                        Filter::new().author(p).kind(Kind::from(k)),
-                        'd',
-                        d.to_string(),
-                    )
-                    .until(del.created_at);
-                    doomed.extend(
-                        self.store
-                            .query(&f, usize::MAX, |_, _| true)?
-                            .iter()
-                            .map(|e| e.id),
-                    );
-                }
-                _ => {}
-            }
-        }
-        if !doomed.is_empty() {
-            self.store.delete(&doomed)?;
-        }
-        Ok(by_id)
-    }
-
     /// A member's own NIP-09 deletion from the dashboard: keep the tombstone
-    /// and remove what it names that the member wrote. Returns how many
-    /// e-tagged events went.
+    /// and remove what it names that the member wrote (the store does both in
+    /// one write). Returns how many events went.
     pub fn delete_own(&self, del: &Event) -> Result<usize> {
-        let n = self.apply_deletion(del)?;
-        self.save_checked(del)?;
-        Ok(n)
+        Ok(match self.store.save(del)? {
+            torii_store::Saved::Stored { deleted, .. } => deleted,
+            _ => 0,
+        })
     }
 
     /// A member's own replaceable list (kind:3, 10002, 10050) signed in the

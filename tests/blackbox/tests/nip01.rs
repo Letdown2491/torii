@@ -77,6 +77,29 @@ async fn deleted_events_stay_deleted() {
     assert!(got.is_empty(), "the deleted note came back");
 }
 
+/// NIP-09 by address works for replaceable kinds too, whose address has no
+/// d tag: the stored version goes, and an older copy can't come back.
+#[tokio::test]
+async fn a_replaceable_event_can_be_deleted_by_address() {
+    let (t, a) = one_member().await;
+    let mut c = t.authed(&a).await;
+    let older = event_at(&a, 10002, "", &[&["r", "wss://one.example"]], now() - 100);
+    let list = event_at(&a, 10002, "", &[&["r", "wss://two.example"]], now() - 10);
+    c.publish_ok(&list).await;
+    let coord = format!("10002:{}:", pk(&a));
+    c.publish_ok(&event(&a, 5, "", &[&["a", &coord]])).await;
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [10002]})).await;
+    assert!(got.is_empty(), "the deleted relay list is still served");
+    let _ = c.publish(&older).await.unwrap();
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [10002]})).await;
+    assert!(got.is_empty(), "an older relay list came back after the deletion");
+    // A newer version, signed after the deletion, is a fresh start.
+    let fresh = event_at(&a, 10002, "", &[&["r", "wss://three.example"]], now() + 1);
+    c.publish_ok(&fresh).await;
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [10002]})).await;
+    assert!(has_id(&got, &fresh.id.to_hex()), "a list newer than the deletion was refused");
+}
+
 #[tokio::test]
 async fn nobody_else_can_delete_an_event() {
     let a = Keys::generate();

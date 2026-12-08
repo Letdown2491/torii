@@ -32,6 +32,46 @@ impl Model {
                 .unwrap_or("")
                 .to_string()
         };
+        let values = |e: &Event, letter: &str| -> Vec<String> {
+            e.tags
+                .iter()
+                .filter(|t| t.kind() == letter)
+                .filter_map(|t| t.content().map(str::to_string))
+                .collect()
+        };
+        // NIP-09, as a deletion's author would expect it.
+        let names_by_address = |del: &Event, e: &Event| {
+            (e.kind.is_replaceable() || e.kind.is_addressable())
+                && e.pubkey == del.pubkey
+                && e.created_at <= del.created_at
+                && values(del, "a").iter().any(|a| {
+                    let base = format!("{}:{}", e.kind.as_u16(), e.pubkey.to_hex());
+                    *a == format!("{base}:{}", d(e)) || (e.kind.is_replaceable() && *a == base)
+                })
+        };
+        if ev.kind == Kind::EventDeletion {
+            let ids = values(ev, "e");
+            let before = self.events.len();
+            self.events.retain(|e| {
+                !(e.pubkey == ev.pubkey
+                    && e.kind != Kind::EventDeletion
+                    && (ids.contains(&e.id.to_hex()) || names_by_address(ev, e)))
+            });
+            let deleted = before - self.events.len();
+            self.events.push(ev.clone());
+            return Saved::Stored {
+                replaced: Vec::new(),
+                deleted,
+            };
+        }
+        let deleted = self.events.iter().any(|del| {
+            del.kind == Kind::EventDeletion
+                && del.pubkey == ev.pubkey
+                && (values(del, "e").contains(&ev.id.to_hex()) || names_by_address(del, ev))
+        });
+        if deleted {
+            return Saved::Deleted;
+        }
         let mut replaced = Vec::new();
         if ev.kind.is_replaceable() || ev.kind.is_addressable() {
             let same = |o: &Event| {
@@ -49,7 +89,10 @@ impl Model {
         }
         self.events.push(ev.clone());
         replaced.sort_by_key(|e| e.id);
-        Saved::Stored { replaced }
+        Saved::Stored {
+            replaced,
+            deleted: 0,
+        }
     }
 
     fn query(&self, f: &Filter, limit: usize, keep: impl Fn(&Event) -> bool) -> Vec<EventId> {
@@ -78,6 +121,32 @@ fn random_event(rng: &mut StdRng, keys: &[Keys], ids: &[EventId]) -> Event {
         30023 => tags.push(Tag::identifier(
             ["x", "y", ""].choose(rng).unwrap().to_string(),
         )),
+        5 => {
+            for _ in 0..rng.random_range(0..3) {
+                if let Some(id) = ids.choose(rng) {
+                    tags.push(Tag::event(*id));
+                }
+            }
+            if rng.random_bool(0.5) {
+                // By address: mostly the author's own, in every form.
+                let who = if rng.random_bool(0.8) {
+                    author.public_key()
+                } else {
+                    pk(rng)
+                };
+                let coord = match rng.random_range(0..4) {
+                    0 => format!(
+                        "30023:{}:{}",
+                        who.to_hex(),
+                        ["x", "y", ""].choose(rng).unwrap()
+                    ),
+                    1 => format!("10002:{}:", who.to_hex()),
+                    2 => format!("0:{}", who.to_hex()),
+                    _ => format!("3:{}:", who.to_hex()),
+                };
+                tags.push(Tag::parse(["a", coord.as_str()]).unwrap());
+            }
+        }
         _ => {
             if rng.random_bool(0.5) {
                 tags.push(Tag::public_key(pk(rng)));
@@ -226,16 +295,25 @@ fn matches_the_model() {
     let mut model = Model::default();
 
     let mut evs: Vec<Event> = Vec::new();
+    let (mut refused, mut removed) = (0, 0);
     for _ in 0..1500 {
         let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
         let ev = random_event(&mut rng, &keys, &ids);
         let mut got = store.save(&ev).unwrap();
-        if let Saved::Stored { replaced } = &mut got {
+        if let Saved::Stored { replaced, deleted } = &mut got {
             replaced.sort_by_key(|e| e.id);
+            removed += *deleted;
+        }
+        if got == Saved::Deleted {
+            refused += 1;
         }
         assert_eq!(got, model.save(&ev));
         evs.push(ev);
     }
+    assert!(
+        refused > 0 && removed > 0,
+        "no deletion was tested ({refused} refused, {removed} removed)"
+    );
     // Re-saving is a duplicate (or superseded, if it was replaced since).
     for ev in evs.sample(&mut rng, 50) {
         assert_eq!(store.save(ev).unwrap(), model.save(ev));
@@ -466,12 +544,12 @@ fn concurrent_saves_share_commits_and_each_get_their_own_answer() {
                 for i in 0..evs.len() {
                     let ev = &evs[(i + t * 50) % evs.len()];
                     match store.save(ev).unwrap() {
-                        Saved::Stored { replaced } => {
+                        Saved::Stored { replaced, .. } => {
                             assert!(replaced.is_empty());
                             stored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         Saved::Duplicate => {}
-                        Saved::Superseded => panic!("a note can't be superseded"),
+                        Saved::Superseded | Saved::Deleted => panic!("a note can't be superseded"),
                     }
                 }
             });
