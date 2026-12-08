@@ -3,87 +3,99 @@
 //
 // After Satori for Android's social graph: you in the middle, your 15
 // best-connected follows on an inner ring, and the 64 accounts most of your
-// follows follow on an outer one, each placed near a follow who links to them.
-// A small force simulation then lets the picture settle. Placement is seeded
-// from each key, so the map comes out the same each time you open it.
+// follows follow on an outer one. The rings are ellipses shaped to the box,
+// so the map uses its width. Follows who share many accounts sit side by
+// side, and each outer account sits near the follows who link to it. The
+// layout is computed, not simulated, so it is the same each time, and nodes
+// glide between layouts: out from you on load, and inwards when you follow.
 (function(){
 'use strict';
-const RING_R=[0,200,400], MAX_SPEED=25;
+const R1=200, R2=400, PAD=30;
 const reduced=()=>window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-let G=null;            // {nodes, links, follows, extended}
+let G=null;            // {nodes, links, follows, extended, byPk}
 let sel=-1, hover=-1;  // node indexes
-let view={x:0,y:0,k:1}, fitted=false;
-let ticks=0, raf=0, heat=1; // heat scales the forces and cools each frame, so the map comes to rest
+let view={x:0,y:0,k:1}, fitted=false, ex=1.6;
+let tween=null, raf=0;
 let listMode=false;
 
 const cv=$('gcanvas'), ctx=cv.getContext('2d');
 
-// ---- data ----
+// ---- layout ----
 function seed(pk){ return parseInt(pk.slice(0,8),16)/0xffffffff; }
 function radius(n){
   const base=[24,12,7][n.ring], max=[24,22,16][n.ring], scale=n.ring===1?2.5:2;
   return Math.min(base+Math.log2(n.score+1)*scale,max);
 }
-function place(g){
-  const byPk=new Map(g.nodes.map((n,i)=>[n.pubkey,i]));
-  const inner=g.nodes.filter(n=>n.ring===1);
-  inner.forEach((n,i)=>{ const a=2*Math.PI*i/inner.length-Math.PI/2; n.x=RING_R[1]*Math.cos(a); n.y=RING_R[1]*Math.sin(a); });
-  for(const n of g.nodes){
-    n.vx=n.vy=0; n.r=radius(n);
-    if(n.ring===0){ n.x=n.y=0; continue; }
-    if(n.ring!==2) continue;
-    // Next to the best-connected follow on the map who follows them.
-    const p=n.via.map(v=>g.nodes[byPk.get(v.pubkey)]).find(m=>m&&m.ring===1);
-    const a=(p?Math.atan2(p.y,p.x):seed(n.pubkey)*2*Math.PI)+(seed(n.pubkey.slice(8))-.5)*.8;
-    n.x=RING_R[2]*Math.cos(a); n.y=RING_R[2]*Math.sin(a);
-  }
-  g.byPk=byPk;
+function aspect(){
+  const r=cv.getBoundingClientRect();
+  // Wide boxes stretch the rings sideways, tall ones (phones) upwards.
+  return r.width&&r.height?Math.min(Math.max(r.width/r.height,.62),2.6):1.6;
 }
-// One step of Satori's simulation, plus a gentle pull toward each ring's
-// radius so the rings stay readable and a new follow glides inwards.
-function step(){
-  const ns=G.nodes, n=ns.length;
-  const fx=new Float32Array(n), fy=new Float32Array(n);
-  for(let i=0;i<n;i++) for(let j=i+1;j<n;j++){
-    let dx=ns[i].x-ns[j].x, dy=ns[i].y-ns[j].y, d2=dx*dx+dy*dy;
-    if(d2<1){ dx=seed(ns[i].pubkey)-.5; dy=seed(ns[j].pubkey)-.5; d2=dx*dx+dy*dy||1; }
-    // A floor under the distance, so two nodes that start almost on top of
-    // each other part instead of flinging each other off the map.
-    const d=Math.sqrt(d2), f=8000*((ns[i].r+ns[j].r)/20)/Math.max(d2,400);
-    fx[i]+=f*dx/d; fy[i]+=f*dy/d; fx[j]-=f*dx/d; fy[j]-=f*dy/d;
+// Each node's target position (tx, ty) on its ring.
+// The rings' stretch: sideways when ex > 1, upwards when it is below.
+const sx=()=>Math.max(ex,1), sy=()=>Math.max(1/ex,1);
+function layout(){
+  const ns=G.nodes, inner=[], outer=[];
+  ns.forEach((n,i)=>{ n.r=radius(n); if(n.ring===1) inner.push(i); else if(n.ring===2) outer.push(i); });
+  ns[0].tx=ns[0].ty=0;
+  // Who on the inner ring links to each outer node.
+  const kids=new Map(inner.map(i=>[i,new Set()]));
+  for(const [a,b] of G.links) if(kids.has(a)&&ns[b].ring===2) kids.get(a).add(b);
+  // Order the inner ring so follows who share accounts sit side by side:
+  // start from the best connected and keep taking the most similar left.
+  const sim=(a,b)=>{ const A=kids.get(a),B=kids.get(b); let s=0; for(const x of A) if(B.has(x)) s++; return s/((A.size+B.size-s)||1); };
+  const order=[], left=new Set(inner);
+  let cur=inner.slice().sort((a,b)=>ns[b].score-ns[a].score)[0];
+  while(cur!==undefined){
+    order.push(cur); left.delete(cur);
+    let best, bs=-1;
+    for(const c of left){ const s=sim(cur,c)+ns[c].score*1e-4; if(s>bs){ bs=s; best=c; } }
+    cur=best;
   }
-  for(const [a,b] of G.links){
-    const A=ns[a], B=ns[b], dx=B.x-A.x, dy=B.y-A.y, d=Math.sqrt(dx*dx+dy*dy);
-    if(d<.01) continue;
-    const f=.005*(d-120);
-    fx[a]+=f*dx/d; fy[a]+=f*dy/d; fx[b]-=f*dx/d; fy[b]-=f*dy/d;
+  const ang=new Map();
+  order.forEach((i,k)=>{
+    const a=-Math.PI/2+2*Math.PI*k/order.length; ang.set(i,a);
+    ns[i].tx=R1*sx()*Math.cos(a); ns[i].ty=R1*sy()*Math.sin(a);
+  });
+  // Outer nodes: the mean direction of their inner links, then spaced evenly
+  // around the ring in that order.
+  const pref=outer.map(i=>{
+    let x=0,y=0;
+    for(const [a,b] of G.links) if(b===i&&ang.has(a)){ x+=Math.cos(ang.get(a)); y+=Math.sin(ang.get(a)); }
+    const a=(x||y)?Math.atan2(y,x):seed(ns[i].pubkey)*2*Math.PI;
+    return [i,a];
+  }).sort((p,q)=>p[1]-q[1]);
+  const m=pref.length;
+  if(m){
+    // Rotate the even slots to sit as close as they can to the preferences.
+    let px=0,py=0;
+    pref.forEach(([,a],k)=>{ const d=a-2*Math.PI*k/m; px+=Math.cos(d); py+=Math.sin(d); });
+    const base=Math.atan2(py,px);
+    pref.forEach(([i],k)=>{
+      const a=base+2*Math.PI*k/m, r=R2+(m>40?(k%2?16:-16):0);
+      ns[i].tx=r*sx()*Math.cos(a); ns[i].ty=r*sy()*Math.sin(a);
+    });
   }
-  let vmax=0;
-  heat=Math.max(heat*.985,.002);
-  for(let i=0;i<n;i++){
-    const m=ns[i];
-    fx[i]*=heat; fy[i]*=heat;
-    if(m.ring===0){ m.x=m.y=m.vx=m.vy=0; continue; }
-    const d=Math.hypot(m.x,m.y)||1, pull=heat*.02*(RING_R[m.ring]-d);
-    fx[i]+=pull*m.x/d-heat*.01*m.x; fy[i]+=pull*m.y/d-heat*.01*m.y;
-    m.vx=(m.vx+fx[i])*.88; m.vy=(m.vy+fy[i])*.88;
-    const sp=Math.hypot(m.vx,m.vy); if(sp>MAX_SPEED){ m.vx*=MAX_SPEED/sp; m.vy*=MAX_SPEED/sp; }
-    m.x+=m.vx; m.y+=m.vy;
-    vmax=Math.max(vmax,Math.hypot(m.vx,m.vy));
-  }
-  return vmax;
 }
-function run(n,h){
-  ticks=Math.max(ticks,n); heat=Math.max(heat,h);
-  if(reduced()){ while(ticks-->0) if(step()<.05) break; ticks=0; draw(); return; }
+// Glide every node from where it is to its target.
+function animate(ms){
+  for(const n of G.nodes){ n.fx=n.x; n.fy=n.y; }
+  if(reduced()||!ms){ for(const n of G.nodes){ n.x=n.tx; n.y=n.ty; } tween=null; draw(); return; }
+  tween={t0:performance.now(),ms};
   if(!raf) raf=requestAnimationFrame(frame);
 }
-function frame(){
+const ease=t=>1-Math.pow(1-t,3);
+function frame(now){
   raf=0;
-  if(!G||$('wtab-map').hidden) { ticks=0; return; }
-  const v=step(); ticks--;
+  if(!G||!tween) return;
+  const t=Math.min((now-tween.t0)/tween.ms,1);
+  for(const n of G.nodes){
+    // A small stagger by ring, so the map opens outwards.
+    const lag=n.ring*.12, u=ease(Math.min(Math.max((t-lag)/(1-lag),0),1));
+    n.x=n.fx+(n.tx-n.fx)*u; n.y=n.fy+(n.ty-n.fy)*u;
+  }
   draw();
-  if(ticks>0&&v>=.05) raf=requestAnimationFrame(frame); else ticks=0;
+  if(t<1) raf=requestAnimationFrame(frame); else tween=null;
 }
 
 // ---- drawing ----
@@ -95,70 +107,93 @@ function size(){
 }
 function fit(){
   const {w,h}=size(); if(!w||!h) return;
-  view={x:0,y:0,k:Math.min(w,h)/2/(RING_R[2]+40)};
+  // Room for the controls above and the legend below.
+  const top=44, bottom=40;
+  view={x:0,y:(top-bottom)/2,k:Math.min((w/2-PAD)/(R2*sx()+16),(h-top-bottom)/2/(R2*sy()+16))};
   fitted=true;
 }
-function toScreen(n,s){ return [s.w/2+view.x+n.x*view.k, s.h/2+view.y+n.y*view.k]; }
-function linked(i){ const out=new Set([i]); for(const [a,b] of G.links){ if(a===i) out.add(b); if(b===i) out.add(a); } return out; }
+function scr(x,y,s){ return [s.w/2+view.x+x*view.k, s.h/2+view.y+y*view.k]; }
+function neighbours(i){ const out=new Set([i]); for(const [a,b] of G.links){ if(a===i) out.add(b); if(b===i) out.add(a); } return out; }
+function hue(pk){ return parseInt(pk.slice(0,6),16)%360; }
+function isDark(){ const c=css('--bg'); const v=parseInt(c.slice(1,3),16); return !(v>128); }
 function draw(){
   if(!G) return;
   const s=size(); if(!s.w) return;
   if(!fitted) fit();
+  const dark=isDark();
+  const line=css('--line'), dim=css('--dim'), shu=css('--shu'), ink=css('--ink'), ink2=css('--ink-2'), panel=css('--panel');
   ctx.setTransform(s.dpr,0,0,s.dpr,0,0);
   ctx.clearRect(0,0,s.w,s.h);
-  const line=css('--line'), shu=css('--shu'), ink=css('--ink'), bg=css('--panel');
-  const focus=sel>=0?linked(sel):null;
-  ctx.lineWidth=1;
-  for(const [a,b] of G.links){
-    const on=focus&&(a===sel||b===sel);
-    ctx.globalAlpha=focus?(on?.9:.12):.55;
-    ctx.strokeStyle=on?shu:line;
-    const [x1,y1]=toScreen(G.nodes[a],s), [x2,y2]=toScreen(G.nodes[b],s);
-    ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
-  }
-  G.nodes.forEach((n,i)=>{
-    const [x,y]=toScreen(n,s), r=Math.max(n.r*view.k,3);
-    ctx.globalAlpha=focus&&!focus.has(i)?.25:1;
-    ctx.fillStyle=`hsl(${parseInt(n.pubkey.slice(0,6),16)%360} 46% 40%)`;
+  const [cx,cy]=scr(0,0,s), k=view.k;
+  // The ring guides.
+  ctx.save(); ctx.setLineDash([3,6]); ctx.strokeStyle=dim; ctx.globalAlpha=.35; ctx.lineWidth=1;
+  for(const r of [R1,R2]){ ctx.beginPath(); ctx.ellipse(cx,cy,r*sx()*k,r*sy()*k,0,0,2*Math.PI); ctx.stroke(); }
+  ctx.restore();
+  const fi=sel>=0?sel:hover, focus=fi>=0?neighbours(fi):null;
+  // Links: quiet curves that bow towards the middle; the focused ones lit.
+  const drawLink=(a,b,on)=>{
+    const A=G.nodes[a], B=G.nodes[b], [x1,y1]=scr(A.x,A.y,s), [x2,y2]=scr(B.x,B.y,s);
+    ctx.beginPath(); ctx.moveTo(x1,y1);
+    if(A.ring===0) ctx.lineTo(x2,y2);
+    else { const mx=(x1+x2)/2, my=(y1+y2)/2; ctx.quadraticCurveTo(mx+(cx-mx)*.22,my+(cy-my)*.22,x2,y2); }
+    ctx.strokeStyle=on?shu:(A.ring===0?shu:dim); ctx.lineWidth=on?1.6:1;
+    ctx.globalAlpha=on?.85:(focus?.04:(A.ring===0?.3:.13));
+    ctx.stroke();
+  };
+  for(const [a,b] of G.links) if(!(focus&&(a===fi||b===fi))) drawLink(a,b,false);
+  if(focus) for(const [a,b] of G.links) if(a===fi||b===fi) drawLink(a,b,true);
+  ctx.globalAlpha=1;
+  // Nodes, outer ring first so the inner ones sit on top.
+  const idx=G.nodes.map((_,i)=>i).sort((a,b)=>G.nodes[b].ring-G.nodes[a].ring);
+  for(const i of idx){
+    const n=G.nodes[i], [x,y]=scr(n.x,n.y,s), r=Math.max(n.r*k,3);
+    ctx.globalAlpha=focus&&!focus.has(i)?.22:1;
+    if(n.ring===0){ ctx.save(); ctx.shadowColor=shu; ctx.shadowBlur=24; ctx.fillStyle=shu; ctx.beginPath(); ctx.arc(x,y,r+3,0,2*Math.PI); ctx.fill(); ctx.restore(); }
+    ctx.fillStyle=`hsl(${hue(n.pubkey)} ${n.ring===2?36:48}% ${dark?(n.ring===2?34:42):(n.ring===2?56:44)}%)`;
     ctx.beginPath(); ctx.arc(x,y,r,0,2*Math.PI); ctx.fill();
-    if(n.ring===0||i===sel||i===hover){
-      ctx.lineWidth=i===sel?3:2; ctx.strokeStyle=i===sel||n.ring===0?shu:ink;
-      ctx.beginPath(); ctx.arc(x,y,r+(i===sel?3:1.5),0,2*Math.PI); ctx.stroke(); ctx.lineWidth=1;
-    }
+    ctx.lineWidth=i===fi?2.5:1.5; ctx.strokeStyle=i===fi?shu:panel; ctx.stroke();
     if(r>=9){
-      ctx.fillStyle='#fff'; ctx.font=`600 ${Math.round(Math.min(r*.8,16))}px system-ui,sans-serif`;
+      ctx.fillStyle='#fff'; ctx.font=`600 ${Math.round(Math.min(r*.78,16))}px system-ui,sans-serif`;
       ctx.textAlign='center'; ctx.textBaseline='middle';
       ctx.fillText(initials(n),x,y+.5);
     }
-  });
-  // The selected and hovered names, on a plate so they read over links.
-  ctx.globalAlpha=1;
-  for(const i of new Set([sel,hover])){
-    if(i<0) continue;
-    const n=G.nodes[i], [x,y]=toScreen(n,s), r=Math.max(n.r*view.k,3), t=label(n);
-    ctx.font='12px system-ui,sans-serif'; ctx.textAlign='center'; ctx.textBaseline='top';
-    const w=ctx.measureText(t).width+12, ty=y+r+7;
-    ctx.fillStyle=bg; ctx.globalAlpha=.92; ctx.fillRect(x-w/2,ty-3,w,19); ctx.globalAlpha=1;
-    ctx.fillStyle=ink; ctx.fillText(t,x,ty);
   }
+  // Names: you and your follows when there's room for them; when someone is
+  // in focus, only they and the people they link to.
+  ctx.font='11.5px system-ui,sans-serif'; ctx.textAlign='center'; ctx.textBaseline='top';
+  // The space each follow gets along the inner ring.
+  const n1=G.nodes.filter(n=>n.ring===1).length, ra=R1*sx()*k, rb=R1*sy()*k;
+  const gap=2*Math.PI*Math.sqrt((ra*ra+rb*rb)/2)/Math.max(n1,1);
+  for(const i of idx.slice().reverse()){
+    const n=G.nodes[i];
+    if(focus?!focus.has(i):(n.ring===2||(n.ring===1&&gap<52))) continue;
+    const [x,y]=scr(n.x,n.y,s), r=Math.max(n.r*k,3), t=label(n), ty=y+r+5;
+    const w=ctx.measureText(t).width+10;
+    ctx.globalAlpha=i===fi?.95:.8; ctx.fillStyle=panel; ctx.fillRect(x-w/2,ty-2,w,17);
+    ctx.globalAlpha=1; ctx.fillStyle=i===fi?ink:ink2;
+    ctx.fillText(t,x,ty);
+  }
+  ctx.globalAlpha=1;
 }
 function initials(n){ return (n.name&&n.name.trim()?n.name.trim():n.pubkey).slice(0,2).toUpperCase(); }
-function label(n){ return n.ring===0?'you':(n.name&&n.name.trim()?n.name.trim():n.npub.slice(0,12)+'…'); }
+function label(n){
+  if(n.ring===0) return 'you';
+  const t=n.name&&n.name.trim()?n.name.trim():n.npub.slice(0,12)+'…';
+  return t.length>18?t.slice(0,17)+'…':t;
+}
 
 // ---- the panel below the map ----
 function panel(){
   const p=$('gpanel');
   if(!G){ p.innerHTML=''; return; }
-  const ring1=G.nodes.filter(n=>n.ring===1).length, ring2=G.nodes.filter(n=>n.ring===2).length;
   if(sel<0){
-    p.innerHTML=`<p class="hint">Select anyone on the map to see how they connect to you.</p>
-      <p class="gstats">You follow <b>${fmt(G.follows)}</b> accounts, and <b>${fmt(G.extended)}</b> more are followed by at least two of them. The map shows your ${ring1} best-connected follows and the ${ring2} accounts most of your follows follow.</p>`;
+    p.innerHTML=`<p class="gstats">You follow <b>${fmt(G.follows)}</b> accounts, and <b>${fmt(G.extended)}</b> more are followed by at least two of them. Select anyone on the map to see how they connect to you.</p>`;
     return;
   }
   const n=G.nodes[sel];
   const where=n.ring===0?`This is you. You follow ${fmt(G.follows)} accounts.`
     :n.ring===1?`You follow them.${n.score?` So do ${fmt(n.score)} of your other follows:`:''}`
-    :`Extended circle: followed by ${fmt(n.score)} of your follows:`;
+    :`In your extended circle: followed by ${fmt(n.score)} of your follows:`;
   const chips=n.via.map(v=>{
     const i=G.byPk.get(v.pubkey);
     return i!==undefined?`<button class="gchip" data-gsel="${i}">${idAv(v.pubkey,v.name)}${idNm(v.pubkey,v.name)}</button>`
@@ -167,7 +202,7 @@ function panel(){
   p.innerHTML=`<div class="gsel">
       <div class="ghead">${idAv(n.pubkey,n.name).replace('class="iav"','class="iav big"')}
         <div class="gwho"><b>${n.ring===0?'You':idNm(n.pubkey,n.name)}</b>
-          <span class="gnpub" title="${esc(n.npub)}">${esc(n.npub.slice(0,14)+'…'+n.npub.slice(-6))} <button class="btn cp" data-copy="${esc(n.npub)}">copy</button></span></div>
+          <span class="gnpub" title="${esc(n.npub)}"><span class="gnpubt">${esc(n.npub.slice(0,14)+'…'+n.npub.slice(-6))}</span><button class="btn cp" data-copy="${esc(n.npub)}">copy</button></span></div>
         <div class="gacts">${n.ring===2?`<button class="rbtn primary" id="gfollow">Follow</button>`:''}<a class="rbtn" href="nostr:${esc(n.npub)}" title="open this profile in your nostr app">Open in a client</a></div>
       </div>
       <p class="gwhere">${where}</p>
@@ -186,11 +221,11 @@ $('gpanel').addEventListener('click',async e=>{
   if(f&&sel>=0){
     const i=sel;
     if(!await followAccount(G.nodes[i].pubkey,f,'gnote')) return;
-    // Move them in: a link from you, the inner ring's size, and a reheat.
-    const n=G.nodes[i]; n.ring=1; n.r=radius(n);
+    // Move them in: a link from you, then the inner ring makes room.
+    const n=G.nodes[i]; n.ring=1;
     G.links.push([0,i]); G.follows++; G.extended=Math.max(0,G.extended-1);
     window.toriiCircleChanged&&toriiCircleChanged();
-    panel(); run(240,.6);
+    panel(); layout(); animate(1100);
   }
 });
 
@@ -204,14 +239,14 @@ $('glistview').addEventListener('click',e=>{ const g=e.target.closest('[data-gse
 $('glist').onclick=()=>{
   listMode=!listMode;
   $('glist').textContent=listMode?'Map view':'List view';
-  $('gwrap').hidden=listMode; $('glistview').hidden=!listMode;
-  if(listMode) list(); else { fitted=false; draw(); }
+  $('gwrap').classList.toggle('glisting',listMode); $('glistview').hidden=!listMode;
+  if(listMode&&G) list(); else { fitted=false; draw(); }
 };
 
 // ---- pointer: hover, select, drag to pan, wheel and pinch to zoom ----
 function hit(px,py){
   const s=size(); let best=-1, bd=Infinity;
-  G.nodes.forEach((n,i)=>{ const [x,y]=toScreen(n,s), d=Math.hypot(px-x,py-y), r=Math.max(n.r*view.k,3)+6; if(d<r&&d<bd){ best=i; bd=d; } });
+  G.nodes.forEach((n,i)=>{ const [x,y]=scr(n.x,n.y,s), d=Math.hypot(px-x,py-y), r=Math.max(n.r*view.k,3)+5; if(d<r&&d<bd){ best=i; bd=d; } });
   return best;
 }
 function local(e){ const r=cv.getBoundingClientRect(); return [e.clientX-r.left,e.clientY-r.top]; }
@@ -256,7 +291,12 @@ cv.addEventListener('wheel',e=>{ if(!G) return; e.preventDefault(); const [px,py
 $('gzoomin').onclick=()=>{ const s=size(); zoomAt(s.w/2,s.h/2,1.3); };
 $('gzoomout').onclick=()=>{ const s=size(); zoomAt(s.w/2,s.h/2,1/1.3); };
 $('gzoomfit').onclick=()=>{ fit(); draw(); };
-if(window.ResizeObserver) new ResizeObserver(()=>{ fitted=false; draw(); }).observe(cv);
+// A new box shape reshapes the rings to match.
+if(window.ResizeObserver) new ResizeObserver(()=>{
+  if(!G||listMode) return;
+  const a=aspect(); fitted=false;
+  if(Math.abs(a-ex)>.05){ ex=a; layout(); animate(tween?0:250); } else draw();
+}).observe(cv);
 new MutationObserver(()=>draw()).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
 
 // ---- loading ----
@@ -268,9 +308,11 @@ async function load(){
   catch(e){ $('gstate').textContent='Could not load your circle. Try again in a moment.'; return; }
   if(!g||!g.nodes||g.nodes.length<2){ $('gstate').textContent="Your circle appears here once torii knows who you follow."; return; }
   $('gstate').hidden=true; $('gwrap').classList.remove('gidle');
-  place(g); G=g; panel();
+  g.byPk=new Map(g.nodes.map((n,i)=>[n.pubkey,i]));
+  for(const n of g.nodes){ n.x=n.y=0; }
+  G=g; ex=aspect(); layout(); panel();
   if(listMode) list();
-  heat=1; draw(); run(300,1);
+  animate(1100);
 }
-window.toriiCircle={load};
+window.toriiCircle={load,select};
 })();

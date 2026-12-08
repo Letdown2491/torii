@@ -121,13 +121,14 @@
         <button class="wtab" data-wtab="filtered">Outside Your Circle</button>
       </nav>
       <div class="wtabpane" id="wtab-map">
-        <div class="gbar"><span class="sub">you, your best-connected follows, and the accounts most of them follow</span><button class="btn" id="glist">List view</button></div>
         <div class="gwrap gidle" id="gwrap">
           <canvas id="gcanvas" aria-label="A map of your web of trust. Use List view for the same people as a list."></canvas>
+          <div id="glistview" class="glist" hidden></div>
           <p class="hint gstate" id="gstate">Drawing your circle…</p>
-          <div class="gzoom"><button class="btn" id="gzoomin" aria-label="zoom in">+</button><button class="btn" id="gzoomout" aria-label="zoom out">−</button><button class="btn" id="gzoomfit" aria-label="fit the map">fit</button></div>
+          <button class="btn gctl gview" id="glist">List view</button>
+          <div class="glegend"><span><i class="gdot you"></i>you</span><span><i class="gdot"></i>inner ring: people you follow</span><span><i class="gdot ext"></i>outer ring: your extended circle</span></div>
+          <div class="gzoom"><button class="btn gctl" id="gzoomin" aria-label="zoom in">+</button><button class="btn gctl" id="gzoomout" aria-label="zoom out">−</button><button class="btn gctl" id="gzoomfit" aria-label="fit the map">fit</button></div>
         </div>
-        <div id="glistview" class="glist" hidden></div>
         <div id="gpanel" class="gpanel" aria-live="polite"></div>
       </div>
       <div class="wtabpane" id="wtab-filtered" hidden>
