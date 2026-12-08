@@ -12,7 +12,7 @@ TORII_BIN=/path/to/torii cargo test
 cargo test --test isolation        # one area
 ```
 
-Building torii and the suite both need a C compiler (LMDB, aws-lc and secp256k1), and the dashboard signer's tests need Node 22 or later. On a host without them, `run.sh` builds torii and runs the suite inside the `node` image, which has both, using your own rustup toolchain and cargo cache:
+Building torii and the suite both need a C compiler (LMDB, aws-lc and secp256k1), and the dashboard signer's tests need Node 22 or later. On a host without them, `run.sh` builds torii and runs the suite inside the `node` image, which has both, using your own rustup toolchain and cargo cache. It uses Podman, or Docker when Podman isn't installed (set `TORII_CONTAINER=docker` to choose Docker):
 
 ```sh
 tests/blackbox/run.sh                      # build torii, run everything

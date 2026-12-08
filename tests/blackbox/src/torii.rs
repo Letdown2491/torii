@@ -284,7 +284,9 @@ impl Torii {
         let url = format!("{}/healthz", self.http_url());
         let http = reqwest::Client::new();
         let mine = format!("listening on 127.0.0.1:{}", self.port);
-        let since = |p: &std::path::Path| std::fs::read(p).map(|b| String::from_utf8_lossy(&b[from.min(b.len())..]).to_string()).unwrap_or_default();
+        let since = |p: &std::path::Path| {
+            std::fs::read(p).map(|b| String::from_utf8_lossy(&b[from.min(b.len())..]).to_string()).unwrap_or_default()
+        };
         for _ in 0..200 {
             if let Some(Ok(Some(status))) = self.child.as_mut().map(|c| c.try_wait()) {
                 if since(&self.log_path()).to_ascii_lowercase().contains("address already in use") {

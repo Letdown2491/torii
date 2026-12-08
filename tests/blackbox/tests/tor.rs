@@ -61,10 +61,7 @@ async fn turning_tor_on_closes_direct_connections() {
     let mut c = o.get("/api/config").await.json();
     c["tor"] = json!({"enabled": true, "socks5": socks.addr});
     assert_eq!(o.post("/api/config", &c).await.status, 200);
-    eventually(ROUTE, "the direct feed connection closed", || async {
-        (f_write.open_connections() == 0).then_some(())
-    })
-    .await;
+    eventually(ROUTE, "the direct feed connection closed", || async { (f_write.open_connections() == 0).then_some(()) }).await;
     // Over Tor these loopback relays are refused, so nothing may reconnect.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     assert_eq!(f_write.open_connections(), 0, "torii reconnected directly");

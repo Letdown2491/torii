@@ -158,9 +158,12 @@ async fn a_relay_that_never_finishes_still_yields_the_thread() {
     let torii = Torii::start(cfg).await;
     let id = answer.id.to_hex();
     let mut ca = torii.authed(&w.a).await;
-    ca.query_until(json!({"kinds": [1], "#e": [note.id.to_hex()]}), Duration::from_secs(150), "the reply from a relay that never sends EOSE", |got| {
-        has_id(got, &id)
-    })
+    ca.query_until(
+        json!({"kinds": [1], "#e": [note.id.to_hex()]}),
+        Duration::from_secs(150),
+        "the reply from a relay that never sends EOSE",
+        |got| has_id(got, &id),
+    )
     .await;
 }
 

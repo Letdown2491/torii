@@ -3,6 +3,7 @@ name = "torii-store"
 description = "torii's event store: LMDB through heed, with its own indexes."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

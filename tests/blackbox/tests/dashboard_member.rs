@@ -279,7 +279,8 @@ async fn trust_overrides_change_what_clients_get() {
     let (s_hex, x_hex) = (pk(&s), pk(&x));
     eventually(Duration::from_secs(90), "both strangers held back", || async {
         let tr = d.get("/api/trust").await.json();
-        let held = tr["senders"].as_array()?.iter().filter(|e| e["pubkey"] == s_hex.as_str() || e["pubkey"] == x_hex.as_str()).count();
+        let held =
+            tr["senders"].as_array()?.iter().filter(|e| e["pubkey"] == s_hex.as_str() || e["pubkey"] == x_hex.as_str()).count();
         (held == 2).then_some(())
     })
     .await;

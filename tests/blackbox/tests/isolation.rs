@@ -168,12 +168,13 @@ async fn negentropy_is_scoped() {
     let (_, need) = a.negentropy(json!({"authors": [pk(&w.a)]}), &[]).await.unwrap().expect("A's negentropy");
     assert!(need.contains(&note.id.to_hex()), "A's own note missing from A's negentropy: {need:?}");
 
-    // B reconciling the same filter learns nothing.
+    // B reconciling for A and B learns of B's own note only.
     let mut b = w.t.authed(&w.b).await;
-    match b.negentropy(json!({"authors": [pk(&w.a)]}), &[]).await.unwrap() {
-        Ok((_, need)) => assert!(need.is_empty(), "B's negentropy revealed A's ids: {need:?}"),
-        Err(_) => {} // refusing outright is fine too
-    }
+    let own = event(&w.b, 1, "b's note", &[]);
+    b.publish_ok(&own).await;
+    let (_, need) = b.negentropy(json!({"authors": [pk(&w.a), pk(&w.b)]}), &[]).await.unwrap().expect("B's negentropy");
+    assert!(need.contains(&own.id.to_hex()), "B's own note missing from B's negentropy: {need:?}");
+    assert!(!need.contains(&note.id.to_hex()), "B's negentropy revealed A's note: {need:?}");
 }
 
 /// A NIP-04 DM (kind 4) is readable by its author and its recipient only:

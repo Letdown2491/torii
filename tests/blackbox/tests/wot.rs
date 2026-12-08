@@ -107,8 +107,7 @@ async fn hidden_mentions_fetch_nothing_and_future_events_are_refused() {
         a_read.push(&ev);
     }
     let oid = ours.id.to_hex();
-    ca.query_until(json!({"ids": [oid]}), std::time::Duration::from_secs(60), "F's quoted note", |got| has_id(got, &oid))
-        .await;
+    ca.query_until(json!({"ids": [oid]}), std::time::Duration::from_secs(60), "F's quoted note", |got| has_id(got, &oid)).await;
     let tid = theirs.id.to_hex();
     never(SETTLE, "torii asking for the note S pointed at", || async {
         hint.reqs().iter().any(|f| f.to_string().contains(&tid))

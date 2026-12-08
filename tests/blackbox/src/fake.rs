@@ -258,11 +258,10 @@ where
             ev = feed.recv() => {
                 let Ok(ev) = ev else { continue };
                 for (sub, filters) in &subs {
-                    if filters.iter().any(|f| matches(f, &ev)) {
-                        if tx.send(Message::text(json!(["EVENT", sub, ev]).to_string())).await.is_err() {
+                    if filters.iter().any(|f| matches(f, &ev))
+                        && tx.send(Message::text(json!(["EVENT", sub, ev]).to_string())).await.is_err() {
                             return;
                         }
-                    }
                 }
             }
         }

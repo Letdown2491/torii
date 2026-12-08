@@ -50,10 +50,8 @@ pub fn nip98_header(t: &Torii, keys: &Keys, body: &str) -> String {
 /// Host header, if given). Returns the status and the JSON body; a body that
 /// isn't JSON panics, so a crash can't pass for a refusal.
 pub async fn nip86_raw(t: &Torii, body: &str, auth: Option<&str>, host: Option<&str>) -> (u16, Value) {
-    let mut req = reqwest::Client::new()
-        .post(t.http_url())
-        .header("Content-Type", "application/nostr+json+rpc")
-        .body(body.to_string());
+    let mut req =
+        reqwest::Client::new().post(t.http_url()).header("Content-Type", "application/nostr+json+rpc").body(body.to_string());
     if let Some(a) = auth {
         req = req.header("Authorization", a);
     }
@@ -63,7 +61,8 @@ pub async fn nip86_raw(t: &Torii, body: &str, auth: Option<&str>, host: Option<&
     let resp = req.send().await.expect("nip86 request");
     let status = resp.status().as_u16();
     let text = resp.text().await.expect("nip86 body");
-    let v = serde_json::from_str(&text).unwrap_or_else(|_| panic!("NIP-86 answered {status} with a body that isn't JSON: {text}"));
+    let v =
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("NIP-86 answered {status} with a body that isn't JSON: {text}"));
     (status, v)
 }
 

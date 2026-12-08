@@ -6,8 +6,8 @@
 
 use serde_json::json;
 use std::time::Duration;
-use torii_blackbox::http::{is_error, nip86};
 use torii_blackbox::client::NegReply;
+use torii_blackbox::http::{is_error, nip86};
 use torii_blackbox::*;
 
 /// A negentropy opening message for an empty set.

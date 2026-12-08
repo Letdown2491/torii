@@ -48,8 +48,7 @@ async fn readable_within(c: &mut Client, ids: &[String], wait: Duration, what: &
 /// F's notes on F's relay: a reply, a quote, a repost and a `nostr:` link,
 /// each pointing at one of S's notes by id with S's relay as the hint.
 fn pointing_notes(w: &World) -> Vec<Event> {
-    let (parent, quoted, reposted, linked) =
-        (on_s(&w, "the parent"), on_s(&w, "quoted"), on_s(&w, "reposted"), on_s(&w, "linked"));
+    let (parent, quoted, reposted, linked) = (on_s(w, "the parent"), on_s(w, "quoted"), on_s(w, "reposted"), on_s(w, "linked"));
     let sw = w.sw.url.as_str();
     let nevent = Nip19Event::new(linked.id).relays([RelayUrl::parse(sw).unwrap()]).to_bech32().unwrap();
     for ev in [

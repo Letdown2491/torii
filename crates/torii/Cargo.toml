@@ -3,6 +3,7 @@ name = "torii"
 description = "A private nostr relay for a small group: the Rust port."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

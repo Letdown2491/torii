@@ -13,13 +13,17 @@ Thanks for your interest. torii is a small, deliberately plain codebase, and con
 ```sh
 cargo fmt --all --check
 cargo fmt --manifest-path tests/blackbox/Cargo.toml --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
-cargo build --release -p torii
-TORII_BIN=$PWD/target/release/torii cargo test --manifest-path tests/blackbox/Cargo.toml
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo test --locked --workspace --release
+cargo build --locked --release -p torii
+TORII_BIN=$PWD/target/release/torii cargo test --locked --manifest-path tests/blackbox/Cargo.toml
 ```
 
 The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. Most of torii's behaviour is tested there, and CI runs all of it, so a change in behaviour should come with a test there. [Its README](tests/blackbox/README.md) explains how to run it, including in a container with `tests/blackbox/run.sh`.
+
+`rust-toolchain.toml` pins the Rust version CI uses, and rustup picks it up on its own. The oldest Rust torii builds with is the `rust-version` in `Cargo.toml`, which CI checks too.
 
 The suite's crate has its own `rustfmt.toml`, with wider lines than the rest, so format it with its own command as above.
 
