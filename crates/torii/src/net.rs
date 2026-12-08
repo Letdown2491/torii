@@ -202,6 +202,19 @@ pub async fn lookup_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, Str
     Ok(addrs)
 }
 
+/// The largest event torii stores, from a client or another relay, as its
+/// JSON. A client's whole message is capped at this too.
+pub const MAX_EVENT_BYTES: usize = 512_000;
+
+/// Upstream messages are capped like client ones (tungstenite's default is
+/// 64 MiB), with room for the `["EVENT", "<sub>", ...]` around an event.
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    let cap = MAX_EVENT_BYTES + 4096;
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(cap))
+        .max_frame_size(Some(cap))
+}
+
 /// Open a websocket to a relay, through the guard.
 pub async fn connect(url: &str) -> Result<Ws, String> {
     let u = Url::parse(url).map_err(|e| e.to_string())?;
@@ -218,9 +231,10 @@ pub async fn connect(url: &str) -> Result<Ws, String> {
                 return Err(format!("refused: {ip} is a private address"));
             }
             let tcp = socks_connect(&proxy, host, port).await?;
-            let (ws, _) = tokio_tungstenite::client_async_tls(url, tcp)
-                .await
-                .map_err(|e| e.to_string())?;
+            let (ws, _) =
+                tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_config()), None)
+                    .await
+                    .map_err(|e| e.to_string())?;
             Ok(ws)
         };
         // Circuits are slower to build than direct connections.
@@ -235,9 +249,14 @@ pub async fn connect(url: &str) -> Result<Ws, String> {
             match TcpStream::connect(addr).await {
                 Ok(tcp) => {
                     let _ = tcp.set_nodelay(true);
-                    let (ws, _) = tokio_tungstenite::client_async_tls(url, tcp)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                        url,
+                        tcp,
+                        Some(ws_config()),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                     return Ok(ws);
                 }
                 Err(e) => last = e.to_string(),

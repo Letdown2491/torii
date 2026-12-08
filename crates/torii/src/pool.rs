@@ -50,7 +50,7 @@ enum Cmd {
     Req {
         id: String,
         msg: String,
-        out: mpsc::UnboundedSender<Msg>,
+        out: mpsc::Sender<Msg>,
     },
     /// End a REQ (`CLOSE`) or a negentropy session (`NEG-CLOSE`).
     Close { id: String, verb: &'static str },
@@ -114,6 +114,13 @@ async fn conn(url: &str) -> Result<Conn, String> {
     }
 }
 
+/// Messages a subscription may have waiting before its connection waits.
+const SUB_BUFFER: usize = 256;
+/// The most events one [`fetch`] keeps.
+const FETCH_MAX: usize = 5_000;
+/// The most ids a negentropy round may say torii lacks before it gives up.
+const NEG_NEED_MAX: usize = 50_000;
+
 /// Run one connection: send what callers ask, and route what the relay says
 /// back to them by subscription id or event id. Ends when the relay hangs up
 /// or nothing has used it for [`IDLE`]; every waiting caller then sees its
@@ -122,7 +129,7 @@ fn run_conn(ws: net::Ws) -> Conn {
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     tokio::spawn(async move {
         let (mut sink, mut stream) = ws.split();
-        let mut subs: HashMap<String, mpsc::UnboundedSender<Msg>> = HashMap::new();
+        let mut subs: HashMap<String, mpsc::Sender<Msg>> = HashMap::new();
         let mut oks: HashMap<String, Vec<oneshot::Sender<Result<(), String>>>> = HashMap::new();
         loop {
             tokio::select! {
@@ -171,28 +178,30 @@ fn run_conn(ws: net::Ws) -> Conn {
                     let id = v[1].as_str().unwrap_or_default();
                     match v[0].as_str() {
                         Some("EVENT") => {
+                            // Waiting here holds the relay back (TCP does the
+                            // rest) instead of queueing without limit.
                             if let Some(out) = subs.get(id) {
-                                let _ = out.send(Msg::Event(v[2].clone()));
+                                let _ = out.send(Msg::Event(v[2].clone())).await;
                             }
                         }
                         Some("EOSE") => {
                             if let Some(out) = subs.get(id) {
-                                let _ = out.send(Msg::Eose);
+                                let _ = out.send(Msg::Eose).await;
                             }
                         }
                         Some("CLOSED") => {
                             if let Some(out) = subs.remove(id) {
-                                let _ = out.send(Msg::Closed);
+                                let _ = out.send(Msg::Closed).await;
                             }
                         }
                         Some("NEG-MSG") => {
                             if let Some(out) = subs.get(id) {
-                                let _ = out.send(Msg::Neg(v[2].as_str().unwrap_or_default().to_string()));
+                                let _ = out.send(Msg::Neg(v[2].as_str().unwrap_or_default().to_string())).await;
                             }
                         }
                         Some("NEG-ERR") => {
                             if let Some(out) = subs.remove(id) {
-                                let _ = out.send(Msg::NegErr(v[2].as_str().unwrap_or("error").to_string()));
+                                let _ = out.send(Msg::NegErr(v[2].as_str().unwrap_or("error").to_string())).await;
                             }
                         }
                         Some("OK") => {
@@ -219,7 +228,7 @@ fn run_conn(ws: net::Ws) -> Conn {
 struct Sub {
     conn: Conn,
     id: String,
-    rx: mpsc::UnboundedReceiver<Msg>,
+    rx: mpsc::Receiver<Msg>,
     close: &'static str,
 }
 
@@ -247,7 +256,7 @@ async fn open(
     for _ in 0..2 {
         let conn = conn(url).await?;
         let id = format!("torii-{}", POOL.next_sub.fetch_add(1, Ordering::Relaxed));
-        let (out, rx) = mpsc::unbounded_channel();
+        let (out, rx) = mpsc::channel(SUB_BUFFER);
         let msg = first(&id);
         if conn
             .tx
@@ -310,6 +319,9 @@ pub async fn negentropy_need(
                                 .map_err(|_| "connection closed".to_string())?;
                         }
                         None => break,
+                    }
+                    if need.len() > NEG_NEED_MAX {
+                        return Err(format!("more than {NEG_NEED_MAX} events to fetch"));
                     }
                 }
                 Some(Msg::NegErr(e)) => return Err(e),
@@ -378,14 +390,26 @@ pub async fn publish_many(urls: &[String], ev: &Event) -> (Vec<String>, Vec<Stri
 /// Events matching `filter` from one relay, up to its EOSE. Signatures are
 /// checked; bad events are dropped.
 pub async fn fetch(url: &str, filter: &Filter, timeout: Duration) -> Vec<Event> {
-    let mut out = Vec::new();
+    let mut out: Vec<Event> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // A relay may resend events or ignore the limit; neither grows this.
+    let cap = filter.limit.unwrap_or(FETCH_MAX).min(FETCH_MAX);
     let run = async {
         let Ok(mut sub) = open_sub(url, filter).await else {
             return;
         };
         while let Some(m) = sub.rx.recv().await {
             match m {
-                Msg::Event(v) => out.extend(checked(v, filter)),
+                Msg::Event(v) => {
+                    if let Some(ev) = checked(v, filter)
+                        && seen.insert(ev.id)
+                    {
+                        out.push(ev);
+                    }
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
                 Msg::Eose | Msg::Closed | Msg::NegErr(_) => break,
                 Msg::Neg(_) => {}
             }

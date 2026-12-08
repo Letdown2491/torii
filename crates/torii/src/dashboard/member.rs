@@ -596,6 +596,12 @@ pub async fn trust(
             return text_error(StatusCode::CONFLICT, "trust list is full (max 5000)");
         }
         crate::personal::save_atomic(&d.app.personal.trust_path(), &view.trust_json());
+        // Their mentions were held back from hydration; fetch for them now.
+        if b.mode == "allow" {
+            for ev in tokio::task::block_in_place(|| view.held_mentions(pk, target, 200)) {
+                d.app.hydrator.enqueue(&ev);
+            }
+        }
         return StatusCode::NO_CONTENT.into_response();
     }
     let (allow, block) = view.trust_overrides(&pk);

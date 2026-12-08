@@ -405,9 +405,13 @@ impl Ingest {
                                 state.threads.enqueue(state, ev.pubkey, &ev, true);
                             }
                         }
+                        // Only what a member will see: a stranger the WoT
+                        // filter hides can't make torii fetch on their say.
                         Source::Inbox => {
-                            state.hydrator.enqueue(&ev);
-                            state.threads.enqueue_from(state, &ev, &members);
+                            if tokio::task::block_in_place(|| state.view.seen_by_a_member(&ev)) {
+                                state.hydrator.enqueue(&ev);
+                                state.threads.enqueue_from(state, &ev, &members);
+                            }
                         }
                         Source::Dms => {}
                     }

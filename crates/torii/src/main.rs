@@ -200,7 +200,7 @@ fn warn_about(cfg: &Config) {
 }
 
 /// The largest client message torii reads.
-const MAX_MESSAGE_BYTES: usize = 512_000;
+const MAX_MESSAGE_BYTES: usize = net::MAX_EVENT_BYTES;
 
 async fn root(
     State(state): State<Arc<AppState>>,

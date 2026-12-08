@@ -19,6 +19,8 @@ const EPHEMERAL_GIFT_WRAP: u16 = 21059;
 /// Kinds that are private to their author (NIP-78 app data, NIP-37 drafts,
 /// their checkpoints and the private-relay list): served to no one else.
 const AUTHOR_ONLY: [u16; 5] = [78, 1234, 10013, 30078, 31234];
+/// How far ahead of the clock an event from another relay may be dated.
+const MAX_FUTURE_SECS: u64 = 15 * 60;
 
 fn is_gift_wrap(k: u16) -> bool {
     k == GIFT_WRAP || k == EPHEMERAL_GIFT_WRAP
@@ -888,7 +890,10 @@ impl View {
     /// Save an event fetched from another relay (already verified). True if
     /// it is new here, so live subscribers should get it.
     pub fn ingest(&self, ev: &Event) -> bool {
-        if ev.kind.is_ephemeral() || torii_store::expired(ev, Timestamp::now().as_secs()) {
+        if ev.kind.is_ephemeral()
+            || torii_store::expired(ev, Timestamp::now().as_secs())
+            || !self.worth_keeping(ev)
+        {
             return false;
         }
         match self.store_event(ev) {
@@ -899,6 +904,53 @@ impl View {
                 false
             }
         }
+    }
+
+    /// What another relay may make torii store. Upstream data is a
+    /// stranger's: no bigger than a client may send, not dated in the
+    /// future (it would sit at the top of every feed, and retention measures
+    /// age from it), no gift wrap that no member can open, and no author-only
+    /// kind of someone who isn't a member.
+    fn worth_keeping(&self, ev: &Event) -> bool {
+        let k = ev.kind.as_u16();
+        let now = Timestamp::now().as_secs();
+        if ev.created_at.as_secs() > now + MAX_FUTURE_SECS
+            || ev.as_json().len() > crate::net::MAX_EVENT_BYTES
+        {
+            return false;
+        }
+        if is_gift_wrap(k) {
+            return ev
+                .tags
+                .public_keys()
+                .any(|pk| self.access.admit(pk).is_some());
+        }
+        !AUTHOR_ONLY.contains(&k) || self.access.admit(ev.pubkey).is_some()
+    }
+
+    /// Whether some member would see this event: the inbox's web-of-trust
+    /// filter and blocks applied. Only those are worth fetching more for
+    /// (what they point at, their conversation), so a stranger can't make
+    /// torii fetch and store on their say-so.
+    pub fn seen_by_a_member(&self, ev: &Event) -> bool {
+        let ms: Vec<Member> = self
+            .access
+            .list()
+            .into_iter()
+            .filter_map(|pk| self.access.admit(pk))
+            .collect();
+        self.visible_any(&ms, ev, |id| self.store.get(id).ok().flatten())
+    }
+
+    /// Up to `limit` inbox events `author` sent `member`, newest first. When a
+    /// member allows someone the WoT filter was hiding, these are what the
+    /// filter kept torii from fetching more for.
+    pub fn held_mentions(&self, member: PublicKey, author: PublicKey, limit: usize) -> Vec<Event> {
+        let f = Filter::new()
+            .author(author)
+            .kinds(INBOX_KINDS.map(Kind::from))
+            .pubkey(member);
+        self.store.query(&f, limit, |_, _| true).unwrap_or_default()
     }
 
     fn store_event(&self, ev: &Event) -> Result<Saved> {

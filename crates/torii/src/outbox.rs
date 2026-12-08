@@ -228,7 +228,7 @@ impl Outbox {
     pub fn names_private_address(&self, ev: &Event) -> bool {
         matches!(ev.kind.as_u16(), 10002 | 10050)
             && ev.tags.iter().any(|t| {
-                matches!(&*t.kind(), "r" | "relay")
+                matches!(t.kind(), "r" | "relay")
                     && t.content().is_some_and(|u| self.own.is_private_url(u))
             })
     }
