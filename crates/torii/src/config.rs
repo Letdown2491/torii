@@ -1,5 +1,6 @@
-//! torii's config.toml, as far as the port has got. Unknown keys are ignored,
-//! so a Go torii config loads unchanged.
+//! torii's config.toml. Unknown keys are ignored, so a Go torii config loads
+//! unchanged, but each is named in a warning, since a misspelled key is
+//! otherwise a setting that silently does nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +49,10 @@ pub struct Config {
     pub max_conns_per_ip: i64,
     #[serde(skip)]
     pub path: PathBuf,
+    /// Mistakes found while loading that torii worked around: logged at
+    /// startup and shown on the owner's dashboard.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -263,8 +268,54 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text).context("parsing config")?;
+        let mut unknown = Vec::new();
+        let de = toml::Deserializer::parse(&text).context("parsing config")?;
+        let mut cfg: Config = serde_ignored::deserialize(de, |key| unknown.push(key.to_string()))
+            .context("parsing config")?;
         cfg.path = path.to_path_buf();
+        let w = &mut cfg.warnings;
+        for key in unknown {
+            w.push(format!(
+                "unknown setting `{key}` is ignored (misspelled, or not used by this version)"
+            ));
+        }
+        for m in &cfg.members {
+            if PublicKey::parse(&m.pubkey).is_err() {
+                w.push(format!(
+                    "member `{}` isn't a valid public key (npub or hex) and is left out",
+                    m.pubkey
+                ));
+            }
+        }
+        // A mistyped owner would quietly hand the relay to the first member.
+        if !cfg.dashboard.owner.trim().is_empty() && PublicKey::parse(&cfg.dashboard.owner).is_err()
+        {
+            anyhow::bail!(
+                "[dashboard] owner `{}` isn't a valid public key (npub or hex); fix it, or remove it to make the first member the owner",
+                cfg.dashboard.owner
+            );
+        }
+        if !cfg.dashboard.listen_addr.is_empty() && cfg.dashboard.listen_addr == cfg.listen_addr {
+            anyhow::bail!(
+                "[dashboard] listen_addr is the relay's own listen_addr ({}); leave it empty to serve the dashboard on the relay's port, or pick another",
+                cfg.listen_addr
+            );
+        }
+        cfg.trusted_proxies.retain(|p| {
+            let ok = crate::dashboard::auth::valid_prefix(p);
+            if !ok {
+                w.push(format!(
+                    "trusted_proxies entry `{p}` isn't an address or CIDR and is left out"
+                ));
+            }
+            ok
+        });
+        if cfg.max_conns_per_ip > 100_000 {
+            w.push(format!(
+                "max_conns_per_ip {} is above the most allowed, 100000, and is capped there",
+                cfg.max_conns_per_ip
+            ));
+        }
         if cfg.max_query_limit == 0 {
             cfg.max_query_limit = default_limit();
         }
@@ -374,6 +425,35 @@ impl Config {
                 self.map_size_gb
             )
         })
+    }
+
+    /// Read the config again, or keep `fallback` if it no longer loads. The
+    /// first failure of each kind is logged, so a broken edit doesn't go
+    /// unnoticed while torii carries on with the settings it had.
+    pub fn load_or(path: &Path, fallback: &Config) -> Config {
+        static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        match Config::load(path) {
+            Ok(cfg) => {
+                *LAST.lock().unwrap() = None;
+                cfg
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                let mut last = LAST.lock().unwrap();
+                if last.as_deref() != Some(why.as_str()) {
+                    eprintln!(
+                        "config: WARNING {} doesn't load ({why}); keeping the settings torii had",
+                        path.display()
+                    );
+                    *last = Some(why);
+                }
+                let mut cfg = fallback.clone();
+                cfg.warnings.push(format!(
+                    "the config file doesn't load ({e:#}); torii is using the settings it had"
+                ));
+                cfg
+            }
+        }
     }
 
     /// The longest retention window: backfill goes no deeper.
@@ -663,5 +743,79 @@ mod tests {
         let got = cfg.member_keys();
         assert_eq!(got.len(), keys.len(), "a concurrent change was lost");
         assert!(keys.iter().all(|k| got.contains(k)));
+    }
+
+    fn load_text(name: &str, text: &str) -> Result<Config> {
+        let dir = std::env::temp_dir().join(format!("torii-config-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let cfg = Config::load(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn the_example_configs_load_without_warnings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in ["config.example.toml", "config.docker.toml.example"] {
+            let cfg = Config::load(&root.join(name)).unwrap();
+            assert!(cfg.warnings.is_empty(), "{name}: {:?}", cfg.warnings);
+        }
+    }
+
+    #[test]
+    fn config_mistakes_are_named() {
+        let pk = nostr::prelude::Keys::generate().public_key().to_hex();
+        let cfg = load_text(
+            "warn",
+            &format!(
+                "max_conns_per_ip = 200000\ntrusted_proxies = [\"10.0.0.0/8\", \"10.0.0.0/33\", \"proxy.lan\"]\n\n[ingest]\nwot_inbx = false\n\n[retenton]\ndefault_days = 3\n\n[[members]]\npubkey = \"{pk}\"\n\n[[members]]\npubkey = \"npub1nope\"\n"
+            ),
+        )
+        .unwrap();
+        let all = cfg.warnings.join("\n");
+        for want in [
+            "ingest.wot_inbx",
+            "retenton",
+            "npub1nope",
+            "10.0.0.0/33",
+            "proxy.lan",
+            "200000",
+        ] {
+            assert!(all.contains(want), "no warning about {want}:\n{all}");
+        }
+        assert_eq!(cfg.warnings.len(), 6, "{all}");
+        assert_eq!(cfg.trusted_proxies, vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(cfg.max_conns_per_ip, 100_000);
+    }
+
+    #[test]
+    fn a_bad_owner_or_a_shared_dashboard_address_refuses_to_load() {
+        let e = load_text("owner", "[dashboard]\nowner = \"npub1typo\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("owner"), "{e:#}");
+        let e = load_text(
+            "listen",
+            "listen_addr = \"127.0.0.1:4000\"\n[dashboard]\nlisten_addr = \"127.0.0.1:4000\"\n",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("listen_addr"), "{e:#}");
+    }
+
+    #[test]
+    fn a_config_that_stops_loading_keeps_the_old_settings_and_says_so() {
+        let good = load_text("good", "max_query_limit = 77\n").unwrap();
+        let dir = std::env::temp_dir().join(format!("torii-config-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "max_query_limit = [\n").unwrap();
+        let cfg = Config::load_or(&path, &good);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(cfg.max_query_limit, 77);
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("doesn't load")),
+            "{:?}",
+            cfg.warnings
+        );
     }
 }

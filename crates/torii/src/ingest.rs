@@ -106,7 +106,7 @@ impl Ingest {
 
     /// The config as it is on disk now: NIP-86 changes members there.
     fn conf(&self) -> Config {
-        Config::load(&self.state.config_path).unwrap_or_else(|_| self.state.cfg.clone())
+        Config::load_or(&self.state.config_path, &self.state.cfg)
     }
 
     fn discovery(&self, cfg: &Config) -> Vec<String> {

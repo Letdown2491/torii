@@ -45,7 +45,7 @@ pub struct Dash {
 impl Dash {
     /// The config as it is on disk now, as everywhere else in the port.
     fn config(&self) -> Config {
-        Config::load(&self.app.config_path).unwrap_or_else(|_| self.app.cfg.clone())
+        Config::load_or(&self.app.config_path, &self.app.cfg)
     }
 }
 
@@ -557,6 +557,9 @@ struct StatsResponse {
     /// The move from 0.38's store, while there's something to tell the owner.
     #[serde(skip_serializing_if = "Option::is_none")]
     upgrade: Option<Value>,
+    /// Config mistakes torii worked around, for the owner to fix.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    config_warnings: Vec<String>,
     // A member's own numbers; never the relay's.
     #[serde(skip_serializing_if = "is_false")]
     scoped: bool,
@@ -642,6 +645,8 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         out.neg_gained += st.neg_gained;
     }
     out.upgrade = crate::upgrade::status(&cfg.data_dir);
+    out.config_warnings = cfg.warnings.clone();
+    out.config_warnings.extend(cfg.cap_warning());
     out.relay_rows = Some(
         rows.into_iter()
             .map(|st| {

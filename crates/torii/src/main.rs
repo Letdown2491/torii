@@ -79,7 +79,7 @@ impl AppState {
     /// The config as it is on disk now (the dashboard and NIP-86 change it),
     /// or the startup one if the file can't be read.
     pub fn config(&self) -> Config {
-        Config::load(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
+        Config::load_or(&self.config_path, &self.cfg)
     }
 
     /// Apply a saved config to the running relay: the member list, the WoT
@@ -198,6 +198,9 @@ fn warn_about(cfg: &Config) {
     }
     if let Some(note) = cfg.cap_warning() {
         eprintln!("{note}");
+    }
+    for w in &cfg.warnings {
+        eprintln!("config: WARNING {w}");
     }
     if cfg.member_keys().is_empty() {
         eprintln!(

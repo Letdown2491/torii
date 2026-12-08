@@ -164,6 +164,20 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[String]) -> IpAdd
         .unwrap_or(peer)
 }
 
+/// Whether `prefix` is an address, or an address with a prefix length that
+/// fits it.
+pub fn valid_prefix(prefix: &str) -> bool {
+    let (addr, bits) = match prefix.trim().split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (prefix.trim(), None),
+    };
+    let Ok(addr) = addr.parse::<IpAddr>() else {
+        return false;
+    };
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    bits.is_none_or(|b| b.parse::<u32>().is_ok_and(|b| b <= max))
+}
+
 /// Whether `ip` is in `prefix`, a CIDR or a bare address.
 pub fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
     let (addr, bits) = match prefix.trim().split_once('/') {

@@ -26,6 +26,8 @@ async function tick(){
   $('tor-sep').hidden = !d.tor; $('tor-foot').hidden = !d.tor; // footer reflects real Tor state
   renderOverview(d);
   renderUpgrade(d.upgrade);
+  const cw=d.configWarnings||[]; $('cfgwarn').hidden=!cw.length;
+  $('cfgwarn-text').innerHTML=cw.map(esc).join('<br>');
   // Operational widgets (fleet, kinds, sparkline) are the owner's Sources tab;
   // a scoped member payload carries none of that data, so skip them.
   if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
