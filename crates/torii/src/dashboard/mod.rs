@@ -44,6 +44,8 @@ pub struct Dash {
     relay_posts: Mutex<HashMap<PublicKey, Instant>>,
     /// Each member's private-list fetch; a new sync replaces the old one.
     private_fetches: Mutex<HashMap<PublicKey, tokio::task::JoinHandle<()>>>,
+    /// The avatar client through the Tor proxy, and which proxy it uses.
+    tor_avatars: Mutex<Option<(String, reqwest::Client)>>,
 }
 
 impl Dash {
@@ -61,7 +63,6 @@ pub fn router(app: Arc<AppState>) -> Router {
     let avatars = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
         .dns_resolver(Arc::new(PublicOnly))
         .build()
         .expect("avatar client");
@@ -73,6 +74,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         file_imports: Mutex::default(),
         relay_posts: Mutex::default(),
         private_fetches: Mutex::default(),
+        tor_avatars: Mutex::default(),
         imports: Mutex::default(),
     });
     Router::new()
@@ -478,50 +480,94 @@ async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         // Under Tor the picture is fetched through the proxy, which resolves
         // the name, so the picture's host never sees torii's address.
         let client = match crate::net::tor_proxy() {
-            Some(proxy) => reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(12))
-                .proxy(
-                    reqwest::Proxy::all(format!("socks5h://{proxy}"))
-                        .map_err(|_| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
-                )
-                .build()
-                .map_err(|_| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
+            Some(proxy) => d
+                .tor_avatars(&proxy)
+                .ok_or_else(|| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
             None => d.avatars.clone(),
         };
         let Ok(mut resp) = client.get(url).send().await else {
             return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"));
         };
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        if resp.status() != StatusCode::OK || !ct.starts_with("image/") {
+        let ct = avatar_type(resp.headers().get(header::CONTENT_TYPE));
+        let (true, Some(ct)) = (resp.status() == StatusCode::OK, ct) else {
             return Err(text_error(StatusCode::BAD_GATEWAY, "not an image"));
-        }
+        };
         let mut body = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            body.extend_from_slice(&chunk);
-            if body.len() >= 4 << 20 {
-                body.truncate(4 << 20);
-                break;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > AVATAR_MAX {
+                        return Err(text_error(StatusCode::BAD_GATEWAY, "avatar too large"));
+                    }
+                }
+                Ok(None) => break,
+                // A cut-off image isn't served as if it were whole.
+                Err(_) => return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed")),
             }
         }
         Ok((ct, body))
     };
-    match tokio::time::timeout(Duration::from_secs(8), fetch).await {
+    match tokio::time::timeout(AVATAR_TIMEOUT, fetch).await {
         Ok(Ok((ct, body))) => (
             [
                 (header::CONTENT_TYPE, ct),
                 (header::CACHE_CONTROL, "private, max-age=300".into()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'".into(),
+                ),
             ],
             body,
         )
             .into_response(),
         Ok(Err(r)) => r,
         Err(_) => text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"),
+    }
+}
+
+/// Avatar formats served: raster images, which can't run script.
+const AVATAR_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+];
+const AVATAR_MAX: usize = 4 << 20;
+
+/// The content type to serve an avatar with, if it is a raster format (an
+/// SVG can carry script, so it isn't served).
+fn avatar_type(ct: Option<&axum::http::HeaderValue>) -> Option<String> {
+    let ct = ct?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    AVATAR_TYPES.contains(&ct.as_str()).then_some(ct)
+}
+/// The whole avatar request, profile lookup included.
+const AVATAR_TIMEOUT: Duration = Duration::from_secs(8);
+
+impl Dash {
+    /// The avatar client for the Tor proxy at `proxy`, built once.
+    fn tor_avatars(&self, proxy: &str) -> Option<reqwest::Client> {
+        let mut g = self.tor_avatars.lock().unwrap();
+        if let Some((p, c)) = g.as_ref()
+            && p == proxy
+        {
+            return Some(c.clone());
+        }
+        let c = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}")).ok()?)
+            .build()
+            .ok()?;
+        *g = Some((proxy.to_string(), c.clone()));
+        Some(c)
     }
 }
 
@@ -1151,4 +1197,24 @@ pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()>
     );
     crate::serve::serve(listener, router, gate, std::future::pending()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::avatar_type;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn only_raster_images_are_served() {
+        let t = |v: &str| avatar_type(Some(&HeaderValue::from_str(v).unwrap()));
+        assert_eq!(t("image/png").as_deref(), Some("image/png"));
+        assert_eq!(
+            t("Image/JPEG; charset=binary").as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(t("image/svg+xml"), None);
+        assert_eq!(t("text/html"), None);
+        assert_eq!(t("image/x-icon"), None);
+        assert_eq!(avatar_type(None), None);
+    }
 }
