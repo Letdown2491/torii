@@ -1,0 +1,87 @@
+# Publishes a release when a v* tag is pushed, after checking it: the tag
+# matches Cargo.toml's version, CHANGELOG.md has its section, and CI passed
+# on the tagged commit. The notes are that changelog section.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Version and changelog
+        run: .github/scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+
+      - name: CI passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" -q '.total_count')
+          if [ "$green" = 0 ]; then
+            echo "No successful CI run for $GITHUB_SHA: merge to main and let CI pass before tagging." >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build
+        run: cargo build --locked --release -p torii
+
+      - name: Package
+        run: |
+          name="torii-$GITHUB_REF_NAME-x86_64-linux-gnu"
+          mkdir "$name"
+          cp target/release/torii README.md LICENSE CHANGELOG.md "$name"/
+          cp -r deploy "$name"/
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: torii-*.tar.gz*
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/torii-*.tar.gz* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "torii ${GITHUB_REF_NAME#v}" \
+            --notes-file out/notes.md \
+            --verify-tag

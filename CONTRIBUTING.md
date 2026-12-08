@@ -53,3 +53,11 @@ Add a line to the next release in [CHANGELOG.md](CHANGELOG.md) for anything a us
 ## Versioning
 
 torii follows semver: a minor version for new capabilities, a patch version for fixes and polish. 1.0.0 is kept for when torii is a complete, stable personal relay.
+
+## Releasing
+
+1. Set the version in `Cargo.toml` and add a `## vX.Y.Z (date)` section to `CHANGELOG.md`: a one-line summary, what users must do (if anything), then the changes.
+2. Merge to `main` and wait for CI to pass.
+3. Tag that commit `vX.Y.Z` and push the tag.
+
+The release workflow then checks that the tag matches the version, that the changelog has the section and that CI passed on the commit, builds the Linux binary with its checksum, and publishes the release with the changelog section as its notes. `.github/scripts/release-notes.sh vX.Y.Z` runs the same checks locally and prints the notes.
