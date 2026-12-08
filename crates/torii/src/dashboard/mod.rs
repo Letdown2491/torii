@@ -466,6 +466,9 @@ struct StatsResponse {
     series: Option<Vec<u32>>,
     kinds: Option<Vec<KindCount>>,
     relay_rows: Option<Vec<Value>>,
+    /// The move from 0.38's store, while there's something to tell the owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upgrade: Option<Value>,
     // A member's own numbers; never the relay's.
     #[serde(skip_serializing_if = "is_false")]
     scoped: bool,
@@ -547,6 +550,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         out.neg_capable += usize::from(st.neg_checked && st.neg_supported);
         out.neg_gained += st.neg_gained;
     }
+    out.upgrade = crate::upgrade::status(&cfg.data_dir);
     out.relay_rows = Some(
         rows.into_iter()
             .map(|st| {
@@ -628,6 +632,15 @@ async fn control(
         "backfill" | "resolve" => wake.resolve.notify_one(),
         "reconcile" => wake.reconcile.notify_one(),
         "prune" => wake.gc.notify_one(),
+        // The 0.38 store, after the upgrade moved everything out of it.
+        "delete-old-store" => {
+            return match tokio::task::block_in_place(|| {
+                crate::upgrade::delete_old(&d.app.cfg.data_dir)
+            }) {
+                Ok(bytes) => json_ok(json!({"status": "deleted", "bytes": bytes})),
+                Err(e) => text_error(StatusCode::CONFLICT, &e),
+            };
+        }
         _ => return text_error(StatusCode::BAD_REQUEST, "unknown action"),
     }
     json_ok(json!({"status": "started"}))

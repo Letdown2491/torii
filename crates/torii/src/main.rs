@@ -18,6 +18,7 @@ mod retention;
 mod scope;
 mod stats;
 mod thread;
+mod upgrade;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -299,6 +300,48 @@ fn cors() -> [(header::HeaderName, &'static str); 3] {
     ]
 }
 
+/// Move 0.38's events into `store` before torii serves. Meanwhile the
+/// relay address answers `/healthz` with 200 and `{"status": "upgrading"}`
+/// (so a container health check doesn't restart torii partway) and 503 to
+/// everything else.
+async fn upgrade_from_0_38(
+    store: torii_store::Store,
+    cfg: &Config,
+) -> anyhow::Result<torii_store::Store> {
+    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
+    let waiting = Router::new()
+        .route(
+            "/healthz",
+            get(|| async { Json(serde_json::json!({"status": "upgrading"})) }),
+        )
+        .fallback(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "30")],
+                "torii is moving its events over from 0.38 and will be back shortly.\n",
+            )
+        });
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, waiting)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    let data_dir = cfg.data_dir.clone();
+    let store = tokio::task::spawn_blocking(move || {
+        if let Err(e) = upgrade::run(&store, &data_dir) {
+            eprintln!("upgrade: {e}");
+        }
+        store
+    })
+    .await?;
+    let _ = stop.send(());
+    server.await??;
+    Ok(store)
+}
+
 /// A browser's CORS preflight for the relay URL.
 async fn preflight() -> Response {
     (StatusCode::NO_CONTENT, cors()).into_response()
@@ -328,7 +371,10 @@ async fn main() -> anyhow::Result<()> {
             cfg.tor.socks5
         );
     }
-    let store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
+    let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
+    if upgrade::pending(&cfg.data_dir) {
+        store = upgrade_from_0_38(store, &cfg).await?;
+    }
     let view = View::new(
         store,
         Access::new(cfg.member_keys()),

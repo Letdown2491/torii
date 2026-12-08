@@ -22,10 +22,30 @@ async function tick(){
   $('empty').hidden = d.members>0 || d.authors>0 || d.notes>0 || d.following>0;
   $('tor-sep').hidden = !d.tor; $('tor-foot').hidden = !d.tor; // footer reflects real Tor state
   renderOverview(d);
+  renderUpgrade(d.upgrade);
   // Operational widgets (fleet, kinds, sparkline) are the owner's Sources tab;
   // a scoped member payload carries none of that data, so skip them.
   if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
 }
+// The owner's note about the move from 0.38's event store.
+function renderUpgrade(u){
+  $('upgraded').hidden=!u; if(!u) return;
+  const mb=Math.max(1,Math.round(u.oldBytes/1048576));
+  if(u.done){
+    const skipped=u.expired+u.unreadable;
+    $('upgraded-text').innerHTML='<b>Your events moved over from torii 0.38.</b> '+fmt(u.moved)+' events are in the new store'+(skipped?' ('+fmt(skipped)+' expired or unreadable ones were left behind)':'')+'. The old store ('+mb+' MB, in <code>'+esc(u.oldPath)+'</code>) is no longer used.';
+    $('upgraded-delete').hidden=false;
+  }else{
+    $('upgraded-text').innerHTML='<b>Your events from torii 0.38 haven\'t moved over yet.</b> The new store '+esc(u.shortOfDisk)+'. Free some space and restart torii to try again.';
+    $('upgraded-delete').hidden=true;
+  }
+}
+$('upgraded-delete').onclick=async()=>{
+  if(!confirm('Delete the old 0.38 event store? Everything in it is already in the new store.')) return;
+  const b=$('upgraded-delete'); b.disabled=true;
+  try{ const r=await fetch('/api/control?action=delete-old-store',{method:'POST'}); if(!r.ok){ alert(await r.text()); b.disabled=false; return; } }catch(e){ b.disabled=false; return; }
+  $('upgraded').hidden=true;
+};
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
 // A header dropdown: toggle on button click, close on any outside click.

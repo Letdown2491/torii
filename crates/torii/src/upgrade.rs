@@ -1,0 +1,173 @@
+//! Moving torii 0.38's events into this store, once, on the first start.
+//!
+//! 0.38 kept events in `data_dir/events`; this build keeps them in
+//! `data_dir/store`. While the old folder exists and the move hasn't
+//! finished, startup reads it in batches, checks each event's id and
+//! signature, and saves it through the store (which keeps the newest version
+//! of replaceable events). Expired events stay behind. Progress is saved
+//! after every batch in `data_dir/upgrade-0.38.json`, so a restart picks up
+//! where the last one stopped; saving an event twice does nothing. The old
+//! folder is left for the owner to delete.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use nostr::prelude::Timestamp;
+use serde::{Deserialize, Serialize};
+use torii_store::Store;
+use torii_store::legacy::Legacy;
+
+/// 0.38's store, inside the data dir.
+pub const OLD_DIR: &str = "events";
+const PROGRESS: &str = "upgrade-0.38.json";
+const BATCH: usize = 500;
+/// The new store needs about as much room as the old one; this leaves a margin.
+const ROOM: f64 = 1.2;
+
+/// How far the move has got, as saved between starts.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Progress {
+    /// The next 0.38 serial to read.
+    pub next: u32,
+    pub done: bool,
+    /// Events saved into the new store (or already there).
+    pub moved: u64,
+    /// Expired events left behind.
+    pub expired: u64,
+    /// Records that didn't decode or failed their signature check.
+    pub unreadable: u64,
+    /// Set when a start skipped the move for lack of disk space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_of_disk: Option<String>,
+}
+
+fn progress_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PROGRESS)
+}
+
+/// The saved progress, if a move ever started.
+pub fn progress(data_dir: &Path) -> Option<Progress> {
+    serde_json::from_slice(&std::fs::read(progress_path(data_dir)).ok()?).ok()
+}
+
+fn save_progress(data_dir: &Path, p: &Progress) -> std::io::Result<()> {
+    let tmp = data_dir.join(format!("{PROGRESS}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(p).unwrap_or_default())?;
+    std::fs::rename(tmp, progress_path(data_dir))
+}
+
+/// Whether there are 0.38 events still to move.
+pub fn pending(data_dir: &Path) -> bool {
+    Legacy::data_bytes(&data_dir.join(OLD_DIR)) > 0 && !progress(data_dir).is_some_and(|p| p.done)
+}
+
+/// What the owner's dashboard shows: the finished move while the old folder
+/// is still there, or a move held up by disk space. None otherwise.
+pub fn status(data_dir: &Path) -> Option<serde_json::Value> {
+    let old = data_dir.join(OLD_DIR);
+    let bytes = Legacy::data_bytes(&old);
+    if bytes == 0 {
+        return None;
+    }
+    let p = progress(data_dir)?;
+    if !p.done && p.short_of_disk.is_none() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "done": p.done,
+        "moved": p.moved,
+        "expired": p.expired,
+        "unreadable": p.unreadable,
+        "shortOfDisk": p.short_of_disk,
+        "oldBytes": bytes,
+        "oldPath": old.display().to_string(),
+    }))
+}
+
+/// Delete 0.38's store, once everything in it has moved. Returns the bytes
+/// freed.
+pub fn delete_old(data_dir: &Path) -> Result<u64, String> {
+    if !progress(data_dir).is_some_and(|p| p.done) {
+        return Err("0.38's events haven't all moved yet".into());
+    }
+    let old = data_dir.join(OLD_DIR);
+    let bytes = Legacy::data_bytes(&old);
+    std::fs::remove_dir_all(&old).map_err(|e| format!("can't delete {}: {e}", old.display()))?;
+    eprintln!(
+        "upgrade: deleted 0.38's store ({}), freeing {} MB",
+        old.display(),
+        bytes >> 20
+    );
+    Ok(bytes)
+}
+
+/// Move what's left of 0.38's store into `store`. Blocking: run it before
+/// torii serves. Errors leave the progress saved, for the next start.
+pub fn run(store: &Store, data_dir: &Path) -> Result<Progress, String> {
+    let old = data_dir.join(OLD_DIR);
+    let mut p = progress(data_dir).unwrap_or_default();
+    p.short_of_disk = None;
+    let need = (Legacy::data_bytes(&old) as f64 * ROOM) as u64;
+    let have = torii_store::available_bytes(data_dir).unwrap_or(u64::MAX);
+    let need_now = need.saturating_sub(store.file_bytes().unwrap_or(0));
+    if have < need_now {
+        let why = format!(
+            "needs about {} MB free, {} MB available",
+            need_now >> 20,
+            have >> 20
+        );
+        p.short_of_disk = Some(why.clone());
+        let _ = save_progress(data_dir, &p);
+        return Err(format!(
+            "not enough disk space to move 0.38's events ({why}); starting without them, and trying again at the next start"
+        ));
+    }
+    let legacy = Legacy::open(&old)
+        .map_err(|e| format!("can't open 0.38's store in {}: {e}", old.display()))?;
+    let total = legacy.len().unwrap_or(0);
+    eprintln!(
+        "upgrade: moving {total} events from 0.38's store ({}) into {}; torii starts when this is done",
+        old.display(),
+        data_dir.join("store").display()
+    );
+    let started = Instant::now();
+    let mut last_report = Instant::now();
+    loop {
+        let batch = legacy
+            .batch(p.next, BATCH)
+            .map_err(|e| format!("reading 0.38's store: {e}"))?;
+        let now = Timestamp::now().as_secs();
+        let (keep, gone): (Vec<_>, Vec<_>) = batch
+            .events
+            .into_iter()
+            .partition(|ev| !torii_store::expired(ev, now));
+        store
+            .save_many(&keep)
+            .map_err(|e| format!("saving 0.38's events: {e}"))?;
+        p.moved += keep.len() as u64;
+        p.expired += gone.len() as u64;
+        p.unreadable += batch.unreadable as u64;
+        match batch.next {
+            Some(n) => p.next = n,
+            None => p.done = true,
+        }
+        save_progress(data_dir, &p).map_err(|e| format!("saving upgrade progress: {e}"))?;
+        if p.done {
+            break;
+        }
+        if last_report.elapsed().as_secs() >= 10 {
+            let seen = p.moved + p.expired + p.unreadable;
+            eprintln!("upgrade: {seen} of {total} events read");
+            last_report = Instant::now();
+        }
+    }
+    eprintln!(
+        "upgrade: done in {:.0?}: {} events moved, {} expired ones left behind, {} unreadable. {} can be deleted.",
+        started.elapsed(),
+        p.moved,
+        p.expired,
+        p.unreadable,
+        old.display()
+    );
+    Ok(p)
+}

@@ -32,6 +32,8 @@ use heed::{CompactionOption, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwT
 use nostr::prelude::*;
 use sha2::{Digest, Sha256};
 
+pub mod legacy;
+
 /// The on-disk layout this code reads and writes.
 pub const SCHEMA: u32 = 1;
 
@@ -867,7 +869,7 @@ pub fn expired(ev: &Event, now: u64) -> bool {
 }
 
 /// Bytes free to an unprivileged process on the filesystem holding `dir`.
-fn available_bytes(dir: &Path) -> Option<u64> {
+pub fn available_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();

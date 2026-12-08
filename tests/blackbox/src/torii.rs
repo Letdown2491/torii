@@ -227,6 +227,7 @@ impl Torii {
         if !self.config_path().exists() {
             std::fs::write(self.config_path(), self.config.render(self.port, data.to_str().unwrap())).unwrap();
             for (name, contents) in &self.config.data_files {
+                std::fs::create_dir_all(data.join(name).parent().unwrap()).unwrap();
                 std::fs::write(data.join(name), contents).unwrap();
             }
         }
@@ -252,8 +253,9 @@ impl Torii {
             if let Some(Ok(Some(status))) = self.child.as_mut().map(|c| c.try_wait()) {
                 panic!("torii exited during startup ({status}):\n{}", self.log_tail(60));
             }
+            // While it moves a 0.38 store over, torii answers "upgrading".
             if let Ok(r) = http.get(&url).send().await {
-                if r.status().is_success() {
+                if r.status().is_success() && r.json::<serde_json::Value>().await.is_ok_and(|v| v["status"] == "ok") {
                     return;
                 }
             }

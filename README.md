@@ -90,13 +90,13 @@ service, and torii is already Tor-agnostic (configurable bind + SOCKS endpoint +
 
 ## Upgrading from 0.38
 
-Your config, settings, trust lists, dismissed notifications and other dashboard state carry over unchanged. The event store doesn't: 0.38 kept events in `data_dir/events`, and 0.39 keeps them in `data_dir/store`, in a different layout. To move your history:
+Upgrade and start torii; there's nothing else to do. Your config, settings, trust lists, dismissed notifications and other dashboard state carry over unchanged, and so do your events.
 
-1. Before upgrading, have each member open Import / Export in the dashboard's account menu and export their events, with encrypted DMs included.
-2. Upgrade and start torii. Your follows' feed refills from their relays on its own.
-3. Have each member import their file in the same place.
+0.38 kept events in `data_dir/events`, and 0.39 keeps them in `data_dir/store`, in a different layout. On its first start, 0.39 moves everything from the old store into the new one before it starts serving: every member's events and DMs, follows' feeds, threads and everything else, with each event's signature checked on the way. Expired events stay behind. This takes a few minutes on a large store. Meanwhile `/healthz` answers `{"status": "upgrading"}` (with a 200, so a container health check waits), and everything else gets a 503 asking clients to retry shortly. If torii is stopped partway, it carries on from where it stopped at the next start.
 
-Once everything is there, you can delete `data_dir/events`.
+The move needs about as much free disk as the old store takes. If there isn't enough, torii starts without moving anything, says so in its log and on the owner's dashboard, and tries again at the next start.
+
+Once it's done, the owner's dashboard says how many events moved, and offers to delete the old store. You can also delete `data_dir/events` yourself. Members don't see any of this.
 
 ## Dashboard
 
