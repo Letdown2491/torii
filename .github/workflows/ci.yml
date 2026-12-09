@@ -43,6 +43,13 @@ jobs:
           cargo install --locked --features cli cargo-about --version 0.9.3
           scripts/notices.sh --check
 
+      # RustSec advisories, licences, duplicate crates and crate sources
+      # (deny.toml).
+      - name: Dependencies
+        run: |
+          cargo install --locked cargo-deny --version 0.22.3
+          cargo deny --locked check
+
       # Debug as well as release, so overflow checks and debug assertions run.
       - name: Unit and store tests
         run: |
