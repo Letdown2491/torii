@@ -403,6 +403,21 @@ impl Torii {
         let lines: Vec<&str> = log.lines().collect();
         lines[lines.len().saturating_sub(n)..].join("\n")
     }
+
+    /// torii's whole log, once `what` appears in it at least `count` times,
+    /// or after five seconds. Lines reach the log a little after torii acts,
+    /// later still when it runs in a container, so a test that looks for
+    /// lines must wait for them.
+    pub async fn wait_log(&self, what: &str, count: usize) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = std::fs::read_to_string(self.log_path()).unwrap_or_default();
+            if log.matches(what).count() >= count || tokio::time::Instant::now() >= deadline {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 impl Drop for Torii {
