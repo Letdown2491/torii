@@ -49,6 +49,34 @@ curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 
 `deploy/torii.service` is a systemd unit for running it as a service.
 
+## Changing settings
+
+The dashboard's Settings write to the config file, and torii also notices when you edit the file by hand. Either way, the new settings apply within a few seconds, with no restart. A few need one: `listen_addr`, `data_dir`, `map_size_gb`, `max_query_limit`, `max_conns_per_ip`, `trusted_proxies`, `service_url`, `private_hosts`, the dashboard's own `listen_addr`, and switching Tor off (switching it on is live). Under Docker, a new `TORII_BIND` applies on the next `docker compose up -d`.
+
+If an edit leaves the file unreadable, torii keeps the settings it had, logs why, and shows the problem on the owner's Overview.
+
+## Backups
+
+Everything torii keeps is in its data directory (`data_dir`, or the `torii-data` volume under Docker): the event store in `store/`, and small JSON files beside it with dashboard state such as trust lists, dismissed notifications and thread context. Back up the whole directory, and your config file too (plus `.env` under Docker).
+
+torii writes to the store all the time, so a plain copy taken while it runs can be inconsistent. Stop it while you copy:
+
+```sh
+# systemd, with data_dir = "/var/lib/torii"
+sudo systemctl stop torii
+sudo cp -a /var/lib/torii /var/backups/torii-$(date +%F)
+sudo systemctl start torii
+
+# Docker
+docker compose stop torii
+docker compose cp torii:/data ./torii-backup-$(date +%F)
+docker compose start torii
+```
+
+To back up without stopping it, copy the store with LMDB's `mdb_copy` (in your distribution's `lmdb` or `lmdb-utils` package), which takes a consistent snapshot of a store in use, then copy the JSON files: `mdb_copy -c /var/lib/torii/store /var/backups/torii/store`. To restore, stop torii, put the directory back, and start it.
+
+Members can also export their own events from the dashboard (Import / Export), which is the way to move one person's history elsewhere. It isn't a backup of the relay. Scheduled backups are planned (#5).
+
 ## Upgrading from 0.38
 
 Upgrade and start torii; there's nothing else to do. Your config, settings, trust lists, dismissed notifications and other dashboard state carry over unchanged, and so do your events.

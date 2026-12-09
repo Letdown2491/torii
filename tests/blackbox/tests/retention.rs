@@ -58,11 +58,12 @@ async fn events_age_out_when_they_cross_their_window() {
     assert!(has_id(&dms, &dm_old.id.to_hex()), "a member's old DM was pruned");
 }
 
-/// A gap in Go torii 0.38. Each pass remembered a per-kind floor (the last
-/// cutoff) and stopped paging once past it, on the assumption that only the
-/// dashboard import can insert events older than their window. A client can
-/// too, by publishing someone else's old event, and behind more than one page
-/// (1000) of kept events, such as a member's own archive, it was never pruned.
+/// A gap in 0.38, which this guards against: each pass remembered a per-kind
+/// floor (the last cutoff) and stopped paging once past it, on the assumption
+/// that only the dashboard import can insert events older than their window.
+/// A client can too, by publishing someone else's old event, and behind more
+/// than one page (1000) of kept events, such as a member's own archive, it was
+/// never pruned. torii keeps no floor now: each pass pages through them all.
 #[tokio::test]
 async fn old_uploads_behind_a_large_archive_are_pruned() {
     let (mut t, a, f, _disc) = world().await;
@@ -78,9 +79,7 @@ async fn old_uploads_behind_a_large_archive_are_pruned() {
         ca.publish_ok(&old).await;
         ca.publish_ok(&recent).await;
     }
-    // Restart in a later second than the first pass, so the new cutoff is past
-    // the floor that pass saved and this pass actually scans.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A restart runs a pass at once.
     t.restart().await;
     let mut ca = t.authed(&a).await;
     let (oid, rid) = (old.id.to_hex(), recent.id.to_hex());
