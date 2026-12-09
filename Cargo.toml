@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["tests/blackbox", "bench/relaybench"]
 
 [workspace.package]
-version = "0.39.0"
+version = "0.40.0"
 edition = "2024"
 # Checked in CI. Edition 2024 and let-chains need 1.88.
 rust-version = "1.88"
