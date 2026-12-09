@@ -93,7 +93,7 @@ Open torii's address in a browser to get the dashboard; nostr clients get the re
 
 Every member gets:
 
-- **Overview:** the relay's addresses and your own numbers. Hover over a number to see what it counts. Switches show whether torii routes over Tor, filters inboxes by web of trust, and has paused fetching; the owner can flip them there.
+- **Overview:** the relay's addresses and your own numbers. Hover over a number to see what it counts. Switches show whether torii routes over Tor, filters inboxes by web of trust, and has paused fetching; the owner can flip them there. Right after setup it also shows what torii is doing while it fills in: finding the members' follows, looking up their relays and fetching recent history.
 - **Notifications:** what torii collected for you, searchable and paged. Remove what you don't want, or switch the web-of-trust filter off to see everything.
 - **Archive:** your own events, with whether each reached your relays. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
 - **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
