@@ -1,7 +1,6 @@
 //! "Import your history": pull a member's own past events from their write
 //! relays (plus any they name), and their gift wraps from their DM relays,
 //! back to `since`. It runs in the background; the page polls for progress.
-//! As in Go torii's ingest/import.go.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Dash, json_ok, text_error};
 use crate::net;
+use crate::util::Locked as _;
 
 const MAX_EXTRA_RELAYS: usize = 20;
 const MAX_PAGES: usize = 500;
@@ -69,7 +69,7 @@ impl Job {
             started_at: self.now,
             ..Default::default()
         };
-        let j = self.inner.lock().unwrap();
+        let j = self.inner.locked();
         p.relays = j.cursors.len();
         p.error = j.error.clone();
         let mut oldest = self.now;
@@ -140,7 +140,7 @@ pub async fn import(
             }
         };
         let job = {
-            let mut jobs = d.imports.lock().unwrap();
+            let mut jobs = d.imports.locked();
             match jobs.get(&pk) {
                 Some(j) if j.running.load(Ordering::Relaxed) => None,
                 _ => {
@@ -167,7 +167,7 @@ pub async fn import(
             });
         }
     }
-    let status = d.imports.lock().unwrap().get(&pk).map(|j| j.status());
+    let status = d.imports.locked().get(&pk).map(|j| j.status());
     json_ok(status.unwrap_or(Progress {
         percent: -1,
         ..Default::default()
@@ -197,7 +197,7 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
     add(write, &own);
     add(app.outbox.dm_relays(pk).await, &dms);
     {
-        let mut j = job.inner.lock().unwrap();
+        let mut j = job.inner.locked();
         j.cursors = vec![job.now; targets.len()];
         j.dones = vec![false; targets.len()];
         if targets.is_empty() {
@@ -231,9 +231,9 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
                     break;
                 }
                 until = oldest.saturating_sub(1);
-                job.inner.lock().unwrap().cursors[i] = until;
+                job.inner.locked().cursors[i] = until;
             }
-            job.inner.lock().unwrap().dones[i] = true;
+            job.inner.locked().dones[i] = true;
         })
         .await;
     eprintln!(

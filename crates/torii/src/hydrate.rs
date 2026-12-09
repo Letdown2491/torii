@@ -1,5 +1,4 @@
-//! Fetching what events point at ("hydration"), as Go torii's resolver.go
-//! does, so a client that reads only from torii is self-contained. torii
+//! Fetching what events point at ("hydration"), so a client that reads only from torii is self-contained. torii
 //! ingests follows' events and members' inboxes, but a follow's reply points
 //! at a parent by someone else, a quote or repost at a stranger's note, and a
 //! member's bookmarks at notes torii never ingested. For those, torii fetches
@@ -19,6 +18,7 @@ use nostr::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::AppState;
+use crate::util::Locked as _;
 use crate::{net, pool};
 
 const WORKERS: usize = 4;
@@ -99,12 +99,12 @@ impl Hydrator {
 
     /// Forget `key`, so a later reference tries again.
     pub fn forget(&self, key: &str) {
-        self.seen.lock().unwrap().remove(key);
+        self.seen.locked().remove(key);
     }
 
     /// True the first time `key` is seen (until the set starts over).
     pub fn first_time(&self, key: &str) -> bool {
-        let mut s = self.seen.lock().unwrap();
+        let mut s = self.seen.locked();
         if s.contains(key) {
             return false;
         }
@@ -119,7 +119,7 @@ impl Hydrator {
 /// Start the workers, and after a warm-up fetch what members' stored lists
 /// and saved private bookmarks point at.
 pub fn start(state: Arc<AppState>) {
-    let Some(rx) = state.hydrator.rx.lock().unwrap().take() else {
+    let Some(rx) = state.hydrator.rx.locked().take() else {
         return;
     };
     let rx = Arc::new(tokio::sync::Mutex::new(rx));

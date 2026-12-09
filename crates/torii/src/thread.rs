@@ -1,5 +1,4 @@
-//! Conversations a member is part of, as Go torii's thread.go and
-//! comments.go handle them.
+//! Conversations a member is part of.
 //!
 //! Thread completion: fetching a reply's parent and root (hydrate.rs) isn't
 //! the whole conversation. Replies that don't tag the member never reach the
@@ -25,6 +24,7 @@ use std::time::Duration;
 use nostr::prelude::*;
 use tokio::sync::mpsc;
 
+use crate::util::Locked as _;
 use crate::{AppState, net, pool};
 
 const MAX_EVENTS: usize = 300;
@@ -163,7 +163,7 @@ fn parent(ev: &Event) -> Option<EventId> {
 
 /// Start the workers, the comment sweep and the writer.
 pub fn start(state: Arc<AppState>) {
-    let Some(rx) = state.threads.rx.lock().unwrap().take() else {
+    let Some(rx) = state.threads.rx.locked().take() else {
         return;
     };
     let rx = Arc::new(tokio::sync::Mutex::new(rx));

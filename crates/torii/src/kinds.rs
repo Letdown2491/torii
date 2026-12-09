@@ -60,7 +60,7 @@ pub fn is_notify(k: u16) -> bool {
 /// is fetched and kept as long as the list names it.
 pub const CONTENT_LISTS: [u16; 7] = [10001, 10003, 30001, 30003, 30004, 30005, 30006];
 
-/// What torii ingests when `[ingest] kinds` is empty, as in Go torii.
+/// What torii ingests when `[ingest] kinds` is empty.
 pub const DEFAULT_INGEST: [u16; 19] = [
     0, 3, 10002, // profiles, follow lists, relay lists
     1,     // notes

@@ -63,7 +63,8 @@ function makeDropdown(btnId,menuId){
   document.addEventListener('click',()=>{ if(!menu.hidden) toggle(false); });
   return toggle;
 }
-// top-level tabs (Overview / Activity / Settings)
+// top-level tabs (Overview / Notifications / Archive / Sources / WoT), plus
+// the Settings and Data panes the account menu opens
 function showTop(name){
   document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
   document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
@@ -244,7 +245,7 @@ async function syncPrivateLists(){
   if(failed>0){ console.warn('torii: '+failed+' private list(s) could not be decrypted; skipping private-list sync'); return; }
   try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
 }
-// Show/hide the WoT surfaces (Trust tab + the Notifications filter toggle) to match
+// Show/hide the WoT surfaces (WoT tab + the Notifications filter toggle) to match
 // whether the filter is on, so enabling it in Settings reveals them without a reload.
 function applyWotVisibility(on){
   $('toptab-trust').hidden=!on;
@@ -394,7 +395,7 @@ document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',as
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));
 
-// settings sub-tabs (Relays / Outbox / Aggregator / Network)
+// settings sub-tabs (Relays / Aggregator / Retention / Network / Advanced)
 const TABLOADERS={};
 function showTab(name){
   document.querySelectorAll('.settab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
@@ -501,10 +502,9 @@ $('dmrelaysave').onclick=async()=>{
   }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
 };
 
-// ---- outbox tab ----
+// ---- Notifications and Archive (the inbox and outbox lists) ----
 const kindName=k=>KNAME[k]||('kind '+k); // single source of truth (see KNAME)
 const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
-// ---- paginated inbox / outbox event lists ----
 const EVLIST={inbox:{items:[],next:0,done:false,loadingAll:false},outbox:{items:[],next:0,done:false,loadingAll:false}};
 async function evFetch(view,more,limit,quiet){
   const st=EVLIST[view];
@@ -578,7 +578,7 @@ function evRender(view){
 }
 function loadInbox(){ evFetch('inbox',false); }
 function loadOutbox(){ evFetch('outbox',false); }
-// ---- trust tab: web-of-trust filter review + allow/block overrides ----
+// ---- WoT tab: web-of-trust filter review + allow/block overrides ----
 function trustShort(pk){ return pk.slice(0,10)+'…'+pk.slice(-6); }
 // A deterministic identity chip (color + initials) — no avatar fetch, so a list of
 // many accounts stays cheap. Name from the store when we have it, else a short key.
@@ -761,7 +761,7 @@ async function saveSettings(){
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok){ say('Error: '+await errText(r), false); return; }
     const j=await r.json(); say('✓ '+(j.note||'saved'), true);
-    if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the Trust tab live
+    if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the WoT tab live
   }catch(e){ say('Error saving', false); }
 }
 $('save').onclick=saveSettings;

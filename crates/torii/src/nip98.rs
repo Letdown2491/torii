@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::util::Locked as _;
 use nostr::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -83,7 +84,7 @@ impl Nip98 {
 
     /// Record an accepted event id; false if it was already used.
     fn mark_fresh(&self, id: EventId) -> bool {
-        let mut seen = self.seen.lock().unwrap();
+        let mut seen = self.seen.locked();
         let now = Instant::now();
         seen.retain(|_, t| now.duration_since(*t) <= Duration::from_secs(2 * WINDOW_SECS));
         if seen.contains_key(&id) {
@@ -99,7 +100,7 @@ impl Nip98 {
     /// shared address, like the Tor sidecar's, can't be locked out by one
     /// visitor.
     pub fn throttled(&self, ip: IpAddr) -> bool {
-        let mut f = self.failures.lock().unwrap();
+        let mut f = self.failures.locked();
         let now = Instant::now();
         f.retain(|_, (start, _)| now.duration_since(*start) <= FAILURES_WINDOW);
         f.get(&crate::serve::bucket(ip))
@@ -107,7 +108,7 @@ impl Nip98 {
     }
 
     pub fn failed(&self, ip: IpAddr) {
-        let mut f = self.failures.lock().unwrap();
+        let mut f = self.failures.locked();
         let w = f
             .entry(crate::serve::bucket(ip))
             .or_insert((Instant::now(), 0));

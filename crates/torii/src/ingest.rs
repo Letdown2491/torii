@@ -32,6 +32,7 @@ use tokio::task::JoinSet;
 
 use crate::AppState;
 use crate::config::Config;
+use crate::util::Locked as _;
 use crate::{kinds, net, pool, scope};
 
 /// The SOCKS username that keeps a member's subscriptions on a Tor circuit
@@ -137,7 +138,7 @@ impl Ingest {
                 eprintln!("ingest: no authors resolved yet (follow lists not found)");
                 continue;
             }
-            if forced || *self.current.lock().unwrap() != authors {
+            if forced || *self.current.locked() != authors {
                 self.clone().start(authors, true).await;
             }
         }
@@ -374,10 +375,10 @@ impl Ingest {
             dms.len()
         );
         self.state.ingest_stats.set_authors(authors.len());
-        *self.current.lock().unwrap() = authors;
-        *self.routing.lock().unwrap() = feed;
+        *self.current.locked() = authors;
+        *self.routing.locked() = feed;
         // Dropping the old set aborts the old generation's subscriptions.
-        *self.generation.lock().unwrap() = tasks;
+        *self.generation.locked() = tasks;
     }
 
     fn spawn_sub(
@@ -542,7 +543,7 @@ impl Ingest {
             return;
         }
         let _reconciling = crate::ClearOnDrop(&self.reconciling);
-        let routing = self.routing.lock().unwrap().clone();
+        let routing = self.routing.locked().clone();
         let tiers = kind_tiers(&cfg, &cfg.ingest.kinds);
         let now = Timestamp::now().as_secs();
         let (gained, capable, skipped) = (

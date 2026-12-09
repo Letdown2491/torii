@@ -16,7 +16,7 @@
 //! over, are kept too, and so are comments on members' articles.
 //!
 //! NIP-40-expired events are never served, but they stay on disk until their
-//! window ends, as in Go torii.
+//! window ends.
 
 use std::collections::HashSet;
 use std::sync::Arc;

@@ -51,6 +51,9 @@ pub enum Error {
     Corrupt(String),
     /// The store was written by a different schema.
     Schema(u32),
+    /// The store's own metadata can't be read: not a store torii wrote, or
+    /// damaged.
+    Meta(&'static str),
     /// A compaction swap failed and the store could not be reopened.
     Closed,
 }
@@ -63,6 +66,10 @@ impl fmt::Display for Error {
             Error::Corrupt(what) => write!(f, "store: corrupt event {what}"),
             Error::Closed => write!(f, "store: closed after a failed compaction swap"),
             Error::Schema(v) => write!(f, "store: schema {v} on disk, this build reads {SCHEMA}"),
+            Error::Meta(what) => write!(
+                f,
+                "store: its metadata is corrupt ({what}); restore a backup, or move the store aside to start empty"
+            ),
         }
     }
 }
@@ -181,7 +188,10 @@ impl Inner {
         match meta.get(&w, b"schema")? {
             None => meta.put(&mut w, b"schema", &SCHEMA.to_be_bytes())?,
             Some(v) => {
-                let v = v.try_into().map(u32::from_be_bytes).unwrap_or(0);
+                let v = v
+                    .try_into()
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| Error::Meta("schema version"))?;
                 if v != SCHEMA {
                     return Err(Error::Schema(v));
                 }

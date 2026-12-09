@@ -3,9 +3,10 @@
 //! the dashboard draws.
 
 use super::*;
+use crate::util::{Locked as _, Shared as _};
 
 impl View {
-    /// Load the overrides saved in Go torii's format.
+    /// Load trustoverrides.json (0.38's format).
     /// False if the file doesn't parse.
     pub fn load_trust(&self, json: &[u8]) -> bool {
         let Ok(raw) = serde_json::from_slice::<HashMap<String, TrustJson>>(json) else {
@@ -17,7 +18,7 @@ impl View {
                 .filter_map(|h| PublicKey::from_hex(h).ok())
                 .collect()
         };
-        let mut t = self.trust.write().unwrap();
+        let mut t = self.trust.writing();
         for (member, tj) in raw {
             if let Ok(m) = PublicKey::from_hex(&member) {
                 t.insert(
@@ -32,15 +33,14 @@ impl View {
         true
     }
 
-    /// The overrides in Go torii's format, to save.
+    /// The overrides as trustoverrides.json, to save.
     pub fn trust_json(&self) -> Vec<u8> {
         let hexes = |s: &HashSet<PublicKey>| {
             (!s.is_empty()).then(|| s.iter().map(|k| k.to_hex()).collect())
         };
         let raw: HashMap<String, TrustJson> = self
             .trust
-            .read()
-            .unwrap()
+            .reading()
             .iter()
             .map(|(m, t)| {
                 (
@@ -57,7 +57,7 @@ impl View {
 
     /// A member's (allowed, blocked) keys.
     pub fn trust_overrides(&self, member: &PublicKey) -> (Vec<PublicKey>, Vec<PublicKey>) {
-        let t = self.trust.read().unwrap();
+        let t = self.trust.reading();
         let Some(t) = t.get(member) else {
             return (Vec::new(), Vec::new());
         };
@@ -71,7 +71,7 @@ impl View {
     /// Allow, block or clear `target` for `member`. False, changing nothing,
     /// when the list is full or the mode is unknown.
     pub fn set_trust(&self, member: PublicKey, target: PublicKey, mode: &str) -> bool {
-        let mut all = self.trust.write().unwrap();
+        let mut all = self.trust.writing();
         let t = all.entry(member).or_default();
         let (add, other) = match mode {
             "allow" => (&mut t.allow, &mut t.block),
@@ -93,8 +93,7 @@ impl View {
 
     pub(super) fn blocked(&self, member: &PublicKey, author: &PublicKey) -> bool {
         self.trust
-            .read()
-            .unwrap()
+            .reading()
             .get(member)
             .is_some_and(|t| t.block.contains(author))
     }
@@ -124,7 +123,7 @@ impl View {
             }
             if dismissed.contains(&ev.id)
                 || !self.wot_filtered(me, ev.pubkey)
-                || replies_to_own_note(me, ev, |id| r.get(id).ok().flatten())
+                || replies_to_own_note(me, ev, |id| or_log("get", r.get(id)))
             {
                 return false;
             }
@@ -155,8 +154,7 @@ impl View {
         let me = m.pubkey();
         let mut deg1: Vec<PublicKey> = self
             .follows
-            .read()
-            .unwrap()
+            .reading()
             .get(&me)
             .map(|(_, f)| f.iter().copied().filter(|p| *p != me).collect())
             .unwrap_or_default();
@@ -167,10 +165,7 @@ impl View {
         deg1.truncate(MAX_SUGGEST_SCAN);
         let is_d1: HashSet<PublicKey> = deg1.iter().copied().collect();
         let f = Filter::new().authors(deg1.clone()).kind(Kind::ContactList);
-        let lists = self
-            .store
-            .query(&f, deg1.len() * 2, |_, _| true)
-            .unwrap_or_default();
+        let lists = or_log("query", self.store.query(&f, deg1.len() * 2, |_, _| true));
         let mut seen = HashSet::new();
         let mut vouch: HashMap<PublicKey, usize> = HashMap::new();
         for ev in lists.iter().filter(|e| seen.insert(e.pubkey)) {
@@ -204,8 +199,7 @@ impl View {
         let me = m.pubkey();
         let mut deg1: Vec<PublicKey> = self
             .follows
-            .read()
-            .unwrap()
+            .reading()
             .get(&me)
             .map(|(_, f)| f.iter().copied().filter(|p| *p != me).collect())
             .unwrap_or_default();
@@ -217,10 +211,7 @@ impl View {
         deg1.truncate(MAX_SUGGEST_SCAN);
         let is_d1: HashSet<PublicKey> = deg1.iter().copied().collect();
         let f = Filter::new().authors(deg1.clone()).kind(Kind::ContactList);
-        let lists = self
-            .store
-            .query(&f, deg1.len() * 2, |_, _| true)
-            .unwrap_or_default();
+        let lists = or_log("query", self.store.query(&f, deg1.len() * 2, |_, _| true));
         // Who among the member's follows follows each account.
         let mut via: HashMap<PublicKey, Vec<PublicKey>> = HashMap::new();
         let mut seen = HashSet::new();
@@ -288,8 +279,8 @@ impl View {
     /// with a huge list rightly shrinks it, and a size guard would keep the
     /// old set until a restart.
     pub fn set_wot(&self, member: PublicKey, set: HashSet<u64>, cover: WotCover) -> bool {
-        let mut wot = self.wot.write().unwrap();
-        let mut covers = self.wot_cover.lock().unwrap();
+        let mut wot = self.wot.writing();
+        let mut covers = self.wot_cover.locked();
         if cover.follows > 0 && cover.found == 0 {
             return false;
         }
@@ -309,25 +300,20 @@ impl View {
 
     /// Drop the sets of people who are no longer members.
     pub fn retain_wot(&self, members: &[PublicKey]) {
-        self.wot.write().unwrap().retain(|m, _| members.contains(m));
-        self.wot_cover
-            .lock()
-            .unwrap()
-            .retain(|m, _| members.contains(m));
+        self.wot.writing().retain(|m, _| members.contains(m));
+        self.wot_cover.locked().retain(|m, _| members.contains(m));
     }
 
     /// Whether the web-of-trust graph hides `author` from `me` and the
     /// member hasn't decided either way: not the member, not allowed or
-    /// blocked, not a follow, and outside a loaded web of trust (Go's
-    /// wotFiltered). The caller checks that the filter is on.
+    /// blocked, not a follow, and outside a loaded web of trust. The caller checks that the filter is on.
     pub(super) fn wot_filtered(&self, me: PublicKey, author: PublicKey) -> bool {
         if author == me {
             return false;
         }
         if self
             .trust
-            .read()
-            .unwrap()
+            .reading()
             .get(&me)
             .is_some_and(|t| t.allow.contains(&author) || t.block.contains(&author))
         {
@@ -335,14 +321,13 @@ impl View {
         }
         if self
             .follows
-            .read()
-            .unwrap()
+            .reading()
             .get(&me)
             .is_some_and(|(_, f)| f.contains(&author))
         {
             return false;
         }
-        match self.wot.read().unwrap().get(&me) {
+        match self.wot.reading().get(&me) {
             None => false,
             Some(set) => !set.is_empty() && !set.contains(&wot_key(&author)),
         }
@@ -359,7 +344,7 @@ impl View {
 
     /// How many accounts are in `pk`'s web of trust (0 until it loads).
     pub fn wot_size(&self, pk: &PublicKey) -> usize {
-        self.wot.read().unwrap().get(pk).map_or(0, HashSet::len)
+        self.wot.reading().get(pk).map_or(0, HashSet::len)
     }
 
     /// Up to `limit` inbox events `author` sent `member`, newest first. When a
@@ -370,7 +355,7 @@ impl View {
             .author(author)
             .kinds(kinds::INBOX.map(Kind::from))
             .pubkey(member);
-        self.store.query(&f, limit, |_, _| true).unwrap_or_default()
+        or_log("query", self.store.query(&f, limit, |_, _| true))
     }
 
     /// What the WoT filter makes of an inbox event for this member.
@@ -381,7 +366,7 @@ impl View {
         let me = m.pubkey();
         if ev.pubkey != me && self.blocked(&me, &ev.pubkey) {
             InboxVerdict::Blocked
-        } else if self.suppressed(m, ev, |id| self.store.get(id).ok().flatten()) {
+        } else if self.suppressed(m, ev, |id| or_log("get", self.store.get(id))) {
             InboxVerdict::Hidden
         } else if self.wot_filtered(me, ev.pubkey) {
             // Outside the web of trust, but a reply to one of the member's notes.
@@ -400,10 +385,7 @@ impl View {
     pub fn set_members(&self, keys: Vec<PublicKey>) {
         self.access.set(keys.iter().copied());
         let keep: HashSet<PublicKey> = keys.into_iter().collect();
-        self.follows
-            .write()
-            .unwrap()
-            .retain(|pk, _| keep.contains(pk));
+        self.follows.writing().retain(|pk, _| keep.contains(pk));
         self.load_follows();
     }
 
@@ -424,7 +406,7 @@ impl View {
         if ev.kind != Kind::ContactList || self.access.admit(ev.pubkey).is_none() {
             return;
         }
-        let mut f = self.follows.write().unwrap();
+        let mut f = self.follows.writing();
         if f.get(&ev.pubkey)
             .is_some_and(|(ts, _)| *ts >= ev.created_at)
         {

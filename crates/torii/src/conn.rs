@@ -21,7 +21,7 @@ use crate::serve::Ticket;
 const AUTH_WINDOW_SECS: u64 = 600;
 /// How many keys one connection may authenticate as (NIP-42 allows several).
 const MAX_AUTHED: usize = 16;
-/// Keepalive as Go torii's relay framework: a ping every 30 s, the
+/// Keepalive: a ping every 30 s, the
 /// connection dropped after 60 s with nothing from the client (a pong
 /// counts), and 10 s for each write.
 const PING_EVERY: Duration = Duration::from_secs(30);

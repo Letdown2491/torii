@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::util::Locked as _;
 use axum::http::HeaderMap;
 
 pub struct ConnLimiter {
@@ -36,7 +37,7 @@ impl Drop for Slot {
         let Some(ip) = self.ip else {
             return;
         };
-        let mut g = self.limiter.inner.lock().unwrap();
+        let mut g = self.limiter.inner.locked();
         if let Some(n) = g.count.get_mut(&ip) {
             *n -= 1;
             if *n == 0 {
@@ -71,7 +72,7 @@ impl ConnLimiter {
                 ip: None,
             });
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.locked();
         let n = g.count.entry(ip).or_default();
         if *n >= self.max {
             // At most one line a second, so a client parked at the cap

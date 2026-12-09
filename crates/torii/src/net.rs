@@ -2,8 +2,8 @@
 //!
 //! Members' relay lists (and anyone's kind:10002 or kind:10050) decide where
 //! torii connects, so a crafted list must not aim it at torii's own host or
-//! LAN. Go torii checks a URL first and dials it afterwards, which leaves a
-//! DNS-rebinding window between the two. Here the guard resolves the host
+//! LAN. Checking a URL and dialling it afterwards would leave a DNS-rebinding
+//! window between the two, so the guard resolves the host
 //! once, refuses private, loopback, link-local and unspecified addresses, and
 //! dials the address it checked.
 //!
@@ -19,6 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use crate::util::Shared as _;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
@@ -52,12 +53,12 @@ static TOR: RwLock<Option<String>> = RwLock::new(None);
 
 /// Route every later dial through the SOCKS5 proxy at `addr`.
 pub fn enable_tor(addr: &str) {
-    *TOR.write().unwrap() = Some(addr.to_string());
+    *TOR.writing() = Some(addr.to_string());
 }
 
 /// The SOCKS5 proxy dials go through, when Tor is on.
 pub fn tor_proxy() -> Option<String> {
-    TOR.read().unwrap().clone()
+    TOR.reading().clone()
 }
 
 /// Open a TCP stream to `host:port` through a SOCKS5 proxy, handing the

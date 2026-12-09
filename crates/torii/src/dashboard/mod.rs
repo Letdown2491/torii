@@ -1,7 +1,5 @@
-//! The dashboard: its web page (`index.html`, with `app.css`, `app.js` and `circle.js`,
-//! carried over from Go torii)
-//! and the JSON API behind it, with Go torii's routes, roles and response
-//! shapes. The page shell is open to everyone and carries no data;
+//! The dashboard: its web page (`index.html`, with `app.css`, `app.js`,
+//! `circle.js` and `signer.js`) and the JSON API behind it. The page shell is open to everyone and carries no data;
 //! every `/api/` route but sign-in is gated by role. Members see their own
 //! numbers; only the owner sees the relay's and changes its settings.
 
@@ -27,6 +25,7 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::config::{self, Config};
 use crate::kinds::GIFT_WRAP;
+use crate::util::Locked as _;
 use auth::{Role, Sessions, session_token};
 
 const INDEX_HTML: &str = include_str!("index.html");
@@ -50,7 +49,7 @@ pub struct Dash {
 }
 
 impl Dash {
-    /// The config as it is on disk now, as everywhere else in the port.
+    /// The config in effect (see [`crate::AppState::config`]).
     fn config(&self) -> Arc<Config> {
         self.app.config()
     }
@@ -318,7 +317,7 @@ async fn qr(method: Method, body: Bytes) -> Response {
 
 pub use crate::util::random_hex;
 
-/// Go's http.Error: plain text and a newline.
+/// A plain-text error, ending in a newline.
 fn text_error(status: StatusCode, msg: &str) -> Response {
     (
         status,
@@ -577,7 +576,7 @@ const AVATAR_TIMEOUT: Duration = Duration::from_secs(8);
 impl Dash {
     /// The avatar client for the Tor proxy at `proxy`, built once.
     fn tor_avatars(&self, proxy: &str) -> Option<reqwest::Client> {
-        let mut g = self.tor_avatars.lock().unwrap();
+        let mut g = self.tor_avatars.locked();
         if let Some((p, c)) = g.as_ref()
             && p == proxy
         {
@@ -704,7 +703,9 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.authors = st.authors();
     out.stored = stored;
     out.db_bytes = view.file_bytes();
-    out.used_bytes = tokio::task::block_in_place(|| view.used_bytes()).unwrap_or(0);
+    out.used_bytes = tokio::task::block_in_place(|| view.used_bytes())
+        .inspect_err(|e| eprintln!("stats: cannot measure the store: {e}"))
+        .unwrap_or(0);
     out.map_bytes = view.map_bytes();
     out.cap_bytes = cfg.prune_above_bytes(out.map_bytes);
     out.series = Some(st.series());
@@ -754,7 +755,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
 impl Dash {
     /// Stored events per ingested kind, plus gift wraps (shown as DMs).
     fn kind_counts(&self, cfg: &Config) -> (Vec<KindCount>, usize) {
-        let mut cache = self.kind_counts.lock().unwrap();
+        let mut cache = self.kind_counts.locked();
         if let Some((at, kinds, total)) = &*cache
             && at.elapsed() < KIND_COUNT_TTL
         {

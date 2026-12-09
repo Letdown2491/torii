@@ -2,6 +2,7 @@
 //! export, and profile cards.
 
 use super::*;
+use crate::util::Shared as _;
 
 impl View {
     /// A member's own numbers for the dashboard: follows, events they wrote,
@@ -10,20 +11,19 @@ impl View {
         let me = m.pubkey();
         let following = self
             .follows
-            .read()
-            .unwrap()
+            .reading()
             .get(&me)
             .map_or(0, |(_, f)| f.iter().filter(|p| **p != me).count());
-        let notes = self
-            .store
-            .count(&Filter::new().author(me), |_, _| true)
-            .unwrap_or(0);
+        let notes = or_log(
+            "count",
+            self.store.count(&Filter::new().author(me), |_, _| true),
+        );
         let inbox = Filter::new()
             .kinds(kinds::INBOX.iter().map(|k| Kind::from(*k)))
             .pubkey(me);
-        let inbox_total = self.store.count(&inbox, |_, _| true).unwrap_or(0);
+        let inbox_total = or_log("count", self.store.count(&inbox, |_, _| true));
         let shown = if self.wot_inbox() {
-            self.count(std::slice::from_ref(m), &inbox).unwrap_or(0)
+            or_log("count", self.count(std::slice::from_ref(m), &inbox))
         } else {
             inbox_total
         };
@@ -136,7 +136,7 @@ impl View {
         if full {
             walk(Filter::new(), &|e, r| {
                 (dms || e.kind.as_u16() != kinds::GIFT_WRAP)
-                    && self.visible(m, e, |id| r.get(id).ok().flatten())
+                    && self.visible(m, e, |id| or_log("get", r.get(id)))
             })?;
             return Ok(());
         }
@@ -162,11 +162,7 @@ impl View {
             return out;
         }
         let f = Filter::new().authors(pks.to_vec()).kind(Kind::Metadata);
-        for ev in self
-            .store
-            .query(&f, pks.len() * 4, |_, _| true)
-            .unwrap_or_default()
-        {
+        for ev in or_log("query", self.store.query(&f, pks.len() * 4, |_, _| true)) {
             out.entry(ev.pubkey)
                 .or_insert_with(|| Metadata::from_json(&ev.content).unwrap_or_default());
         }

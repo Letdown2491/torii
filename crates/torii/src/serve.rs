@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::util::Locked as _;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
@@ -174,7 +175,7 @@ impl Ticket {
         if self.member.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut g = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.gate.inner.locked();
         if let Some(e) = g.conns.get_mut(&self.id)
             && std::mem::replace(&mut e.counted, false)
             && let Some(b) = e.bucket
@@ -186,7 +187,7 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        let mut g = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.gate.inner.locked();
         if let Some(e) = g.conns.remove(&self.id)
             && e.counted
             && let Some(b) = e.bucket
@@ -224,7 +225,7 @@ impl Gate {
         let ip = peer.to_canonical();
         let exempt = ip.is_loopback() || self.trusted.contains(ip);
         let bucket = (!exempt && self.per_addr > 0).then(|| bucket(ip));
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.locked();
         if let Some(b) = bucket
             && g.strangers.get(&b).copied().unwrap_or(0) >= self.per_addr
         {
@@ -420,6 +421,6 @@ mod tests {
         let b = g.admit(ip("203.0.113.9")).unwrap();
         let _c = g.admit(ip("203.0.113.10")).unwrap();
         assert!(!b.evicted.load(Ordering::Acquire));
-        assert!(g.inner.lock().unwrap().conns.len() == 2);
+        assert!(g.inner.locked().conns.len() == 2);
     }
 }

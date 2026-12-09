@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::util::Locked as _;
 
 /// How long the machine's interface addresses are cached.
 const IFACE_TTL: Duration = Duration::from_secs(60);
@@ -97,7 +98,7 @@ impl OwnHosts {
             return true;
         }
         let ip = host.parse::<IpAddr>().ok();
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.cache.locked();
         if c.read.is_none_or(|t| t.elapsed() >= IFACE_TTL) {
             c.read = Some(Instant::now());
             c.ifaces = if self.in_container {

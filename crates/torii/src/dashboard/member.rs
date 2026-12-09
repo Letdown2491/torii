@@ -1,4 +1,4 @@
-//! The dashboard's per-member routes, as in Go torii's dashboard/relays.go.
+//! The dashboard's per-member routes.
 //! Every one is self-scoped: the session's key is the only member it reads or
 //! changes. torii never signs: lists and deletions arrive signed by the
 //! member's browser extension, and torii checks them before storing and
@@ -21,6 +21,7 @@ use super::{Dash, json_ok, text_error};
 use crate::config::Config;
 use crate::outbox::parse_relay_list;
 use crate::scope::{InboxVerdict, Member};
+use crate::util::Locked as _;
 
 const MAX_IMPORT_EVENTS: usize = 100_000;
 pub const FILE_IMPORT_MAX: usize = 100 << 20;
@@ -43,7 +44,14 @@ fn signed_event(body: &[u8], pk: PublicKey, kind: u16) -> Result<Event, Response
     let max = if kind == 3 { 1 << 20 } else { 64 << 10 };
     let bad = |s, m| Err(text_error(s, m));
     if body.len() > max {
-        return bad(StatusCode::BAD_REQUEST, "malformed event");
+        return bad(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            if kind == 3 {
+                "event too large (1 MiB at most)"
+            } else {
+                "event too large (64 KiB at most)"
+            },
+        );
     }
     let Ok(ev) = serde_json::from_slice::<Event>(body) else {
         return bad(StatusCode::BAD_REQUEST, "malformed event");
@@ -106,7 +114,7 @@ pub async fn relays(
     if method == Method::POST {
         // Each save reaches every listed relay and re-resolves the feed.
         {
-            let mut last = d.relay_posts.lock().unwrap();
+            let mut last = d.relay_posts.locked();
             if last.get(&pk).is_some_and(|t| t.elapsed() < RELAY_POST_GAP) {
                 return text_error(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -269,9 +277,15 @@ pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         Err(r) => return r,
     };
     let view = d.app.view.clone();
-    let lists = tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::CONTENT_LISTS))
-        .unwrap_or_default();
-    // Go answers null for none; the page expects that.
+    let lists =
+        match tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::CONTENT_LISTS)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("dashboard: cannot read lists: {e}");
+                return text_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read your lists");
+            }
+        };
+    // The page takes null for none.
     if lists.is_empty() {
         return json_ok(Value::Null);
     }
@@ -318,7 +332,7 @@ pub async fn private_lists(
     // Fetch what they point at, in the background; a newer sync replaces
     // one still running, so syncs can't pile up.
     let job = tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
-    if let Some(old) = d.private_fetches.lock().unwrap().insert(m.pubkey(), job) {
+    if let Some(old) = d.private_fetches.locked().insert(m.pubkey(), job) {
         old.abort();
     }
     StatusCode::NO_CONTENT.into_response()
@@ -532,7 +546,7 @@ pub async fn file_import(
         Err(r) => return r,
     };
     let pk = m.pubkey();
-    if !d.file_imports.lock().unwrap().insert(pk) {
+    if !d.file_imports.locked().insert(pk) {
         return text_error(StatusCode::CONFLICT, "an import is already running");
     }
     let view = d.app.view.clone();
@@ -569,7 +583,7 @@ pub async fn file_import(
         c
     })
     .await;
-    d.file_imports.lock().unwrap().remove(&pk);
+    d.file_imports.locked().remove(&pk);
     match counts {
         Ok(c) => json_ok(c),
         Err(e) => text_error(

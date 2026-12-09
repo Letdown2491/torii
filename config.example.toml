@@ -90,17 +90,18 @@ global_max_gb = 10
 # "keep forever" checkboxes. e.g. keep_forever = [30023, 30818] pins articles + wiki.
 keep_forever = []
 
-# Default tiers (override by redefining these). Addressable kinds listed here are
-# informational, they're never age-pruned regardless.
-[[retention.tiers]]
-days = 30
-kinds = [1, 6, 16, 1111, 7, 9735]  # notes, reposts, comments, reactions, zaps
-[[retention.tiers]]
-days = 90
-kinds = [20, 21, 22, 34235, 34236] # pictures, videos
-[[retention.tiers]]
-days = 365
-kinds = [9802, 1337, 30023, 30818, 30402] # highlights, code, articles, wiki, classifieds
+# Age tiers. With none set, these defaults apply; the dashboard's Retention tab
+# writes them when you change a window. Addressable kinds listed here are
+# informational: they're never age-pruned regardless.
+# [[retention.tiers]]
+# days = 30
+# kinds = [1, 6, 16, 1111, 7, 9735]  # notes, reposts, comments, reactions, zaps
+# [[retention.tiers]]
+# days = 90
+# kinds = [20, 21, 22, 34235, 34236] # pictures, videos
+# [[retention.tiers]]
+# days = 365
+# kinds = [9802, 1337, 30023, 30818, 30402] # highlights, code, articles, wiki, classifieds
 
 [tor]
 # Route outbound source-relay connections (incl. .onion) through Tor.

@@ -61,7 +61,7 @@ pub struct Advanced {
     comment_backfill: bool,
 }
 
-/// The settings page's form, as Go torii's settingsPayload. A part missing
+/// The settings page's form. A part missing
 /// from a saved form leaves its settings as they are.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -87,7 +87,7 @@ fn as_i64(v: impl TryInto<i64>) -> i64 {
 }
 
 /// A count for the file: zero or negative falls back to the default on load,
-/// as in Go torii, so both are stored as 0.
+/// so both are stored as 0.
 fn count(v: i64) -> Item {
     value(v.max(0))
 }

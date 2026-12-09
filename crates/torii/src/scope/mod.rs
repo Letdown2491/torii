@@ -15,6 +15,7 @@ mod threads;
 mod wot;
 
 use crate::kinds;
+use crate::util::Shared as _;
 use torii_store::{Cursor, Reader, Store, Stub};
 
 /// How far ahead of the clock an event from another relay may be dated.
@@ -55,20 +56,16 @@ impl Access {
     }
 
     pub fn set(&self, keys: impl IntoIterator<Item = PublicKey>) {
-        *self.members.write().unwrap() = keys.into_iter().collect();
+        *self.members.writing() = keys.into_iter().collect();
     }
 
     pub fn list(&self) -> Vec<PublicKey> {
-        self.members.read().unwrap().iter().copied().collect()
+        self.members.reading().iter().copied().collect()
     }
 
     /// Re-checked on every message, so a ban applies to open connections too.
     pub fn admit(&self, pk: PublicKey) -> Option<Member> {
-        self.members
-            .read()
-            .unwrap()
-            .contains(&pk)
-            .then_some(Member(pk))
+        self.members.reading().contains(&pk).then_some(Member(pk))
     }
 }
 
@@ -96,6 +93,21 @@ pub enum Saved {
 }
 
 pub type Result<T> = std::result::Result<T, torii_store::Error>;
+
+/// A store error where the caller can only go on with nothing: an event that
+/// can't be read counts as absent (so it is never shown), and a count as 0.
+/// Logged, at most once a second, so a failing store is visible without
+/// flooding the log.
+fn or_log<T: Default>(what: &str, r: Result<T>) -> T {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    r.unwrap_or_else(|e| {
+        let now = Timestamp::now().as_secs();
+        if LAST.swap(now, Ordering::Relaxed) != now {
+            eprintln!("store: {what} failed: {e}");
+        }
+        T::default()
+    })
+}
 
 /// A note or comment whose e-tags name one of `me`'s notes or comments.
 fn replies_to_own_note(
@@ -197,7 +209,7 @@ pub struct WotCover {
     pub found: usize,
 }
 
-/// Thread-context ids kept per member, as in Go torii.
+/// Thread-context ids kept per member.
 const MAX_THREAD_IDS_PER_MEMBER: usize = 50_000;
 
 /// A member's manual overrides of the WoT inbox filter: an allowed key is
@@ -209,7 +221,7 @@ struct Trust {
     block: HashSet<PublicKey>,
 }
 
-/// Go torii's trustoverrides.json, keyed by member hex.
+/// trustoverrides.json (0.38's format), keyed by member hex.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct TrustJson {
     #[serde(default)]
@@ -221,7 +233,7 @@ struct TrustJson {
 const MAX_TRUST_PER_MEMBER: usize = 5000;
 const MAX_FILTERED_SCAN: usize = 100_000;
 /// Follows sampled for suggestions, p-tags read per follow list, and the
-/// vouches an account needs: as in Go torii.
+/// vouches an account needs.
 const MAX_SUGGEST_SCAN: usize = 300;
 const MAX_FOLLOW_TAGS: usize = 5000;
 const MIN_SUGGEST_VOUCH: usize = 2;
@@ -306,7 +318,7 @@ impl View {
         ms.iter().any(|m| self.visible(m, ev, &lookup))
     }
 
-    /// An inbox event from outside the member's web of trust, as in Go torii:
+    /// An inbox event from outside the member's web of trust:
     /// not from the member, a follow, or a follow of a follow, unless it is a
     /// direct reply to one of the member's own notes.
     fn suppressed(
@@ -332,16 +344,18 @@ impl View {
 
     /// How many events of `kind` the store holds (the owner's dashboard).
     pub fn count_kind(&self, kind: u16) -> usize {
-        self.store
-            .count(&Filter::new().kind(Kind::from(kind)), |_, _| true)
-            .unwrap_or(0)
+        or_log(
+            "count",
+            self.store
+                .count(&Filter::new().kind(Kind::from(kind)), |_, _| true),
+        )
     }
 
     pub fn file_bytes(&self) -> u64 {
-        self.store.file_bytes().unwrap_or(0)
+        or_log("file_bytes", self.store.file_bytes())
     }
 
-    /// The entitlement rule, as in Go torii's isolation.go: your own events,
+    /// The entitlement rule: your own events,
     /// your follows' events, and inbox kinds (or gift wraps) that p-tag you.
     /// A NIP-04 DM is its author's and its recipients' alone: following its
     /// author doesn't show it to you, since even its ciphertext says who is
@@ -361,8 +375,7 @@ impl View {
         }
         if self
             .follows
-            .read()
-            .unwrap()
+            .reading()
             .get(&me)
             .is_some_and(|(_, f)| f.contains(&ev.pubkey))
         {
@@ -378,7 +391,7 @@ impl View {
     /// a connection authenticated as (NIP-42 allows several).
     pub fn can_serve(&self, ms: &[Member], ev: &Event) -> bool {
         !torii_store::expired(ev, Timestamp::now().as_secs())
-            && self.visible_any(ms, ev, |id| self.store.get(id).ok().flatten())
+            && self.visible_any(ms, ev, |id| or_log("get", self.store.get(id)))
     }
 
     /// The page size a REQ gets: the filter's limit, capped by torii's.
@@ -397,7 +410,7 @@ impl View {
         let by_id = filter.ids.is_some();
         self.store.query(filter, limit, |e, r| {
             (by_id && !kinds::is_private(e.kind.as_u16()))
-                || self.visible_any(ms, e, |id| r.get(id).ok().flatten())
+                || self.visible_any(ms, e, |id| or_log("get", r.get(id)))
         })
     }
 
@@ -408,7 +421,7 @@ impl View {
             return Ok(0);
         }
         self.store.count(filter, |e, r| {
-            self.visible_any(ms, e, |id| r.get(id).ok().flatten())
+            self.visible_any(ms, e, |id| or_log("get", r.get(id)))
         })
     }
 
@@ -420,7 +433,7 @@ impl View {
         Ok(self
             .store
             .query(filter, usize::MAX, |e, r| {
-                self.visible_any(ms, e, |id| r.get(id).ok().flatten())
+                self.visible_any(ms, e, |id| or_log("get", r.get(id)))
             })?
             .into_iter()
             .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
@@ -430,7 +443,7 @@ impl View {
     /// Whether an event is stored. For fetching only what's missing; never
     /// served from here.
     pub fn has(&self, id: &EventId) -> bool {
-        self.store.get(id).ok().flatten().is_some()
+        or_log("get", self.store.get(id)).is_some()
     }
 
     /// Whether anything matches `filter`. Same use.
@@ -445,15 +458,13 @@ impl View {
         let f = Filter::new()
             .author(member)
             .kinds(kinds.iter().map(|k| Kind::from(*k)));
-        self.store.query(&f, limit, |_, _| true).unwrap_or_default()
+        or_log("query", self.store.query(&f, limit, |_, _| true))
     }
 
     /// (created_at, id) of up to `cap` stored events matching `filter`,
     /// unscoped: what torii already holds, for reconciling with a relay.
     pub fn local_ids(&self, filter: &Filter, cap: usize) -> Vec<(u64, [u8; 32])> {
-        self.store
-            .query(filter, cap, |_, _| true)
-            .unwrap_or_default()
+        or_log("query", self.store.query(filter, cap, |_, _| true))
             .into_iter()
             .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
             .collect()
@@ -546,7 +557,7 @@ impl View {
             .into_iter()
             .filter_map(|pk| self.access.admit(pk))
             .collect();
-        self.visible_any(&ms, ev, |id| self.store.get(id).ok().flatten())
+        self.visible_any(&ms, ev, |id| or_log("get", self.store.get(id)))
     }
 
     fn store_event(&self, ev: &Event) -> Result<Saved> {
@@ -656,11 +667,11 @@ mod tests {
         // Unfollowing someone with a huge list: everything found, the set
         // much smaller. Accepted.
         assert!(v.set_wot(m, set(1_000), cover(9, 9)));
-        assert_eq!(v.wot.read().unwrap()[&m].len(), 1_000);
+        assert_eq!(v.wot.reading()[&m].len(), 1_000);
         // Following nobody hides nothing.
         assert!(v.set_wot(m, set(0), cover(0, 0)));
         v.retain_wot(&[]);
-        assert!(v.wot.read().unwrap().is_empty());
+        assert!(v.wot.reading().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

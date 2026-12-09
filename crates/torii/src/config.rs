@@ -1,4 +1,4 @@
-//! torii's config.toml. Unknown keys are ignored, so a Go torii config loads
+//! torii's config.toml. Unknown keys are ignored, so an older config loads
 //! unchanged, but each is named in a warning, since a misspelled key is
 //! otherwise a setting that silently does nothing.
 
@@ -78,7 +78,7 @@ pub struct Member {
     pub ingest: Option<bool>,
 }
 
-/// `[ingest]`. Zero or missing values take Go torii's defaults in [`Config::load`].
+/// `[ingest]`. Zero or missing values take the defaults in [`Config::load`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct Ingest {
     #[serde(default)]
@@ -162,7 +162,7 @@ fn default_socks5() -> String {
 pub struct Retention {
     #[serde(default)]
     pub default_days: u64,
-    /// 0 means no cap; missing means 10, as in Go torii.
+    /// 0 means no cap; missing means 10.
     #[serde(default = "default_global_max_gb")]
     pub global_max_gb: u64,
     #[serde(default)]
@@ -198,6 +198,7 @@ pub struct RetentionTier {
 }
 
 use crate::kinds::{DEFAULT_INGEST, TIER_LONG, TIER_MEDIA, TIER_NOTES};
+use crate::util::{Locked as _, Shared as _};
 
 /// The default retention tiers: notes 30 days, media 90, long-form 365.
 fn default_tiers() -> Vec<RetentionTier> {
@@ -325,7 +326,7 @@ impl Config {
         let r = &mut cfg.retention;
         fix(&mut r.default_days, 90, 36500);
         fix(&mut r.gc_interval_minutes, 60, 10080);
-        // As in Go torii: no tiers means the default tiers, and a tier without
+        // No tiers means the default tiers, and a tier without
         // days uses default_days.
         if r.tiers.as_ref().is_none_or(Vec::is_empty) {
             r.tiers = Some(default_tiers());
@@ -362,8 +363,7 @@ impl Config {
         )
     }
 
-    /// Regular kinds that age out, with their windows in days, as Go torii
-    /// has it: every kind in a tier, and every ingested kind at the default
+    /// Regular kinds that age out, with their windows in days: every kind in a tier, and every ingested kind at the default
     /// window, except pinned ones. Other kinds (DMs among them) are never
     /// age-pruned.
     pub fn retention_windows(&self) -> std::collections::HashMap<u16, u64> {
@@ -440,7 +440,7 @@ impl Config {
             .collect()
     }
 
-    /// The owner: `[dashboard] owner`, else the first member (as in Go torii).
+    /// The owner: `[dashboard] owner`, else the first member.
     pub fn owner(&self) -> Option<PublicKey> {
         PublicKey::parse(&self.dashboard.owner)
             .ok()
@@ -494,7 +494,7 @@ impl Live {
 
     /// The config in effect.
     pub fn get(&self) -> std::sync::Arc<Config> {
-        self.cur.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.cur.reading().clone()
     }
 
     /// If the file changed since it was last read, load it and return the
@@ -508,9 +508,7 @@ impl Live {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) if !now => return None,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                self.seen.lock().unwrap_or_else(|e| e.into_inner())
-            }
+            Err(std::sync::TryLockError::WouldBlock) => self.seen.locked(),
         };
         if !now && seen.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
             return None;
@@ -542,7 +540,7 @@ impl Live {
     /// Load the file now, as after torii saved it: an error is returned, and
     /// the settings in effect are kept.
     pub fn reload(&self) -> Result<std::sync::Arc<Config>> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.seen.locked();
         let st = stamp(&self.path);
         let cfg = Config::load(&self.path)?;
         seen.stamp = st;
@@ -552,7 +550,7 @@ impl Live {
 
     fn set(&self, cfg: Config) -> std::sync::Arc<Config> {
         let cfg = std::sync::Arc::new(cfg);
-        *self.cur.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+        *self.cur.writing() = cfg.clone();
         cfg
     }
 }
@@ -599,7 +597,7 @@ pub fn change_members(path: &Path, f: impl FnOnce(&mut Vec<PublicKey>)) -> Resul
 /// NIP-86 change at the same moment can't drop one another.
 pub fn edit(path: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
     static EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_at_a_time = EDITS.locked();
     let text = std::fs::read_to_string(path)?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing config")?;
     f(&mut doc)?;
@@ -821,9 +819,51 @@ mod tests {
     #[test]
     fn the_example_configs_load_without_warnings() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Both match the defaults, and neither sets the default lists, so a
+        // change to those reaches everyone who started from them.
+        let bare = load_text("bare", "").unwrap();
+        let settled = |c: &Config| {
+            let i = &c.ingest;
+            let mut w: Vec<_> = c.retention_windows().into_iter().collect();
+            w.sort_unstable();
+            format!(
+                "{:?} {} {} {} {} {} {} {} {} {} {} {w:?} {:?}",
+                i.kinds,
+                i.refresh_minutes,
+                i.initial_lookback_hours,
+                i.backfill_page_size,
+                i.backfill_max_pages,
+                i.max_authors_per_req,
+                i.negentropy_sync,
+                i.reconcile_hours,
+                i.avoid_dead_relays,
+                c.retention.default_days,
+                c.retention.global_max_gb,
+                c.discovery.relays,
+            )
+        };
         for name in ["config.example.toml", "config.docker.toml.example"] {
             let cfg = Config::load(&root.join(name)).unwrap();
             assert!(cfg.warnings.is_empty(), "{name}: {:?}", cfg.warnings);
+            assert_eq!(
+                settled(&cfg),
+                settled(&bare),
+                "{name} differs from the defaults"
+            );
+            let doc: toml_edit::DocumentMut = std::fs::read_to_string(root.join(name))
+                .unwrap()
+                .parse()
+                .unwrap();
+            for (table, key) in [
+                ("ingest", "kinds"),
+                ("retention", "tiers"),
+                ("discovery", "relays"),
+            ] {
+                assert!(
+                    doc.get(table).and_then(|t| t.get(key)).is_none(),
+                    "{name} pins {table}.{key}"
+                );
+            }
         }
     }
 

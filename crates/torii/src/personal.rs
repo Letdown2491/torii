@@ -1,13 +1,13 @@
 //! Per-member state the dashboard keeps beside the store: dismissed inbox
 //! items, references decrypted from private lists, and where recent posts
-//! were delivered. Each lives in a JSON file in the data dir, with Go torii's
-//! file names and formats, so state carries over when a data dir moves from
-//! the Go build to this one.
+//! were delivered. Each lives in a JSON file in the data dir, with the
+//! file names and formats 0.38 used, so state carried over on the upgrade.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::util::Locked as _;
 use nostr::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,7 @@ struct PrivateRefs {
 pub struct Personal {
     dir: PathBuf,
     /// Comments kept as long as the article they're on: coordinate ->
-    /// comment id hex -> true (Go torii's protectedcomments.json).
+    /// comment id hex -> true (protectedcomments.json).
     comments: Mutex<HashMap<String, HashMap<String, bool>>>,
     comments_dirty: std::sync::atomic::AtomicBool,
     /// member hex -> event id hex -> true
@@ -86,7 +86,7 @@ impl Personal {
     /// may be in someone else's view. Ignored past the cap.
     pub fn dismiss(&self, member: &PublicKey, id: &EventId) -> std::io::Result<()> {
         let snapshot = {
-            let mut d = self.dismissed.lock().unwrap();
+            let mut d = self.dismissed.locked();
             let mine = d.entry(member.to_hex()).or_default();
             let id = id.to_hex();
             if !mine.contains_key(&id) && mine.len() >= MAX_DISMISSED_PER_MEMBER {
@@ -101,8 +101,7 @@ impl Personal {
     /// The ids a member has dismissed.
     pub fn dismissed(&self, member: &PublicKey) -> HashSet<EventId> {
         self.dismissed
-            .lock()
-            .unwrap()
+            .locked()
             .get(&member.to_hex())
             .into_iter()
             .flat_map(|m| m.keys())
@@ -126,7 +125,7 @@ impl Personal {
             .take(MAX_PRIVATE_REFS_PER_MEMBER)
             .collect();
         let snapshot = {
-            let mut p = self.private.lock().unwrap();
+            let mut p = self.private.locked();
             p.insert(member.to_hex(), PrivateRefs { tags: kept });
             serde_json::to_vec(&*p)?
         };
@@ -136,7 +135,7 @@ impl Personal {
     /// Keep `ids`, the current comments on the article at `coord`, from
     /// retention. Replaces the article's set, so removed comments drop out.
     pub fn protect_comments(&self, coord: &str, ids: &[EventId]) {
-        let mut c = self.comments.lock().unwrap();
+        let mut c = self.comments.locked();
         if !c.contains_key(coord) && c.len() >= MAX_PROTECTED_COORDS {
             eprintln!(
                 "comments: at the {MAX_PROTECTED_COORDS}-coordinate protection cap; {coord} not kept past pruning"
@@ -167,7 +166,7 @@ impl Personal {
     /// Stop keeping comments on a member's articles that are gone.
     pub fn forget_articles(&self, member: &PublicKey, live: &HashSet<String>) {
         let hex = member.to_hex();
-        let mut c = self.comments.lock().unwrap();
+        let mut c = self.comments.locked();
         let before = c.len();
         c.retain(|coord, _| coord.split(':').nth(1) != Some(hex.as_str()) || live.contains(coord));
         if c.len() != before {
@@ -184,7 +183,7 @@ impl Personal {
         {
             return;
         }
-        let bytes = serde_json::to_vec(&*self.comments.lock().unwrap());
+        let bytes = serde_json::to_vec(&*self.comments.locked());
         if let Ok(b) = bytes {
             let _ = save_atomic(&self.dir.join(COMMENTS), &b);
         }
@@ -197,8 +196,7 @@ impl Personal {
     /// Every member's private-list references, to fetch at startup.
     pub fn all_private_refs(&self) -> Vec<Vec<String>> {
         self.private
-            .lock()
-            .unwrap()
+            .locked()
             .values()
             .flat_map(|r| r.tags.iter().cloned())
             .collect()
@@ -210,8 +208,7 @@ impl Personal {
     pub fn protected_ids(&self) -> HashSet<EventId> {
         let mut out: HashSet<EventId> = self
             .private
-            .lock()
-            .unwrap()
+            .locked()
             .values()
             .flat_map(|r| r.tags.iter())
             .filter(|t| t[0] == "e")
@@ -219,8 +216,7 @@ impl Personal {
             .collect();
         out.extend(
             self.comments
-                .lock()
-                .unwrap()
+                .locked()
                 .values()
                 .flat_map(|ids| ids.keys())
                 .filter_map(|h| EventId::from_hex(h).ok()),
@@ -251,7 +247,7 @@ impl Personal {
             relays: (!relays.is_empty()).then_some(relays),
         };
         let snapshot = {
-            let mut b = self.blasts.lock().unwrap();
+            let mut b = self.blasts.locked();
             let ring = b.entry(rec.pubkey.clone()).or_default();
             ring.push(rec);
             if ring.len() > BLAST_HISTORY {
@@ -268,8 +264,7 @@ impl Personal {
     /// A member's recent deliveries, by event id.
     pub fn blasts(&self, member: &PublicKey) -> HashMap<String, BlastRecord> {
         self.blasts
-            .lock()
-            .unwrap()
+            .locked()
             .get(&member.to_hex())
             .into_iter()
             .flatten()

@@ -1,4 +1,4 @@
-//! torii, the Rust port: a private relay for a small group. Members sign in
+//! torii: a private relay for you and people you trust. Members sign in
 //! with NIP-42 and each sees only their own events, their follows' events and
 //! what is addressed to them.
 
@@ -44,7 +44,7 @@ use crate::config::Config;
 use crate::scope::{Access, View};
 
 /// Where relay lists and follow lists are looked up when `[discovery] relays`
-/// is empty, as in Go torii.
+/// is empty.
 pub const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
     "wss://purplepag.es",
     "wss://nos.lol",
@@ -135,7 +135,7 @@ impl AppState {
     }
 }
 
-/// Command-line flags, as Go torii takes them (`-config x`, `--config=x`).
+/// Command-line flags (`-config x`, `--config=x`).
 struct Args {
     config: PathBuf,
     /// Probe `/healthz` and exit 0 or 1, for container health checks.
@@ -160,7 +160,8 @@ fn args() -> Args {
                     }
                 }
                 "health" => out.health = true,
-                // Go's switch for its SDK's logs; nothing to quiet here.
+                // 0.38's switch for its library's logs. Accepted and ignored,
+                // so service files that pass it still start.
                 "verbose" => {}
                 _ => {
                     eprintln!("unknown flag {a}; usage: torii [-config path] [-health]");
@@ -212,7 +213,7 @@ fn non_loopback(addr: &str) -> bool {
     }
 }
 
-/// Go torii's startup warnings about settings that quietly break things.
+/// Startup warnings about settings that quietly break things.
 fn warn_about(cfg: &Config) {
     let tls = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
     if !cfg.trusted_proxies.is_empty() && !tls {
@@ -269,7 +270,7 @@ async fn root(
         let Some(slot) = state.conn_limit.acquire(peer.ip(), &headers) else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         };
-        // Go torii's (khatru's) cap: a bigger message ends the connection
+        // A bigger message ends the connection
         // before it is buffered, AUTH or not.
         return ws
             .max_message_size(MAX_MESSAGE_BYTES)

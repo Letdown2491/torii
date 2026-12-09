@@ -1,13 +1,12 @@
-//! How well each source relay feeds torii, as Go torii's profile package and
-//! reputation.go measure it.
+//! How well each source relay feeds torii.
 //!
 //! The [`Profiler`] covers the current routing generation: for each relay the
 //! feed subscribes to, how many authors it was asked about, how many events
 //! it delivered, how long its first EOSE took and when it last delivered,
 //! and whether it speaks NIP-77. The owner's dashboard shows it.
 //!
-//! The [`Reputation`] outlives restarts (relay-reputation.json, Go's file
-//! and format). Every few minutes each relay's new deliveries become one
+//! The [`Reputation`] outlives restarts (relay-reputation.json, in the
+//! format 0.38 wrote). Every few minutes each relay's new deliveries become one
 //! sample of an average. A relay that has delivered next to nothing across
 //! enough recent samples is dead weight, and routing avoids it while
 //! `avoid_dead_relays` is on. A verdict expires after six hours so the relay
@@ -18,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::util::Locked as _;
 use serde::{Deserialize, Serialize};
 
 /// A routed relay with nothing delivered this long after its subscription
@@ -72,12 +72,17 @@ pub struct Totals {
 
 impl Profiler {
     /// A new routing table: relays not subscribed under it stop counting.
+    /// Relays the previous one didn't use either are forgotten, so a long
+    /// run's churn of follows' relays doesn't pile up.
     pub fn start_generation(&self) {
-        self.inner.lock().unwrap().generation += 1;
+        let mut p = self.inner.locked();
+        let prev = p.generation;
+        p.relays.retain(|_, s| s.generation >= prev);
+        p.generation += 1;
     }
 
     pub fn on_subscribe(&self, url: &str, authors: usize) {
-        let mut p = self.inner.lock().unwrap();
+        let mut p = self.inner.locked();
         let generation = p.generation;
         let s = p
             .relays
@@ -90,7 +95,7 @@ impl Profiler {
     }
 
     pub fn on_event(&self, url: &str) {
-        let mut p = self.inner.lock().unwrap();
+        let mut p = self.inner.locked();
         let s = p
             .relays
             .entry(url.to_string())
@@ -101,7 +106,7 @@ impl Profiler {
 
     /// The relay's first EOSE this generation, `latency` after subscribing.
     pub fn on_eose(&self, url: &str, latency: Duration) {
-        let mut p = self.inner.lock().unwrap();
+        let mut p = self.inner.locked();
         if let Some(s) = p.relays.get_mut(url)
             && !s.eosed
         {
@@ -114,7 +119,7 @@ impl Profiler {
     /// worked keeps its standing through one failed pass (a flaky circuit
     /// or a restart); two in a row, or a first failure, mark it incapable.
     pub fn on_negentropy(&self, url: &str, supported: bool, gained: u64) {
-        let mut p = self.inner.lock().unwrap();
+        let mut p = self.inner.locked();
         let s = p
             .relays
             .entry(url.to_string())
@@ -136,7 +141,7 @@ impl Profiler {
     /// Whether to skip asking `url` for a reconcile: it was found incapable
     /// less than `recheck` ago. Capable relays are never skipped.
     pub fn neg_skip(&self, url: &str, recheck: Duration) -> bool {
-        let p = self.inner.lock().unwrap();
+        let p = self.inner.locked();
         p.relays.get(url).is_some_and(|s| {
             s.neg_checked
                 && !s.neg_supported
@@ -146,7 +151,7 @@ impl Profiler {
 
     /// This generation's relays, most productive first.
     pub fn snapshot(&self) -> Vec<RelayStat> {
-        let p = self.inner.lock().unwrap();
+        let p = self.inner.locked();
         let mut out: Vec<RelayStat> = p
             .relays
             .values()
@@ -250,7 +255,7 @@ impl Reputation {
     /// Record a relay's cumulative delivered count; what's new since the last
     /// sample is one observation.
     pub fn sample(&self, url: &str, cumulative: u64) {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.inner.locked();
         let prev = r.last.insert(url.to_string(), cumulative).unwrap_or(0);
         // A count that went down was reset (a new run): it's all new.
         let delta = if cumulative < prev {
@@ -280,6 +285,7 @@ impl Reputation {
                         break;
                     };
                     r.m.remove(&oldest);
+                    r.last.remove(&oldest);
                 }
             }
         }
@@ -289,7 +295,7 @@ impl Reputation {
     /// Proven to deliver next to nothing: enough samples, a low average, and
     /// sampled recently enough that the verdict still holds.
     pub fn is_empty(&self, url: &str) -> bool {
-        let r = self.inner.lock().unwrap();
+        let r = self.inner.locked();
         let Some(rep) = r.m.get(url) else {
             return false;
         };
@@ -300,7 +306,7 @@ impl Reputation {
 
     pub fn save(&self) {
         let bytes = {
-            let mut r = self.inner.lock().unwrap();
+            let mut r = self.inner.locked();
             if !r.dirty {
                 return;
             }
@@ -349,6 +355,19 @@ mod tests {
         let again = Reputation::load(dir.join(REPUTATION_FILE));
         assert!(again.is_empty("wss://empty"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_profiler_forgets_relays_two_generations_unused() {
+        let p = Profiler::default();
+        p.start_generation();
+        p.on_subscribe("wss://a", 1);
+        p.on_subscribe("wss://b", 1);
+        p.start_generation();
+        p.on_subscribe("wss://a", 1);
+        p.start_generation();
+        let kept: Vec<String> = p.inner.locked().relays.keys().cloned().collect();
+        assert_eq!(kept, vec!["wss://a".to_string()]);
     }
 
     #[test]

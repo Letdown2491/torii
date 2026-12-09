@@ -1,7 +1,7 @@
-//! Dashboard sign-in, as in Go torii's dashboard/auth.go. The browser signs a
-//! NIP-98 event (kind 27235) for `POST /api/login` with its NIP-07 extension;
+//! Dashboard sign-in. The browser signs a NIP-98 event (kind 27235) for
+//! `POST /api/login`, with a NIP-07 extension or a NIP-46 remote signer;
 //! torii checks it, maps the key to a role and sets a session cookie, so the
-//! extension isn't asked again on every poll. Sessions live in memory: a
+//! signer isn't asked again on every poll. Sessions live in memory: a
 //! restart signs everyone out.
 
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ use serde_json::json;
 
 use super::{Dash, json_ok, text_error};
 use crate::config::Config;
+use crate::util::Locked as _;
 
 pub const SESSION_COOKIE: &str = "torii_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -62,7 +63,7 @@ pub struct Sessions(Mutex<Inner>);
 impl Sessions {
     fn create(&self, pk: PublicKey) -> String {
         let tok = super::random_hex::<32>();
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.locked();
         let now = Instant::now();
         s.sessions.retain(|_, (_, exp)| *exp > now);
         s.sessions.insert(tok.clone(), (pk, now + SESSION_TTL));
@@ -70,7 +71,7 @@ impl Sessions {
     }
 
     pub fn lookup(&self, tok: &str) -> Option<PublicKey> {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.locked();
         let (pk, exp) = *s.sessions.get(tok)?;
         if Instant::now() > exp {
             s.sessions.remove(tok);
@@ -80,7 +81,7 @@ impl Sessions {
     }
 
     fn drop_session(&self, tok: &str) {
-        self.0.lock().unwrap().sessions.remove(tok);
+        self.0.locked().sessions.remove(tok);
     }
 }
 

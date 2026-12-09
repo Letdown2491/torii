@@ -2,7 +2,7 @@
 //! subscription open.
 //!
 //! Each relay gets one connection, shared by every request to it and kept
-//! open while it's in use, as Go torii's pool does. A relay that refuses a
+//! open while it's in use. A relay that refuses a
 //! connection goes in the penalty box: no dial is tried for 30 s × 1.5 per
 //! failure in a row, up to 10 minutes, so a dead relay in someone's list
 //! isn't redialed for every event.
@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::net;
+use crate::util::Locked as _;
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(20);
 /// A connection that has been quiet this long is pinged if something is
@@ -96,7 +97,7 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
     // A host that won't answer is the same host whatever the path.
     let host = host_key(url).unwrap_or_else(|| key.clone());
     let slot = {
-        let mut conns = POOL.conns.lock().unwrap();
+        let mut conns = POOL.conns.locked();
         if conns.len() >= SWEEP_AT && !conns.contains_key(&key) {
             sweep(&mut conns);
         }
@@ -112,7 +113,7 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
         }
         let _ = c.tx.send(Cmd::Shutdown);
     }
-    if let Some((_, until)) = POOL.penalty.lock().unwrap().get(&host)
+    if let Some((_, until)) = POOL.penalty.locked().get(&host)
         && *until > Instant::now()
     {
         let left = until.duration_since(Instant::now()).as_secs();
@@ -120,13 +121,13 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
     }
     match net::connect(url, isolation).await {
         Ok(ws) => {
-            POOL.penalty.lock().unwrap().remove(&host);
+            POOL.penalty.locked().remove(&host);
             let c = run_conn(ws, tor);
             *slot = Some(c.clone());
             Ok(c)
         }
         Err(e) => {
-            let mut p = POOL.penalty.lock().unwrap();
+            let mut p = POOL.penalty.locked();
             if p.len() >= SWEEP_AT {
                 // A penalty long over has nothing left to say.
                 let stale = Instant::now() - Duration::from_secs_f64(PENALTY_MAX * 2.0);
@@ -181,7 +182,7 @@ const NEG_NEED_MAX: usize = 50_000;
 /// Close every connection that doesn't go through Tor, now that it is on.
 /// Their subscriptions end, and redial through the proxy.
 pub async fn close_direct() {
-    let slots: Vec<_> = POOL.conns.lock().unwrap().values().cloned().collect();
+    let slots: Vec<_> = POOL.conns.locked().values().cloned().collect();
     let mut n = 0;
     for slot in slots {
         // Waits for a dial in progress, so it can't slip through.

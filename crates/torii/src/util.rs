@@ -57,3 +57,35 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     })
 }
+
+/// Lock a mutex, recovering it if a thread panicked while holding it.
+/// torii's shared state is caches and counters that stay usable after a
+/// panicked update, and one panic must not turn into a panic on every later
+/// request.
+pub trait Locked<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> Locked<T> for std::sync::Mutex<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// [`Locked`] for a read-write lock.
+pub trait Shared<T> {
+    fn reading(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn writing(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+
+impl<T> Shared<T> for std::sync::RwLock<T> {
+    fn reading(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn writing(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}

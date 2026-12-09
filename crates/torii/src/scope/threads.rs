@@ -2,15 +2,16 @@
 //! them reach the member even without a mention, capped and pruned.
 
 use super::*;
+use crate::util::Shared as _;
 
 impl View {
-    /// Load Go torii's threads.json: member hex -> event id hex -> true.
+    /// Load threads.json (0.38's format): member hex -> event id hex -> true.
     /// False if the file doesn't parse.
     pub fn load_threads(&self, json: &[u8]) -> bool {
         let Ok(raw) = serde_json::from_slice::<HashMap<String, HashMap<String, bool>>>(json) else {
             return false;
         };
-        let mut t = self.threads.write().unwrap();
+        let mut t = self.threads.writing();
         for (member, ids) in raw {
             if let Ok(m) = PublicKey::from_hex(&member) {
                 let set: HashSet<EventId> = ids
@@ -33,8 +34,7 @@ impl View {
         }
         let raw: HashMap<String, HashMap<String, bool>> = self
             .threads
-            .read()
-            .unwrap()
+            .reading()
             .iter()
             .map(|(m, ids)| (m.to_hex(), ids.iter().map(|i| (i.to_hex(), true)).collect()))
             .collect();
@@ -47,7 +47,7 @@ impl View {
         if ids.is_empty() {
             return;
         }
-        let mut all = self.threads.write().unwrap();
+        let mut all = self.threads.writing();
         // Copied only if a reader still holds the old snapshot.
         let set = std::sync::Arc::make_mut(all.entry(member).or_default());
         let before = set.len();
@@ -77,8 +77,7 @@ impl View {
     pub fn prune_threads(&self) -> usize {
         let snapshot: Vec<(PublicKey, Vec<EventId>)> = self
             .threads
-            .read()
-            .unwrap()
+            .reading()
             .iter()
             .map(|(pk, s)| (*pk, s.iter().copied().collect()))
             .collect();
@@ -89,13 +88,13 @@ impl View {
                 continue;
             }
             let keep: HashSet<EventId> = ids.into_iter().collect();
-            let mut all = self.threads.write().unwrap();
+            let mut all = self.threads.writing();
             if let Some(s) = all.get_mut(&pk) {
                 // Ids granted meanwhile are kept: only those checked and gone
                 // are dropped.
                 let set = std::sync::Arc::make_mut(s);
                 let n = set.len();
-                set.retain(|id| keep.contains(id) || self.store.get(id).ok().flatten().is_some());
+                set.retain(|id| keep.contains(id) || or_log("get", self.store.get(id)).is_some());
                 dropped += n - set.len();
             }
         }
@@ -108,8 +107,7 @@ impl View {
 
     pub(super) fn in_thread(&self, m: &Member, id: &EventId) -> bool {
         self.threads
-            .read()
-            .unwrap()
+            .reading()
             .get(&m.pubkey())
             .is_some_and(|s| s.contains(id))
     }

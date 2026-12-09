@@ -1,7 +1,7 @@
 //! The outbox: torii as a keyless write proxy. When a member publishes a
 //! signed event, torii sends that same event on to the member's NIP-65 write
-//! relays, and for replies, mentions, reactions and reposts to each tagged
-//! person's read relays. Gift wraps (NIP-17) go only to their recipients'
+//! relays, and for replies, mentions, reactions, reposts and highlights to
+//! each tagged person's read relays (see [`kinds::is_notify`]). Gift wraps (NIP-17) go only to their recipients'
 //! kind:10050 DM relays, and a wrap for a non-member is routed but not kept.
 //! torii never signs anything.
 
@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::kinds;
 use crate::scope::View;
+use crate::util::{Locked as _, Shared as _};
 use crate::{net, pool};
 
 const BLAST_RATE_MAX: usize = 60; // events a member may fan out per window
@@ -171,7 +172,7 @@ impl Outbox {
         // The wrap's author is a throwaway key: the gate is the member's
         // connection, so rate-limit by who sent it.
         let verdict = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.locked();
             if s.dm_seen.contains(&ev.id) {
                 DmSend::Duplicate
             } else if !s.dm_rate.allow(who, DM_RATE_MAX) {
@@ -204,7 +205,7 @@ impl Outbox {
         }
         // The budget is the publishing member's, whoever wrote the event:
         // one member re-sending another's posts spends their own.
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.locked();
         let st = &mut *st;
         let (queue, draining) = st.queued.entry(who).or_default();
         if queue.is_empty() && st.blast_rate.allow(who, BLAST_RATE_MAX) {
@@ -234,7 +235,7 @@ impl Outbox {
         loop {
             tokio::time::sleep(step).await;
             let next = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 let st = &mut *st;
                 let Some((queue, draining)) = st.queued.get_mut(&who) else {
                     return;
@@ -358,10 +359,12 @@ impl Outbox {
             eprintln!("dm: no DM relays for gift wrap {short}, not routed");
             return;
         }
-        // No record of where it went: that would be a trail of who gets DMs.
+        // Unlike a blast, nothing is saved about where it went: the
+        // dashboard's delivery record would be a trail of who gets DMs. The
+        // log line says only how many relays took it.
         let (ok, failed) = pool::publish_many(&set.out, &ev).await;
         eprintln!(
-            "dm: routed gift wrap {short} to {}/{} DM relays",
+            "dm: routed a gift wrap to {}/{} DM relays",
             ok.len(),
             ok.len() + failed.len()
         );
@@ -369,11 +372,11 @@ impl Outbox {
 
     /// Use these discovery relays from now on.
     pub fn set_discovery(&self, relays: Vec<String>) {
-        *self.discovery.write().unwrap() = relays;
+        *self.discovery.writing() = relays;
     }
 
     fn discovery(&self) -> Vec<String> {
-        self.discovery.read().unwrap().clone()
+        self.discovery.reading().clone()
     }
 
     /// (read, write) relays from someone's kind:10002: torii's copy, else one
@@ -451,8 +454,7 @@ impl Outbox {
         let key = (pk, kind.as_u16());
         if self
             .state
-            .lock()
-            .unwrap()
+            .locked()
             .no_list
             .get(&key)
             .is_some_and(|t| t.elapsed() < NEGATIVE_TTL)
@@ -467,7 +469,7 @@ impl Outbox {
         }
         let found = lookup();
         if found.is_none() {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.locked();
             if s.no_list.len() > 10_000 {
                 s.no_list.clear();
             }

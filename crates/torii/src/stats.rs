@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::util::Locked as _;
 use tokio::sync::Notify;
 
 /// The dashboard's control buttons and settings saves.
@@ -21,7 +22,7 @@ pub struct Wake {
     pub reconcile: Notify,
 }
 
-/// Minutes the ingest sparkline covers, as in Go torii.
+/// Minutes the ingest sparkline covers.
 const SERIES_MINUTES: usize = 30;
 
 /// Ingest counters for the owner's dashboard.
@@ -46,7 +47,7 @@ impl IngestStats {
     /// Count one newly stored event.
     pub fn record(&self) {
         self.ingested.fetch_add(1, Ordering::Relaxed);
-        if let Some(last) = self.series.lock().unwrap().back_mut() {
+        if let Some(last) = self.series.locked().back_mut() {
             *last += 1;
         }
     }
@@ -64,12 +65,12 @@ impl IngestStats {
     }
 
     pub fn series(&self) -> Vec<u32> {
-        self.series.lock().unwrap().iter().copied().collect()
+        self.series.locked().iter().copied().collect()
     }
 
     /// Start a new minute.
     fn tick(&self) {
-        let mut s = self.series.lock().unwrap();
+        let mut s = self.series.locked();
         s.pop_front();
         s.push_back(0);
     }
