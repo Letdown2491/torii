@@ -70,6 +70,15 @@ header{display:flex;align-items:center;gap:.85rem;padding:1.7rem 0 1.4rem}
 .empty{background:var(--panel);border:1px solid var(--shu);border-radius:12px;padding:1rem 1.15rem;margin:0 0 1.6rem;display:flex;align-items:center;gap:.8rem;font-size:13px}
 .empty b{color:var(--shu-ink)}
 .empty .btn{margin-left:auto;flex:none}
+.warmup .wu{flex:1;display:flex;flex-direction:column;gap:.6rem}
+.wusteps{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:.3rem}
+.wusteps li{padding-left:1.4rem;position:relative}
+.wusteps li::before{position:absolute;left:0;width:1rem;text-align:center}
+.wusteps li.done::before{content:"✓";color:var(--shu-ink)}
+.wusteps li.now::before{content:"●";color:var(--shu)}
+.wusteps li.next{color:var(--dim)}
+.wusteps li.next::before{content:"○"}
+.wusteps .dim{color:var(--dim)}
 th[data-sort]{user-select:none}
 .sortbtn{all:unset;cursor:pointer;color:inherit}
 .sortbtn:hover{color:var(--ink-2)}

@@ -79,6 +79,8 @@ pub struct AppState {
     pub wake: stats::Wake,
     pub personal: Arc<personal::Personal>,
     pub ingest_stats: Arc<stats::IngestStats>,
+    /// The first pass after setup, for the dashboard.
+    pub warmup: stats::WarmupTracker,
     /// How the current routing's relays are doing.
     pub profiler: Arc<profile::Profiler>,
     /// Which relays have proven to deliver nothing, across restarts.
@@ -523,6 +525,7 @@ async fn main() -> anyhow::Result<()> {
         wake: stats::Wake::default(),
         personal,
         ingest_stats: Arc::default(),
+        warmup: Default::default(),
         profiler: Arc::default(),
         hydrator: Arc::default(),
         threads: Arc::default(),

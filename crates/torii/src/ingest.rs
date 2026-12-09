@@ -52,6 +52,9 @@ const MAX_DM_RELAYS: usize = 8;
 /// Authors per relay-list prefetch query.
 const PREFETCH_CHUNK: usize = 500;
 const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest the first pass's history may keep the dashboard's warm-up
+/// note up: a relay that never answers shouldn't.
+const WARMUP_MAX: Duration = Duration::from_secs(180);
 const BACKFILL_PAGE_TIMEOUT: Duration = Duration::from_secs(90);
 const BACKFILL_CONCURRENCY: usize = 8;
 const WOT_REFRESH: Duration = Duration::from_secs(3600);
@@ -135,9 +138,17 @@ impl Ingest {
                     running = false;
                 }
             } else {
+                if first {
+                    let cfg = self.conf();
+                    self.state
+                        .warmup
+                        .begin(&cfg.data_dir, cfg.member_keys().len());
+                }
                 let authors = self.resolve_authors().await;
                 if first {
+                    self.state.warmup.relay_lists(authors.len());
                     self.clone().start(authors, false).await;
+                    tokio::spawn(self.clone().watch_warmup());
                     (first, running) = (false, true);
                 } else if authors.is_empty() {
                     eprintln!("ingest: no authors resolved yet (follow lists not found)");
@@ -162,6 +173,22 @@ impl Ingest {
                 _ = tokio::time::sleep(every) => false,
                 _ = self.state.wake.resolve.notified() => true,
             };
+        }
+    }
+
+    /// Follow the first pass's relays until each has sent what it had
+    /// (or proved dead weight), then end the warm-up. A relay that never
+    /// answers doesn't hold it up past `WARMUP_MAX`.
+    async fn watch_warmup(self: Arc<Self>) {
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let t = self.state.profiler.totals();
+            self.state.warmup.answered(t.answered);
+            if t.answered >= t.relays || started.elapsed() > WARMUP_MAX {
+                self.state.warmup.finish(&self.conf().data_dir);
+                return;
+            }
         }
     }
 
@@ -318,7 +345,7 @@ impl Ingest {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut fetched = 0;
+        let (mut fetched, mut checked, mut lists) = (0, 0, 0);
         for chunk in wanted.chunks(PREFETCH_CHUNK) {
             let f = Filter::new()
                 .authors(chunk.to_vec())
@@ -326,7 +353,10 @@ impl Ingest {
             for ev in pool::fetch_many(&plausible(&disc), &f, PREFETCH_TIMEOUT).await {
                 self.keep(&ev);
                 fetched += 1;
+                lists += usize::from(ev.kind == Kind::RelayList);
             }
+            checked += chunk.len();
+            self.state.warmup.checked(checked, lists);
         }
         eprintln!("ingest: prefetched {fetched} relay-list and profile events");
 
@@ -406,6 +436,9 @@ impl Ingest {
             dms.len()
         );
         self.state.ingest_stats.set_authors(authors.len());
+        self.state
+            .warmup
+            .history(feed.len(), cfg.ingest.initial_lookback_hours);
         *self.current.locked() = authors;
         *self.routing.locked() = feed;
         // Dropping the old set aborts the old generation's subscriptions.
