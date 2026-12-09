@@ -18,6 +18,17 @@ use crate::kinds;
 use crate::util::Shared as _;
 use torii_store::{Cursor, Reader, Store, Stub};
 
+/// Event bodies one REQ or COUNT may read. A filter that matches a large
+/// part of the store but little a member may see would otherwise hold a
+/// reader for the whole store; past this, a REQ ends with a plain EOSE (no
+/// NIP-67 "finish") and a COUNT is marked approximate.
+pub const SCAN_BUDGET: usize = 100_000;
+
+/// Events one negentropy session may cover, and event bodies it may read
+/// to find them. A bigger sync goes in parts (by time range, say).
+pub const NEG_MAX: usize = 500_000;
+pub const NEG_BUDGET: usize = 2_000_000;
+
 /// How far ahead of the clock an event from another relay may be dated.
 const MAX_FUTURE_SECS: u64 = 15 * 60;
 
@@ -402,13 +413,16 @@ impl View {
     /// REQ. A by-id lookup of a public event passes through: the caller
     /// already holds the id (a thread parent, a quoted note). Private kinds
     /// (DMs, author-only data) never do.
-    pub fn read(&self, ms: &[Member], filter: &Filter) -> Result<Vec<Event>> {
+    /// Each event comes as the JSON it is stored as, ready to send. True
+    /// with them if the scan stopped at [`SCAN_BUDGET`], so there may be
+    /// more.
+    pub fn read(&self, ms: &[Member], filter: &Filter) -> Result<(Vec<String>, bool)> {
         if matches_nothing(filter) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let limit = self.page_limit(filter);
         let by_id = filter.ids.is_some();
-        self.store.query(filter, limit, |e, r| {
+        self.store.query_json(filter, limit, SCAN_BUDGET, |e, r| {
             (by_id && !kinds::is_private(e.kind.as_u16()))
                 || self.visible_any(ms, e, |id| or_log("get", r.get(id)))
         })
@@ -416,28 +430,32 @@ impl View {
 
     /// COUNT: exactly how many events a REQ would let these members see, so
     /// it can never reveal anything a REQ wouldn't.
-    pub fn count(&self, ms: &[Member], filter: &Filter) -> Result<usize> {
+    /// True with the count if the scan stopped at [`SCAN_BUDGET`], so it is
+    /// a lower bound.
+    pub fn count(&self, ms: &[Member], filter: &Filter) -> Result<(usize, bool)> {
         if matches_nothing(filter) {
-            return Ok(0);
+            return Ok((0, false));
         }
-        self.store.count(filter, |e, r| {
+        self.store.count_within(filter, SCAN_BUDGET, |e, r| {
             self.visible_any(ms, e, |id| or_log("get", r.get(id)))
         })
     }
 
-    /// NIP-77 items: the members' scoped view, unlimited.
-    pub fn negentropy_items(&self, ms: &[Member], filter: &Filter) -> Result<Vec<(u64, [u8; 32])>> {
+    /// NIP-77 items: the members' scoped view.
+    /// None if there are more than [`NEG_MAX`], or finding them would read
+    /// more than [`NEG_BUDGET`] bodies: the client should sync in parts.
+    pub fn negentropy_items(
+        &self,
+        ms: &[Member],
+        filter: &Filter,
+    ) -> Result<Option<Vec<torii_store::IdAt>>> {
         if matches_nothing(filter) {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        Ok(self
-            .store
-            .query(filter, usize::MAX, |e, r| {
-                self.visible_any(ms, e, |id| or_log("get", r.get(id)))
-            })?
-            .into_iter()
-            .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
-            .collect())
+        let (items, cut) = self.store.query_ids(filter, NEG_MAX, NEG_BUDGET, |e, r| {
+            self.visible_any(ms, e, |id| or_log("get", r.get(id)))
+        })?;
+        Ok((!cut).then_some(items))
     }
 
     /// Whether an event is stored. For fetching only what's missing; never

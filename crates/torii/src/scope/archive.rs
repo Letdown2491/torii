@@ -23,7 +23,7 @@ impl View {
             .pubkey(me);
         let inbox_total = or_log("count", self.store.count(&inbox, |_, _| true));
         let shown = if self.wot_inbox() {
-            or_log("count", self.count(std::slice::from_ref(m), &inbox))
+            or_log("count", self.count(std::slice::from_ref(m), &inbox)).0
         } else {
             inbox_total
         };

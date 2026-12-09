@@ -51,12 +51,26 @@ pub const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
     "wss://relay.primal.net",
 ];
 
+/// A new event for live subscribers, serialized once for every connection
+/// it goes to.
+pub struct LiveEvent {
+    pub ev: Event,
+    pub json: String,
+}
+
+impl LiveEvent {
+    pub fn new(ev: Event) -> Self {
+        let json = ev.as_json();
+        Self { ev, json }
+    }
+}
+
 pub struct AppState {
     pub view: Arc<View>,
     pub outbox: Arc<outbox::Outbox>,
     /// The addresses torii answers to (see own.rs).
     pub own: Arc<own::OwnHosts>,
-    pub live: broadcast::Sender<Arc<Event>>,
+    pub live: broadcast::Sender<Arc<LiveEvent>>,
     pub config_path: PathBuf,
     /// The config at startup, for when the file can't be read later.
     /// The config torii started with: for settings that need a restart
@@ -503,6 +517,18 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    // Delivery records change with every post a member sends on: save them
+    // every few seconds rather than each time.
+    {
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let p = s.personal.clone();
+                let _ = tokio::task::spawn_blocking(move || p.save_blasts()).await;
+            }
+        });
+    }
     tokio::spawn(retention::compact_loop(state.clone()));
     tokio::spawn(state.ingest_stats.clone().run());
 
@@ -552,6 +578,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::task::block_in_place(|| {
             thread::flush(&s);
             s.reputation.save();
+            s.personal.save_blasts();
         });
     })
     .await?;
@@ -559,6 +586,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::task::block_in_place(|| {
         thread::flush(&state);
         state.reputation.save();
+        state.personal.save_blasts();
     });
     Ok(())
 }

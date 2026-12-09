@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 
 use crate::kinds;
 use crate::scope::View;
+use crate::util::Throttled;
 use crate::util::{Locked as _, Shared as _};
 use crate::{net, pool};
 
@@ -205,8 +206,8 @@ impl Outbox {
         }
         // The budget is the publishing member's, whoever wrote the event:
         // one member re-sending another's posts spends their own.
-        let mut st = self.state.locked();
-        let st = &mut *st;
+        let mut guard = self.state.locked();
+        let st = &mut *guard;
         let (queue, draining) = st.queued.entry(who).or_default();
         if queue.is_empty() && st.blast_rate.allow(who, BLAST_RATE_MAX) {
             tokio::spawn(async move { this.blast(ev).await });
@@ -214,11 +215,15 @@ impl Outbox {
         }
         // Over the rate: wait, in order, rather than drop.
         if queue.len() >= BLAST_QUEUE_MAX {
-            eprintln!(
-                "outbox: {} has {BLAST_QUEUE_MAX} posts waiting to be sent on; not sending {}",
-                &who.to_hex()[..8],
-                &ev.id.to_hex()[..8]
-            );
+            drop(guard);
+            static FULL: Throttled = Throttled::new(60);
+            FULL.log(|| {
+                format!(
+                    "outbox: {} has {BLAST_QUEUE_MAX} posts waiting to be sent on; not sending {}",
+                    &who.to_hex()[..8],
+                    &ev.id.to_hex()[..8]
+                )
+            });
             self.personal.record_blast(&ev, &[], &[]);
             return;
         }
@@ -289,7 +294,8 @@ impl Outbox {
         let targets = self.blast_targets(&ev).await;
         let short = &ev.id.to_hex()[..8];
         if targets.is_empty() {
-            eprintln!("outbox: no relays for {short} (kind {})", ev.kind.as_u16());
+            static NONE: Throttled = Throttled::new(60);
+            NONE.log(|| format!("outbox: no relays for {short} (kind {})", ev.kind.as_u16()));
             return;
         }
         let (mut ok, mut failed) = pool::publish_many(&targets, &ev).await;

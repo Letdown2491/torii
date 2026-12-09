@@ -51,6 +51,9 @@ pub struct Personal {
     dismissed: Mutex<HashMap<String, HashMap<String, bool>>>,
     private: Mutex<HashMap<String, PrivateRefs>>,
     blasts: Mutex<HashMap<String, Vec<BlastRecord>>>,
+    /// Deliveries are recorded for every post, so they're saved on a timer
+    /// ([`Self::save_blasts`]), not each time.
+    blasts_dirty: std::sync::atomic::AtomicBool,
 }
 
 const DISMISSED: &str = "dismissed.json";
@@ -74,6 +77,7 @@ impl Personal {
             dismissed: Mutex::new(load_json(&dir.join(DISMISSED))),
             private: Mutex::new(load_json(&dir.join(PRIVATE))),
             blasts: Mutex::new(load_json(&dir.join(BLASTS))),
+            blasts_dirty: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -246,18 +250,32 @@ impl Personal {
             failed: failed.len(),
             relays: (!relays.is_empty()).then_some(relays),
         };
-        let snapshot = {
-            let mut b = self.blasts.locked();
-            let ring = b.entry(rec.pubkey.clone()).or_default();
-            ring.push(rec);
-            if ring.len() > BLAST_HISTORY {
-                let extra = ring.len() - BLAST_HISTORY;
-                ring.drain(..extra);
-            }
-            serde_json::to_vec(&*b)
-        };
-        if let Ok(b) = snapshot {
-            let _ = save_atomic(&self.dir.join(BLASTS), &b);
+        let mut b = self.blasts.locked();
+        let ring = b.entry(rec.pubkey.clone()).or_default();
+        ring.push(rec);
+        if ring.len() > BLAST_HISTORY {
+            let extra = ring.len() - BLAST_HISTORY;
+            ring.drain(..extra);
+        }
+        self.blasts_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Save the delivery records if they changed since the last save.
+    pub fn save_blasts(&self) {
+        if !self
+            .blasts_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let snapshot = serde_json::to_vec(&*self.blasts.locked());
+        if let Ok(b) = snapshot
+            && save_atomic(&self.dir.join(BLASTS), &b).is_err()
+        {
+            // Try again next time.
+            self.blasts_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

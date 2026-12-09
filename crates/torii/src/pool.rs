@@ -7,7 +7,7 @@
 //! failure in a row, up to 10 minutes, so a dead relay in someone's list
 //! isn't redialed for every event.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -481,7 +481,48 @@ pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
 fn checked(v: Value, filter: &Filter) -> Option<Event> {
     serde_json::from_value::<Event>(v)
         .ok()
-        .filter(|ev| filter.match_event(ev, MatchEventOptions::new()) && ev.verify().is_ok())
+        .filter(|ev| filter.match_event(ev, MatchEventOptions::new()) && verified(ev))
+}
+
+/// Signatures checked lately, by (id, signature). The same event usually
+/// arrives from several relays within seconds; its id is checked every time
+/// (a cheap hash, so the body is the one that was signed), and the signature,
+/// fifty times dearer, only once.
+static VERIFIED: LazyLock<Mutex<RecentSigs>> = LazyLock::new(|| Mutex::new(RecentSigs::default()));
+const RECENT_SIGS: usize = 1 << 14;
+
+#[derive(Default)]
+struct RecentSigs {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+fn verified(ev: &Event) -> bool {
+    if !ev.verify_id() {
+        return false;
+    }
+    use sha2::{Digest, Sha256};
+    let key: [u8; 32] = Sha256::new()
+        .chain_update(ev.id.as_bytes())
+        .chain_update(ev.sig.as_bytes())
+        .finalize()
+        .into();
+    if VERIFIED.locked().set.contains(&key) {
+        return true;
+    }
+    if !ev.verify_signature() {
+        return false;
+    }
+    let mut r = VERIFIED.locked();
+    if r.set.insert(key) {
+        r.order.push_back(key);
+        if r.order.len() > RECENT_SIGS
+            && let Some(old) = r.order.pop_front()
+        {
+            r.set.remove(&old);
+        }
+    }
+    true
 }
 
 /// Publish to every relay at once. Returns (accepted, failed) URLs.

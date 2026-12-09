@@ -89,3 +89,43 @@ impl<T> Shared<T> for std::sync::RwLock<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
+/// A log line that may come up for every event: printed at most once per
+/// `every` seconds, with how many were held back since. stderr is slow under
+/// a container's log driver, and a line per event can become the bottleneck.
+pub struct Throttled {
+    every: u64,
+    last: std::sync::atomic::AtomicU64,
+    held: std::sync::atomic::AtomicU64,
+}
+
+impl Throttled {
+    pub const fn new(every: u64) -> Self {
+        Self {
+            every,
+            last: std::sync::atomic::AtomicU64::new(0),
+            held: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Print `line()` unless one went out within the period; `line` is
+    /// only built when it is printed.
+    pub fn log(&self, line: impl FnOnce() -> String) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = nostr::prelude::Timestamp::now().as_secs();
+        let last = self.last.load(Relaxed);
+        if now < last + self.every
+            || self
+                .last
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_err()
+        {
+            self.held.fetch_add(1, Relaxed);
+            return;
+        }
+        match self.held.swap(0, Relaxed) {
+            0 => eprintln!("{}", line()),
+            n => eprintln!("{} (and {n} more like it)", line()),
+        }
+    }
+}

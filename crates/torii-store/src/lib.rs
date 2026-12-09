@@ -115,6 +115,9 @@ pub enum Saved {
     Deleted,
 }
 
+/// An event's (created_at, id), as negentropy takes them.
+pub type IdAt = (u64, [u8; ID]);
+
 /// An event as the kind index sees it, without reading the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stub {
@@ -481,10 +484,15 @@ impl Inner {
     /// missing (and reported): one bad record mustn't fail every query whose
     /// scan reaches it, or stop retention for good.
     fn get_in(&self, txn: &RoTxn, id: &[u8]) -> Result<Option<Event>> {
+        Ok(self.get_raw_in(txn, id)?.map(|(ev, _)| ev))
+    }
+
+    /// [`Self::get_in`], with the stored JSON as well.
+    fn get_raw_in<'t>(&self, txn: &'t RoTxn, id: &[u8]) -> Result<Option<(Event, &'t [u8])>> {
         match self.events.get(txn, id)? {
             None => Ok(None),
             Some(raw) => match Event::from_json(raw) {
-                Ok(ev) => Ok(Some(ev)),
+                Ok(ev) => Ok(Some((ev, raw))),
                 Err(_) => {
                     corrupt(id);
                     Ok(None)
@@ -505,7 +513,7 @@ impl Inner {
         if limit == 0 {
             return Ok(out);
         }
-        self.scan(filter, |ev, r| {
+        self.scan(filter, usize::MAX, |ev, _, r| {
             if keep(&ev, r) {
                 out.push(ev);
             }
@@ -514,25 +522,81 @@ impl Inner {
         Ok(out)
     }
 
+    /// [`Self::query`], giving each event's JSON as it is stored, so it can
+    /// be sent on without serializing it again.
+    fn query_json(
+        &self,
+        filter: &Filter,
+        limit: usize,
+        budget: usize,
+        mut keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok((out, false));
+        }
+        let cut = self.scan(filter, budget, |ev, raw, r| {
+            if keep(&ev, r)
+                && let Ok(json) = std::str::from_utf8(raw)
+            {
+                out.push(json.to_owned());
+            }
+            out.len() < limit
+        })?;
+        Ok((out, cut))
+    }
+
+    /// (created_at, id) of up to `limit` events matching `filter` that `keep`
+    /// accepts, reading at most `budget` bodies. True with them if either
+    /// ran out, so there may be more.
+    fn query_ids(
+        &self,
+        filter: &Filter,
+        limit: usize,
+        budget: usize,
+        mut keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<IdAt>, bool)> {
+        let mut out: Vec<IdAt> = Vec::new();
+        let mut full = false;
+        let cut = self.scan(filter, budget, |ev, _, r| {
+            if keep(&ev, r) {
+                if out.len() == limit {
+                    full = true;
+                    return false;
+                }
+                out.push((ev.created_at.as_secs(), ev.id.to_bytes()));
+            }
+            true
+        })?;
+        Ok((out, cut || full))
+    }
+
     /// How many events match `filter` and `keep`.
     fn count(
         &self,
         filter: &Filter,
+        budget: usize,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         let mut n = 0;
-        self.scan(filter, |ev, r| {
+        let cut = self.scan(filter, budget, |ev, _, r| {
             if keep(&ev, r) {
                 n += 1;
             }
             true
         })?;
-        Ok(n)
+        Ok((n, cut))
     }
 
-    /// Calls `visit` with each matching, unexpired event, newest first, until
-    /// it returns false.
-    fn scan(&self, f: &Filter, mut visit: impl FnMut(Event, &Reader) -> bool) -> Result<()> {
+    /// Calls `visit` with each matching, unexpired event and its stored JSON,
+    /// newest first, until it returns false or `budget` bodies have been
+    /// read. True if the budget ran out first, so there may be more.
+    fn scan(
+        &self,
+        f: &Filter,
+        mut budget: usize,
+        mut visit: impl FnMut(Event, &[u8], &Reader) -> bool,
+    ) -> Result<bool> {
         let r = self.env.read_txn()?;
         let reader = Reader {
             inner: self,
@@ -544,25 +608,29 @@ impl Inner {
         if let Some(ids) = nonempty(&f.ids) {
             let mut evs = Vec::new();
             for id in ids {
-                if let Some(ev) = self.get_in(&r, id.as_bytes())?
+                if budget == 0 {
+                    return Ok(true);
+                }
+                budget -= 1;
+                if let Some((ev, raw)) = self.get_raw_in(&r, id.as_bytes())?
                     && matches(&ev)
                 {
-                    evs.push(ev);
+                    evs.push((ev, raw));
                 }
             }
-            evs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-            for ev in evs {
-                if !visit(ev, &reader) {
+            evs.sort_by(|(a, _), (b, _)| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+            for (ev, raw) in evs {
+                if !visit(ev, raw, &reader) {
                     break;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         let since = f.since.map_or(0, |t| t.as_secs());
         let until = f.until.map_or(u64::MAX, |t| t.as_secs());
         if since > until {
-            return Ok(());
+            return Ok(false);
         }
         let authors: Option<HashSet<[u8; 32]>> =
             nonempty(&f.authors).map(|a| a.iter().map(|p| p.to_bytes()).collect());
@@ -620,14 +688,18 @@ impl Inner {
             if !seen.insert(id) {
                 continue;
             }
-            let Some(ev) = self.get_in(&r, &id)? else {
+            if budget == 0 {
+                return Ok(true);
+            }
+            budget -= 1;
+            let Some((ev, raw)) = self.get_raw_in(&r, &id)? else {
                 continue;
             };
-            if matches(&ev) && !visit(ev, &reader) {
+            if matches(&ev) && !visit(ev, raw, &reader) {
                 break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -953,13 +1025,51 @@ impl Store {
         self.with(|i| i.query(filter, limit, keep))
     }
 
+    /// [`Self::query`], giving each event's JSON as it is stored, and
+    /// reading at most `budget` event bodies. True with the events if the
+    /// budget ran out before the limit was reached, so there may be more.
+    pub fn query_json(
+        &self,
+        filter: &Filter,
+        limit: usize,
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        self.with(|i| i.query_json(filter, limit, budget, keep))
+    }
+
+    /// (created_at, id) of up to `limit` events matching `filter` that `keep`
+    /// accepts, reading at most `budget` bodies. True with them if there may
+    /// be more.
+    pub fn query_ids(
+        &self,
+        filter: &Filter,
+        limit: usize,
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<IdAt>, bool)> {
+        self.with(|i| i.query_ids(filter, limit, budget, keep))
+    }
+
     /// How many events match `filter` and `keep`.
     pub fn count(
         &self,
         filter: &Filter,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<usize> {
-        self.with(|i| i.count(filter, keep))
+        self.with(|i| i.count(filter, usize::MAX, keep))
+            .map(|(n, _)| n)
+    }
+
+    /// [`Self::count`], reading at most `budget` event bodies. True with the
+    /// count if the budget ran out, so the count is a lower bound.
+    pub fn count_within(
+        &self,
+        filter: &Filter,
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(usize, bool)> {
+        self.with(|i| i.count(filter, budget, keep))
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -1420,5 +1530,93 @@ mod corrupt_tests {
             1,
             "the bad record couldn't be deleted"
         );
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn notes(n: u64) -> (tempfile::TempDir, Store, Vec<Event>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let keys = Keys::generate();
+        let evs: Vec<Event> = (0..n)
+            .map(|i| {
+                EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                    .custom_created_at(Timestamp::from(1_700_000_000 + i))
+                    .finalize(&keys)
+                    .unwrap()
+            })
+            .collect();
+        store.save_many(&evs).unwrap();
+        (dir, store, evs)
+    }
+
+    #[test]
+    fn stored_json_is_served_as_is() {
+        let (_d, store, evs) = notes(3);
+        let (got, cut) = store
+            .query_json(
+                &Filter::new().kind(Kind::TextNote),
+                10,
+                usize::MAX,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(!cut);
+        let want: Vec<String> = evs.iter().rev().map(|e| e.as_json()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_scan_stops_at_its_budget_and_says_so() {
+        let (_d, store, _) = notes(10);
+        let f = Filter::new().kind(Kind::TextNote);
+        // Keeping nothing, a scan reads every candidate: the budget stops it.
+        let (got, cut) = store.query_json(&f, 10, 4, |_, _| false).unwrap();
+        assert!(
+            got.is_empty() && cut,
+            "a scan past its budget didn't say so"
+        );
+        let (n, cut) = store.count_within(&f, 4, |_, _| true).unwrap();
+        assert_eq!((n, cut), (4, true), "a count past its budget");
+        // Within budget, nothing is cut.
+        let (n, cut) = store.count_within(&f, 10, |_, _| true).unwrap();
+        assert_eq!((n, cut), (10, false));
+        let (got, cut) = store.query_json(&f, 3, 3, |_, _| true).unwrap();
+        assert_eq!(
+            (got.len(), cut),
+            (3, false),
+            "reaching the limit isn't running out"
+        );
+        // By-id lookups spend it too.
+        let ids: Vec<EventId> = store
+            .query(&f, 10, |_, _| true)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        let (got, cut) = store
+            .query_json(&Filter::new().ids(ids), 10, 2, |_, _| true)
+            .unwrap();
+        assert!(got.len() <= 2 && cut);
+    }
+
+    #[test]
+    fn id_queries_say_when_there_are_more() {
+        let (_d, store, evs) = notes(5);
+        let f = Filter::new().kind(Kind::TextNote);
+        let (all, more) = store.query_ids(&f, 5, usize::MAX, |_, _| true).unwrap();
+        assert!(!more, "exactly the limit isn't more");
+        let mut want: Vec<(u64, [u8; ID])> = evs
+            .iter()
+            .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
+            .collect();
+        want.reverse();
+        assert_eq!(all, want);
+        let (some, more) = store.query_ids(&f, 4, usize::MAX, |_, _| true).unwrap();
+        assert_eq!(some.len(), 4);
+        assert!(more, "one past the limit wasn't reported");
     }
 }

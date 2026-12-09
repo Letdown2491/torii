@@ -20,7 +20,9 @@ use torii_store::legacy::Legacy;
 /// 0.38's store, inside the data dir.
 pub const OLD_DIR: &str = "events";
 const PROGRESS: &str = "upgrade-0.38.json";
-const BATCH: usize = 500;
+/// Events per transaction: few commits, and enough per batch to spread the
+/// signature checks over every core.
+const BATCH: usize = 5_000;
 /// The new store needs about as much room as the old one; this leaves a margin.
 const ROOM: f64 = 1.2;
 
@@ -224,9 +226,13 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
         if p.done {
             break;
         }
-        if last_report.elapsed().as_secs() >= 10 {
+        if last_report.elapsed().as_secs() >= 5 {
             let seen = p.moved + p.expired + p.unreadable;
-            eprintln!("upgrade: {seen} of {total} events read");
+            let rate = seen as f64 / started.elapsed().as_secs_f64().max(0.001);
+            let left = total.saturating_sub(seen) as f64 / rate.max(1.0);
+            eprintln!(
+                "upgrade: {seen} of {total} events read ({rate:.0}/s, about {left:.0} s to go)"
+            );
             last_report = Instant::now();
         }
     }

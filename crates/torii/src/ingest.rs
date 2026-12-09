@@ -258,7 +258,10 @@ impl Ingest {
     fn keep(&self, ev: &Event) -> bool {
         let new = self.keep_quietly(ev);
         if new {
-            let _ = self.state.live.send(Arc::new(ev.clone()));
+            let _ = self
+                .state
+                .live
+                .send(Arc::new(crate::LiveEvent::new(ev.clone())));
         }
         new
     }

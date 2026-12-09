@@ -13,17 +13,16 @@ use nostr::prelude::*;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::AppState;
 use crate::outbox::DmSend;
 use crate::scope::{Member, Saved, View, matches_nothing};
 use crate::serve::Ticket;
+use crate::{AppState, LiveEvent};
 
 const AUTH_WINDOW_SECS: u64 = 600;
 /// How many keys one connection may authenticate as (NIP-42 allows several).
 const MAX_AUTHED: usize = 16;
-/// Keepalive: a ping every 30 s, the
-/// connection dropped after 60 s with nothing from the client (a pong
-/// counts), and 10 s for each write.
+/// Keepalive: a ping every 30 s, the connection dropped after 60 s with
+/// nothing from the client (a pong counts), and 10 s to write each reply.
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(60);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
@@ -147,7 +146,7 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
         return;
     }
     // EVENTs being saved off this task, and where their replies come back.
-    let (saved_tx, mut saved_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Value>>();
+    let (saved_tx, mut saved_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     let mut saving = 0usize;
     let deadline = tokio::time::sleep(sign_in_deadline());
     tokio::pin!(deadline);
@@ -212,16 +211,16 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                         });
                     }
                 }
-                out.into_iter().map(|m| Message::text(m.to_string())).collect()
+                out.into_iter().map(Message::text).collect()
             },
             Some(r) = saved_rx.recv(), if saving > 0 => {
                 saving -= 1;
-                r.into_iter().map(|m| Message::text(m.to_string())).collect()
+                r.into_iter().map(Message::text).collect()
             },
             ev = live.recv() => match ev {
                 Ok(ev) => deliver(&s, &state.view, &ev)
                     .into_iter()
-                    .map(|m| Message::text(m.to_string()))
+                    .map(Message::text)
                     .collect(),
                 // Fell so far behind that live events were dropped: say so
                 // on every live subscription, so clients re-request with
@@ -232,7 +231,7 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                         .into_keys()
                         .map(|sub| {
                             Message::text(
-                                json!(["CLOSED", sub, "error: this connection fell behind and missed live events; resubscribe"])
+                                json!(["CLOSED", sub, "error: this connection fell behind and missed live events; resubscribe"]).to_string()
                                     .to_string(),
                             )
                         })
@@ -247,11 +246,20 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                 vec![Message::Ping(Default::default())]
             },
         };
-        for m in out {
-            match tokio::time::timeout(WRITE_WAIT, tx.send(m)).await {
-                Ok(Ok(())) => {}
-                _ => return,
+        // One flush for the whole reply: a REQ's events and its EOSE leave
+        // in as few writes as the socket takes, not one each.
+        if out.is_empty() {
+            continue;
+        }
+        let send = async {
+            for m in out {
+                tx.feed(m).await?;
             }
+            tx.flush().await
+        };
+        match tokio::time::timeout(WRITE_WAIT, send).await {
+            Ok(Ok(())) => {}
+            _ => return,
         }
     }
 }
@@ -277,31 +285,53 @@ fn lagged(n: u64) {
 }
 
 /// Live delivery: matching subscriptions, filtered by entitlement.
-fn deliver(s: &Session, view: &View, ev: &Event) -> Vec<Value> {
+/// Filters first, since most connections want most events not at all, and
+/// entitlement (which takes locks) only for an event some filter wants.
+fn deliver(s: &Session, view: &View, live: &LiveEvent) -> Vec<String> {
+    let ev = &live.ev;
+    let wanted: Vec<&String> = s
+        .subs
+        .iter()
+        .filter(|(_, fs)| {
+            fs.iter()
+                .any(|f| f.match_event(ev, MatchEventOptions::new()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
     let Ok(ms) = s.members(view) else {
         return Vec::new();
     };
     if !view.can_serve(&ms, ev) {
         return Vec::new();
     }
-    s.subs
-        .iter()
-        .filter(|(_, fs)| {
-            fs.iter()
-                .any(|f| f.match_event(ev, MatchEventOptions::new()))
-        })
-        .map(|(id, _)| json!(["EVENT", id, ev]))
+    wanted
+        .into_iter()
+        .map(|id| event_frame(id, &live.json))
         .collect()
+}
+
+/// `["EVENT", sub, event]`, with the event's JSON spliced in as it is.
+fn event_frame(sub: &str, event_json: &str) -> String {
+    let sub = Value::from(sub).to_string();
+    let mut f = String::with_capacity(12 + sub.len() + event_json.len());
+    f.push_str("[\"EVENT\",");
+    f.push_str(&sub);
+    f.push(',');
+    f.push_str(event_json);
+    f.push(']');
+    f
 }
 
 fn handle(s: &mut Session, state: &AppState, text: &str) -> Handled {
     let msg = match ClientMessage::from_json(text) {
         Ok(m) => m,
         Err(e) => {
-            return Handled::Reply(vec![json!([
-                "NOTICE",
-                format!("error: could not parse message: {e}")
-            ])]);
+            return Handled::Reply(vec![
+                json!(["NOTICE", format!("error: could not parse message: {e}")]).to_string(),
+            ]);
         }
     };
     match msg {
@@ -311,7 +341,7 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Handled {
 }
 
 /// Every message but EVENT.
-fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
+fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<String> {
     match msg {
         ClientMessage::Auth(ev) => auth(s, state, &ev),
         // Taken by `handle` above.
@@ -351,7 +381,7 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
 }
 
 /// NIP-42 AUTH: one more key on this connection, up to [`MAX_AUTHED`].
-fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<Value> {
+fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<String> {
     let ok = check_auth(s, &state.own, ev).and_then(|()| {
         if !s.authed.contains(&ev.pubkey) && s.authed.len() >= MAX_AUTHED {
             return Err(format!(
@@ -363,23 +393,18 @@ fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<Value> {
     if ok.is_ok() && !s.authed.contains(&ev.pubkey) {
         s.authed.push(ev.pubkey);
     }
-    vec![json!([
-        "OK",
-        ev.id,
-        ok.is_ok(),
-        ok.err().unwrap_or_default()
-    ])]
+    vec![json!(["OK", ev.id, ok.is_ok(), ok.err().unwrap_or_default()]).to_string()]
 }
 
 /// REQ: the stored events each filter matches, EOSE, and a live
 /// subscription for the filters that can still match something new.
-fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>) -> Vec<Value> {
+fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>) -> Vec<String> {
     // NIP-01: a REQ replaces any subscription with the same id, whatever
     // becomes of the new one.
     s.subs.remove(&sub);
     let refs: Vec<&Filter> = filters.iter().map(|f| f.as_ref()).collect();
     if let Err(e) = check_query(&sub, &refs) {
-        return vec![json!(["CLOSED", sub, e])];
+        return vec![json!(["CLOSED", sub, e]).to_string()];
     }
     let ms = match s.members(view) {
         Ok(ms) => ms,
@@ -391,17 +416,17 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
     let mut finished = true;
     for f in &filters {
         match view.read(&ms, f) {
-            Ok(evs) => {
-                finished &= matches_nothing(f) || evs.len() < view.page_limit(f);
-                out.extend(evs.into_iter().map(|ev| json!(["EVENT", sub, ev])));
+            Ok((evs, cut)) => {
+                finished &= !cut && (matches_nothing(f) || evs.len() < view.page_limit(f));
+                out.extend(evs.iter().map(|ev| event_frame(&sub, ev)));
             }
-            Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")])],
+            Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")]).to_string()],
         }
     }
     out.push(if finished {
-        json!(["EOSE", sub, ["finish"]])
+        json!(["EOSE", sub, ["finish"]]).to_string()
     } else {
-        json!(["EOSE", sub])
+        json!(["EOSE", sub]).to_string()
     });
     // A by-id REQ needs no live listener, and nor does a filter that can
     // match nothing.
@@ -413,14 +438,17 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
     if !live.is_empty() {
         if s.subs.len() >= limits::SUBSCRIPTIONS {
             // The stored events went out; there's no room to keep listening.
-            out.push(json!([
-                "CLOSED",
-                sub,
-                format!(
-                    "blocked: at most {} open subscriptions per connection; close one first",
-                    limits::SUBSCRIPTIONS
-                )
-            ]));
+            out.push(
+                json!([
+                    "CLOSED",
+                    sub,
+                    format!(
+                        "blocked: at most {} open subscriptions per connection; close one first",
+                        limits::SUBSCRIPTIONS
+                    )
+                ])
+                .to_string(),
+            );
         } else {
             s.subs.insert(sub, live);
         }
@@ -429,14 +457,18 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
 }
 
 /// NIP-45 COUNT.
-fn count(s: &Session, view: &View, sub: String, filter: &Filter) -> Vec<Value> {
+fn count(s: &Session, view: &View, sub: String, filter: &Filter) -> Vec<String> {
     if let Err(e) = check_query(&sub, &[filter]) {
-        return vec![json!(["CLOSED", sub, e])];
+        return vec![json!(["CLOSED", sub, e]).to_string()];
     }
     match s.members(view) {
         Ok(ms) => match view.count(&ms, filter) {
-            Ok(n) => vec![json!(["COUNT", sub, {"count": n}])],
-            Err(e) => vec![json!(["CLOSED", sub, format!("error: {e}")])],
+            // NIP-45: a count cut short is a lower bound, and says so.
+            Ok((n, false)) => vec![json!(["COUNT", sub, {"count": n}]).to_string()],
+            Ok((n, true)) => {
+                vec![json!(["COUNT", sub, {"count": n, "approximate": true}]).to_string()]
+            }
+            Err(e) => vec![json!(["CLOSED", sub, format!("error: {e}")]).to_string()],
         },
         Err(g) => closed(s, &sub, &g, "count on"),
     }
@@ -449,21 +481,24 @@ fn neg_open_msg(
     sub: String,
     filter: &Filter,
     init_hex: &str,
-) -> Vec<Value> {
+) -> Vec<String> {
     // A NEG-OPEN replaces a session with the same id.
     s.neg.remove(&sub);
     if let Err(e) = check_query(&sub, &[filter]) {
-        return vec![json!(["NEG-ERR", sub, e])];
+        return vec![json!(["NEG-ERR", sub, e]).to_string()];
     }
     if s.neg.len() >= limits::NEGENTROPY {
-        return vec![json!([
-            "NEG-ERR",
-            sub,
-            format!(
-                "blocked: at most {} negentropy sessions per connection; close one first",
-                limits::NEGENTROPY
-            )
-        ])];
+        return vec![
+            json!([
+                "NEG-ERR",
+                sub,
+                format!(
+                    "blocked: at most {} negentropy sessions per connection; close one first",
+                    limits::NEGENTROPY
+                )
+            ])
+            .to_string(),
+        ];
     }
     let ms = match s.members(view) {
         Ok(ms) => ms,
@@ -472,52 +507,51 @@ fn neg_open_msg(
     match neg_open(view, &ms, filter, init_hex) {
         Ok((neg, reply)) => {
             s.neg.insert(sub.clone(), neg);
-            vec![json!(["NEG-MSG", sub, reply])]
+            vec![json!(["NEG-MSG", sub, reply]).to_string()]
         }
-        Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
+        Err(e) => vec![json!(["NEG-ERR", sub, e]).to_string()],
     }
 }
 
 /// NIP-77 NEG-MSG: the next round of an open session.
-fn neg_msg(s: &mut Session, view: &View, sub: String, message: &str) -> Vec<Value> {
+fn neg_msg(s: &mut Session, view: &View, sub: String, message: &str) -> Vec<String> {
     // The session was opened by a member; re-check in case of a ban.
     if let Err(g) = s.members(view) {
         s.neg.remove(&sub);
         return closed(s, &sub, &g, "sync with");
     }
     let Some(neg) = s.neg.get_mut(&sub) else {
-        return vec![json!([
-            "NEG-ERR",
-            sub,
-            "closed: no such negentropy session"
-        ])];
+        return vec![json!(["NEG-ERR", sub, "closed: no such negentropy session"]).to_string()];
     };
     match hex::decode(message)
         .map_err(|e| e.to_string())
         .and_then(|b| neg.reconcile(&b).map_err(|e| format!("{e:?}")))
     {
-        Ok(reply) => vec![json!(["NEG-MSG", sub, hex::encode(reply)])],
-        Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
+        Ok(reply) => vec![json!(["NEG-MSG", sub, hex::encode(reply)]).to_string()],
+        Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")]).to_string()],
     }
 }
 
 /// What [`handle`] made of a message.
 enum Handled {
-    Reply(Vec<Value>),
+    Reply(Vec<String>),
     /// An EVENT that passed the gate, for [`publish`].
     Publish(Member, Event),
 }
 
 /// An EVENT up to the point of saving it: signature, member gate and NIP-70.
 fn event(s: &Session, view: &View, ev: &Event) -> Handled {
-    let auth_msg = |s: &Session| json!(["AUTH", s.challenge]);
+    let auth_msg = |s: &Session| json!(["AUTH", s.challenge]).to_string();
     if let Err(e) = ev.verify() {
-        return Handled::Reply(vec![json!(["OK", ev.id, false, format!("invalid: {e}")])]);
+        return Handled::Reply(vec![
+            json!(["OK", ev.id, false, format!("invalid: {e}")]).to_string(),
+        ]);
     }
     let ms = match s.members(view) {
         Ok(ms) => ms,
         Err(g) => {
-            let mut out = vec![json!(["OK", ev.id, false, gate_reason(&g, "write to")])];
+            let mut out =
+                vec![json!(["OK", ev.id, false, gate_reason(&g, "write to")]).to_string()];
             if matches!(g, Gate::AuthRequired) {
                 out.insert(0, auth_msg(s));
             }
@@ -531,12 +565,15 @@ fn event(s: &Session, view: &View, ev: &Event) -> Handled {
         .find(|m| m.pubkey() == ev.pubkey)
         .unwrap_or(&ms[0]);
     if ev.is_protected() && m.pubkey() != ev.pubkey {
-        return Handled::Reply(vec![json!([
-            "OK",
-            ev.id,
-            false,
-            "blocked: must be published by the event author"
-        ])]);
+        return Handled::Reply(vec![
+            json!([
+                "OK",
+                ev.id,
+                false,
+                "blocked: must be published by the event author"
+            ])
+            .to_string(),
+        ]);
     }
     Handled::Publish(m, ev.clone())
 }
@@ -544,20 +581,25 @@ fn event(s: &Session, view: &View, ev: &Event) -> Handled {
 /// Store a member's event, then send it live and on to their other relays.
 /// Runs off the connection's task, so one connection can have several
 /// EVENTs saving at once and their commits can be shared.
-fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
+fn publish(state: &AppState, m: Member, ev: Event) -> Vec<String> {
     let view = &state.view;
     // A gift wrap for a non-member: route it, don't keep it.
     if state.outbox.route_only(&ev) {
         let id = ev.id;
         return match state.outbox.forward_dm(m.pubkey(), ev) {
-            DmSend::Sending => vec![json!(["OK", id, true, ""])],
-            DmSend::Duplicate => vec![json!(["OK", id, true, "duplicate: already sent"])],
-            DmSend::RateLimited => vec![json!([
-                "OK",
-                id,
-                false,
-                "rate-limited: too many DMs sent; try again in a few minutes"
-            ])],
+            DmSend::Sending => vec![json!(["OK", id, true, ""]).to_string()],
+            DmSend::Duplicate => {
+                vec![json!(["OK", id, true, "duplicate: already sent"]).to_string()]
+            }
+            DmSend::RateLimited => vec![
+                json!([
+                    "OK",
+                    id,
+                    false,
+                    "rate-limited: too many DMs sent; try again in a few minutes"
+                ])
+                .to_string(),
+            ],
         };
     }
     // Fetch the notes a bookmark or pin list points at.
@@ -566,10 +608,10 @@ fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
     }
     match view.save(&m, &ev) {
         Saved::New => {
-            let _ = state.live.send(Arc::new(ev.clone()));
+            let _ = state.live.send(Arc::new(LiveEvent::new(ev.clone())));
             let id = ev.id;
             state.outbox.on_member_publish(m.pubkey(), ev);
-            vec![json!(["OK", id, true, ""])]
+            vec![json!(["OK", id, true, ""]).to_string()]
         }
         // Already held here doesn't mean it reached the member's
         // other relays: send it on again. Only the author's own re-send,
@@ -579,18 +621,13 @@ fn publish(state: &AppState, m: Member, ev: Event) -> Vec<Value> {
             if ev.pubkey == m.pubkey() && why != crate::scope::SUPERSEDED {
                 state.outbox.on_member_publish(m.pubkey(), ev);
             }
-            vec![json!(["OK", id, true, why])]
+            vec![json!(["OK", id, true, why]).to_string()]
         }
-        Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why])],
+        Saved::Rejected(why) => vec![json!(["OK", ev.id, false, why]).to_string()],
         Saved::Failed(e) if e.is_full() => {
-            vec![json!([
-                "OK",
-                ev.id,
-                false,
-                "error: the relay's storage is full"
-            ])]
+            vec![json!(["OK", ev.id, false, "error: the relay's storage is full"]).to_string()]
         }
-        Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")])],
+        Saved::Failed(e) => vec![json!(["OK", ev.id, false, format!("error: {e}")]).to_string()],
     }
 }
 
@@ -601,12 +638,12 @@ fn is_event(text: &str) -> bool {
         .is_some_and(|r| r.trim_start().starts_with("\"EVENT\""))
 }
 
-fn closed(s: &Session, sub: &str, g: &Gate, verb: &str) -> Vec<Value> {
+fn closed(s: &Session, sub: &str, g: &Gate, verb: &str) -> Vec<String> {
     let mut out = Vec::new();
     if matches!(g, Gate::AuthRequired) {
-        out.push(json!(["AUTH", s.challenge]));
+        out.push(json!(["AUTH", s.challenge]).to_string());
     }
-    out.push(json!(["CLOSED", sub, gate_reason(g, verb)]));
+    out.push(json!(["CLOSED", sub, gate_reason(g, verb)]).to_string());
     out
 }
 
@@ -617,18 +654,24 @@ fn neg_open(
     init_hex: &str,
 ) -> Result<(Negentropy<'static, NegentropyStorageVector>, String), String> {
     let mut storage = NegentropyStorageVector::new();
-    for (ts, id) in view
+    let items = view
         .negentropy_items(ms, filter)
-        .map_err(|e| e.to_string())?
-    {
+        .map_err(|e| format!("error: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "blocked: more than {} events to sync at once; sync in parts, by time range for instance",
+                crate::scope::NEG_MAX
+            )
+        })?;
+    for (ts, id) in items {
         storage
             .insert(ts, Id::from_byte_array(id))
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| format!("error: {e:?}"))?;
     }
-    storage.seal().map_err(|e| format!("{e:?}"))?;
-    let mut neg = Negentropy::owned(storage, 60_000).map_err(|e| format!("{e:?}"))?;
-    let init = hex::decode(init_hex).map_err(|e| e.to_string())?;
-    let reply = neg.reconcile(&init).map_err(|e| format!("{e:?}"))?;
+    storage.seal().map_err(|e| format!("error: {e:?}"))?;
+    let mut neg = Negentropy::owned(storage, 60_000).map_err(|e| format!("error: {e:?}"))?;
+    let init = hex::decode(init_hex).map_err(|e| format!("error: {e}"))?;
+    let reply = neg.reconcile(&init).map_err(|e| format!("error: {e:?}"))?;
     Ok((neg, hex::encode(reply)))
 }
 

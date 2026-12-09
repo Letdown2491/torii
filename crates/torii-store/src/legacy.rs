@@ -100,19 +100,55 @@ impl Legacy {
         let r = self.env.read_txn()?;
         let lo = from.to_be_bytes();
         let range = (Bound::Included(&lo[..]), Bound::Unbounded);
+        let mut decoded = Vec::with_capacity(n);
         for (i, item) in raw.range(&r, &range)?.enumerate() {
             let (k, v) = item?;
             if i == n {
                 out.next = k.try_into().ok().map(u32::from_be_bytes);
                 break;
             }
-            match decode(v).filter(|ev| ev.verify().is_ok()) {
-                Some(ev) => out.events.push(ev),
+            match decode(v) {
+                Some(ev) => decoded.push(ev),
                 None => out.unreadable += 1,
+            }
+        }
+        drop(r);
+        let ok = verify_all(&decoded);
+        for (ev, ok) in decoded.into_iter().zip(ok) {
+            if ok {
+                out.events.push(ev);
+            } else {
+                out.unreadable += 1;
             }
         }
         Ok(out)
     }
+}
+
+/// Check every signature, spread over the machine's cores: on a large store
+/// this is most of the move's work.
+fn verify_all(evs: &[Event]) -> Vec<bool> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if threads < 2 || evs.len() < 256 {
+        return evs.iter().map(|e| e.verify().is_ok()).collect();
+    }
+    let chunk = evs.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = evs
+            .chunks(chunk)
+            .map(|c| {
+                (
+                    c.len(),
+                    s.spawn(move || c.iter().map(|e| e.verify().is_ok()).collect::<Vec<_>>()),
+                )
+            })
+            .collect();
+        parts
+            .into_iter()
+            // A panicked check counts its events as unreadable, never as good.
+            .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![false; len]))
+            .collect()
+    })
 }
 
 fn u16_at(d: &[u8], at: usize) -> Option<usize> {
