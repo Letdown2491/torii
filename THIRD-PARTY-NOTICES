@@ -2702,7 +2702,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: torii-store 0.40.0 heed-traits 0.20.0 heed-types 0.20.1 heed 0.20.5
+Used by: torii-store 0.40.0 heed-traits 0.20.0 heed-types 0.21.0 heed 0.21.0
 --------------------------------------------------------------------------------
 MIT License
 
