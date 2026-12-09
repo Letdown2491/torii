@@ -603,7 +603,7 @@ impl Inner {
             txn: &r,
         };
         let now = Timestamp::now().as_secs();
-        let matches = |ev: &Event| f.match_event(ev, MatchEventOptions::new()) && !expired(ev, now);
+        let matches = |ev: &Event| matches(f, ev) && !expired(ev, now);
 
         if let Some(ids) = nonempty(&f.ids) {
             let mut evs = Vec::new();
@@ -1452,6 +1452,21 @@ fn tag_value<'a>(ev: &'a Event, name: &str) -> Option<&'a str> {
 
 fn d_tag(ev: &Event) -> &str {
     tag_value(ev, "d").unwrap_or("")
+}
+
+/// Whether `ev` matches `f`, as nostr's `Filter::match_event` decides it,
+/// without its tag step's copy of every tag value into a fresh map: this runs
+/// for every live event against every subscription.
+pub fn matches(f: &Filter, ev: &Event) -> bool {
+    let mut rest = MatchEventOptions::new();
+    rest.tags = false;
+    f.match_event(ev, rest)
+        && f.generic_tags.iter().all(|(letter, values)| {
+            ev.tags.iter().any(|t| {
+                t.single_letter_tag() == Some(*letter)
+                    && t.content().is_some_and(|c| values.contains(c))
+            })
+        })
 }
 
 /// NIP-40: past its `expiration` tag.

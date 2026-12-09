@@ -481,7 +481,7 @@ pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
 fn checked(v: Value, filter: &Filter) -> Option<Event> {
     serde_json::from_value::<Event>(v)
         .ok()
-        .filter(|ev| filter.match_event(ev, MatchEventOptions::new()) && verified(ev))
+        .filter(|ev| torii_store::matches(filter, ev) && verified(ev))
 }
 
 /// Signatures checked lately, by (id, signature). The same event usually

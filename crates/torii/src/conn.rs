@@ -292,10 +292,7 @@ fn deliver(s: &Session, view: &View, live: &LiveEvent) -> Vec<String> {
     let wanted: Vec<&String> = s
         .subs
         .iter()
-        .filter(|(_, fs)| {
-            fs.iter()
-                .any(|f| f.match_event(ev, MatchEventOptions::new()))
-        })
+        .filter(|(_, fs)| fs.iter().any(|f| torii_store::matches(f, ev)))
         .map(|(id, _)| id)
         .collect();
     if wanted.is_empty() {
