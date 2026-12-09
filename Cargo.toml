@@ -17,7 +17,7 @@ publish = false
 # heed 0.21+ ties database handles to the environment's lifetime, which the
 # store's compaction swap would need restructuring for. 0.20 builds the same
 # LMDB (lmdb-master-sys 0.2.6), so it stays until that work is worth doing.
-heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
+heed = { version = "0.21", default-features = false, features = ["read-txn-no-tls"] }
 nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
 # 0.10, as axum's sha1 uses: one digest stack instead of two.
 sha2 = "0.10"
