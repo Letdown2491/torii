@@ -20,7 +20,7 @@ publish = false
 heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
 nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
 # 0.10, as axum's sha1 uses: one digest stack instead of two.
-sha2 = "0.10"
+sha2 = "0.11"
 rand = "0.10"
 tempfile = "3"
 
