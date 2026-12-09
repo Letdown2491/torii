@@ -16,7 +16,7 @@
 //! can't reach torii's LAN, and literal private addresses are still refused.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -26,6 +26,25 @@ use url::Url;
 pub const LOOPBACK_RELAYS_ENV: &str = "TORII_TEST_ALLOW_LOOPBACK_RELAYS";
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// TLS for outbound websockets: the system's roots through the platform
+/// verifier, as reqwest uses for HTTP, so torii has one trust store. Built
+/// once: tokio-tungstenite's own would read the roots on every dial.
+fn tls() -> Option<tokio_tungstenite::Connector> {
+    use rustls_platform_verifier::ConfigVerifierExt as _;
+    static TLS: std::sync::LazyLock<Option<Arc<rustls::ClientConfig>>> = std::sync::LazyLock::new(
+        || match rustls::ClientConfig::with_platform_verifier() {
+            Ok(c) => Some(Arc::new(c)),
+            Err(e) => {
+                eprintln!(
+                    "net: WARNING the platform's TLS verifier failed ({e}); reading the system's roots on each dial instead"
+                );
+                None
+            }
+        },
+    );
+    TLS.clone().map(tokio_tungstenite::Connector::Rustls)
+}
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -311,7 +330,7 @@ pub async fn connect(url: &str, isolation: Option<&str>) -> Result<Ws, String> {
             }
             let tcp = socks_connect_as(&proxy, host, port, isolation).await?;
             let (ws, _) =
-                tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_config()), None)
+                tokio_tungstenite::client_async_tls_with_config(url, tcp, Some(ws_config()), tls())
                     .await
                     .map_err(|e| e.to_string())?;
             Ok(ws)
@@ -332,7 +351,7 @@ pub async fn connect(url: &str, isolation: Option<&str>) -> Result<Ws, String> {
                         url,
                         tcp,
                         Some(ws_config()),
-                        None,
+                        tls(),
                     )
                     .await
                     .map_err(|e| e.to_string())?;
