@@ -226,13 +226,16 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                 // on every live subscription, so clients re-request with
                 // `since` rather than believe their feed is complete.
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    lagged(n);
+                    // A connection with no subscriptions missed nothing: it
+                    // was busy sending, not following a feed.
+                    if !s.subs.is_empty() {
+                        lagged(n);
+                    }
                     std::mem::take(&mut s.subs)
                         .into_keys()
                         .map(|sub| {
                             Message::text(
-                                json!(["CLOSED", sub, "error: this connection fell behind and missed live events; resubscribe"]).to_string()
-                                    .to_string(),
+                                json!(["CLOSED", sub, "error: this connection fell behind and missed live events; resubscribe"]).to_string(),
                             )
                         })
                         .collect()
