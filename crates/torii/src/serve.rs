@@ -124,7 +124,7 @@ pub async fn serve(
 pub struct Gate {
     per_addr: usize,
     total: usize,
-    trusted: Vec<String>,
+    trusted: crate::net::Proxies,
     next: AtomicU64,
     inner: Mutex<Inner>,
 }
@@ -208,7 +208,7 @@ fn uncount(m: &mut HashMap<IpAddr, usize>, b: IpAddr) {
 impl Gate {
     /// `per_addr` of 0 turns the per-address cap off. `total` bounds all
     /// connections.
-    pub fn new(per_addr: usize, total: usize, trusted: Vec<String>) -> Arc<Self> {
+    pub fn new(per_addr: usize, total: usize, trusted: crate::net::Proxies) -> Arc<Self> {
         Arc::new(Self {
             per_addr,
             total: total.max(1),
@@ -222,11 +222,7 @@ impl Gate {
     /// None only if every connection held is a member's.
     pub fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<Arc<Ticket>> {
         let ip = peer.to_canonical();
-        let exempt = ip.is_loopback()
-            || self
-                .trusted
-                .iter()
-                .any(|p| crate::dashboard::auth::in_prefix(ip, p));
+        let exempt = ip.is_loopback() || self.trusted.contains(ip);
         let bucket = (!exempt && self.per_addr > 0).then(|| bucket(ip));
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = bucket
@@ -349,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_full_address_evicts_its_oldest_stranger_not_a_member() {
-        let g = Gate::new(2, 100, Vec::new());
+        let g = Gate::new(2, 100, crate::net::Proxies::default());
         let member = g.admit(ip("203.0.113.5")).unwrap();
         member.signed_in();
         let a = g.admit(ip("203.0.113.5")).unwrap();
@@ -371,7 +367,7 @@ mod tests {
 
     #[test]
     fn ipv6_is_counted_by_its_slash_64() {
-        let g = Gate::new(1, 100, Vec::new());
+        let g = Gate::new(1, 100, crate::net::Proxies::default());
         let a = g.admit(ip("2001:db8:1:2::1")).unwrap();
         let _b = g.admit(ip("2001:db8:1:2:ffff::9")).unwrap();
         assert!(
@@ -385,7 +381,7 @@ mod tests {
 
     #[test]
     fn loopback_and_trusted_proxies_have_no_per_address_cap() {
-        let g = Gate::new(1, 100, vec!["10.0.0.0/8".into()]);
+        let g = Gate::new(1, 100, crate::net::Proxies::parse(&["10.0.0.0/8".into()]));
         let held: Vec<_> = (0..5).map(|_| g.admit(ip("127.0.0.1")).unwrap()).collect();
         let proxied: Vec<_> = (0..5).map(|_| g.admit(ip("10.1.2.3")).unwrap()).collect();
         assert!(
@@ -397,7 +393,7 @@ mod tests {
 
     #[test]
     fn the_total_evicts_strangers_and_refuses_only_when_all_are_members() {
-        let g = Gate::new(0, 2, Vec::new());
+        let g = Gate::new(0, 2, crate::net::Proxies::default());
         let a = g.admit(ip("198.51.100.1")).unwrap();
         let b = g.admit(ip("198.51.100.2")).unwrap();
         b.signed_in();
@@ -418,7 +414,7 @@ mod tests {
 
     #[test]
     fn dropping_a_ticket_frees_its_place() {
-        let g = Gate::new(1, 100, Vec::new());
+        let g = Gate::new(1, 100, crate::net::Proxies::default());
         let a = g.admit(ip("203.0.113.9")).unwrap();
         drop(a);
         let b = g.admit(ip("203.0.113.9")).unwrap();

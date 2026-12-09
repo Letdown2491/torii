@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 
 pub struct ConnLimiter {
     max: usize,
-    trusted: Vec<String>,
+    trusted: crate::net::Proxies,
     inner: Mutex<Inner>,
 }
 
@@ -48,7 +48,7 @@ impl Drop for Slot {
 
 impl ConnLimiter {
     /// `max` of 0 turns the cap off.
-    pub fn new(max: usize, trusted: Vec<String>) -> Arc<Self> {
+    pub fn new(max: usize, trusted: crate::net::Proxies) -> Arc<Self> {
         Arc::new(Self {
             max,
             trusted,
@@ -61,12 +61,8 @@ impl ConnLimiter {
     /// it is counted.
     pub fn acquire(self: &Arc<Self>, peer: IpAddr, headers: &HeaderMap) -> Option<Slot> {
         let peer = peer.to_canonical();
-        let trusted = |ip: IpAddr| {
-            self.trusted
-                .iter()
-                .any(|p| crate::dashboard::auth::in_prefix(ip, p))
-        };
-        let ip = crate::dashboard::auth::client_ip(peer, headers, &self.trusted);
+        let trusted = |ip: IpAddr| self.trusted.contains(ip);
+        let ip = self.trusted.client_ip(peer, headers);
         let exempt = self.max == 0 || !trusted(peer) || ip.is_loopback() || trusted(ip);
         let ip = crate::serve::bucket(ip);
         if exempt {

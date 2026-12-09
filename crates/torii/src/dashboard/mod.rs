@@ -315,12 +315,7 @@ async fn qr(method: Method, body: Bytes) -> Response {
         .into_response()
 }
 
-pub fn random_hex<const N: usize>() -> String {
-    let mut b = [0u8; N];
-    // rand's thread generator: a CSPRNG seeded from the operating system.
-    rand::fill(&mut b);
-    hex::encode(b)
-}
+pub use crate::util::random_hex;
 
 /// Go's http.Error: plain text and a newline.
 fn text_error(status: StatusCode, msg: &str) -> Response {
@@ -448,11 +443,7 @@ async fn profile(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     let md = metadata(&d, &cfg, pk, Duration::from_secs(6))
         .await
         .unwrap_or_default();
-    let name = [md.name, md.display_name]
-        .into_iter()
-        .flatten()
-        .find(|n| !n.is_empty())
-        .unwrap_or_else(|| npub_short(&pk));
+    let name = crate::util::profile_name(&md).unwrap_or_else(|| npub_short(&pk));
     json_ok(json!({
         "pubkey": pk.to_hex(),
         "picture": md.picture.unwrap_or_default(),

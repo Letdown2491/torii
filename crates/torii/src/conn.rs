@@ -544,12 +544,7 @@ fn check_auth(s: &Session, own: &crate::own::OwnHosts, ev: &Event) -> Result<(),
     if ev.created_at.as_secs().abs_diff(now) > AUTH_WINDOW_SECS {
         return Err("invalid: AUTH event is too old or too far in the future".into());
     }
-    let tag = |name: &str| {
-        ev.tags
-            .iter()
-            .find(|t| t.as_slice().first().map(String::as_str) == Some(name))
-            .and_then(|t| t.content().map(str::to_string))
-    };
+    let tag = |name: &str| crate::util::tag_value(ev, name).map(str::to_string);
     if tag("challenge").as_deref() != Some(s.challenge.as_str()) {
         return Err("invalid: challenge mismatch".into());
     }
@@ -565,8 +560,5 @@ fn check_auth(s: &Session, own: &crate::own::OwnHosts, ev: &Event) -> Result<(),
 }
 
 fn getrandom(buf: &mut [u8]) {
-    // A fresh keypair's secret is 32 bytes of OS randomness.
-    let k = Keys::generate();
-    let b = k.secret_key().to_secret_bytes();
-    buf.copy_from_slice(&b[..buf.len()]);
+    rand::fill(buf);
 }

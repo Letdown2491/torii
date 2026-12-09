@@ -240,37 +240,125 @@ pub fn normalize(raw: &str) -> Option<String> {
     Some(s)
 }
 
+/// Reverse proxies whose X-Forwarded-For torii believes (`trusted_proxies`),
+/// parsed once when the config loads.
+#[derive(Debug, Clone, Default)]
+pub struct Proxies(Vec<(IpAddr, u32)>);
+
+impl Proxies {
+    /// The entries that are addresses or CIDRs; others are left out (the
+    /// config warns about them).
+    pub fn parse(list: &[String]) -> Self {
+        Self(list.iter().filter_map(|p| parse_prefix(p)).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `ip` is one of the proxies.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0.iter().any(|(net, bits)| match (net, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+                u32::from(*n) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+                u128::from(*n) & mask == u128::from(i) & mask
+            }
+            _ => false,
+        })
+    }
+
+    /// The client's IP. X-Forwarded-For counts only when the direct peer is
+    /// a trusted proxy, and then the right-most address that isn't one, so a
+    /// client can't spoof it.
+    pub fn client_ip(&self, peer: IpAddr, headers: &axum::http::HeaderMap) -> IpAddr {
+        let peer = peer.to_canonical();
+        if self.is_empty() || !self.contains(peer) {
+            return peer;
+        }
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(',')
+            .rev()
+            .filter_map(|p| p.trim().parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .find(|ip| !self.contains(*ip))
+            .unwrap_or(peer)
+    }
+}
+
+/// An address, or an address with a prefix length that fits it.
+pub fn parse_prefix(prefix: &str) -> Option<(IpAddr, u32)> {
+    let (addr, bits) = match prefix.trim().split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (prefix.trim(), None),
+    };
+    let addr = addr.parse::<IpAddr>().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let bits = match bits {
+        Some(b) => b.parse::<u32>().ok().filter(|b| *b <= max)?,
+        None => max,
+    };
+    Some((addr, bits))
+}
+
+/// The checks a host gets before any lookup: never localhost, and never a
+/// literal private address (loopback only in the black-box suite). Returns
+/// the address if the host is one, None for a name.
+fn literal_guard(host: &str) -> Result<Option<IpAddr>, String> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Err("refused: localhost".into());
+    }
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) if is_private_ip(ip) && !(ip.is_loopback() && loopback_relays_allowed()) => {
+            Err(format!("refused: {ip} is a private address"))
+        }
+        Ok(ip) => Ok(Some(ip)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// A quick check without resolving: false for URLs that can never be dialed
 /// (not ws/wss, "localhost", a literal private IP). The dial still checks the
 /// resolved addresses.
 pub fn plausible(url: &str) -> bool {
     let Ok(u) = Url::parse(url) else { return false };
-    let Some(host) = u.host_str() else {
-        return false;
-    };
-    if !matches!(u.scheme(), "ws" | "wss") || host.eq_ignore_ascii_case("localhost") {
-        return false;
+    matches!(u.scheme(), "ws" | "wss") && u.host_str().is_some_and(|h| literal_guard(h).is_ok())
+}
+
+/// Relay URLs torii may use, from any list of candidates: normalized,
+/// dialable, not torii itself, each once, in the order given.
+pub fn relay_targets(
+    own: &crate::own::OwnHosts,
+    urls: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for u in urls {
+        if let Some(n) = normalize(&u)
+            && !out.contains(&n)
+            && plausible(&n)
+            && !own.is_self_target(&n)
+        {
+            out.push(n);
+        }
     }
-    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        Ok(ip) => !is_private_ip(ip) || (ip.is_loopback() && loopback_relays_allowed()),
-        Err(_) => true,
-    }
+    out
 }
 
 /// Resolve `url`'s host to the addresses torii may dial.
 async fn resolve(u: &Url) -> Result<Vec<SocketAddr>, String> {
     let host = u.host_str().ok_or("no host")?;
     let port = u.port_or_known_default().ok_or("no port")?;
-    if host.eq_ignore_ascii_case("localhost") {
-        return Err("refused: localhost".into());
+    match literal_guard(host)? {
+        Some(ip) => Ok(vec![SocketAddr::new(ip, port)]),
+        None => lookup_public(host, port).await,
     }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        if is_private_ip(ip) && !(ip.is_loopback() && loopback_relays_allowed()) {
-            return Err(format!("refused: {ip} is a private address"));
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-    lookup_public(host, port).await
 }
 
 /// Resolve a host name, refusing it if any answer is a private address: a
@@ -313,20 +401,13 @@ pub async fn connect(url: &str, isolation: Option<&str>) -> Result<Ws, String> {
         let dial = async {
             let host = u.host_str().ok_or("no host")?;
             let port = u.port_or_known_default().ok_or("no port")?;
-            if host.eq_ignore_ascii_case("localhost") {
-                return Err("refused: localhost".to_string());
-            }
+            literal_guard(host)?;
             // Over Tor, a cleartext websocket to a clearnet host crosses the
             // exit node unencrypted, REQs full of members' keys included.
             if u.scheme() == "ws" && !host.to_ascii_lowercase().ends_with(".onion") {
                 return Err(
                     "refused: ws:// to a clearnet host isn't sent over Tor; use wss://".to_string(),
                 );
-            }
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-                && is_private_ip(ip)
-            {
-                return Err(format!("refused: {ip} is a private address"));
             }
             let tcp = socks_connect_as(&proxy, host, port, isolation).await?;
             let (ws, _) =
@@ -370,6 +451,40 @@ pub async fn connect(url: &str, isolation: Option<&str>) -> Result<Ws, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixes() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let has = |p: &str, a: &str| Proxies::parse(&[p.to_string()]).contains(ip(a));
+        assert!(has("10.0.0.0/8", "10.1.2.3"));
+        assert!(!has("10.0.0.0/8", "11.1.2.3"));
+        assert!(has("192.0.2.5", "192.0.2.5"));
+        assert!(has("2001:db8::/32", "2001:db8::1"));
+        assert!(has("0.0.0.0/0", "1.2.3.4"));
+        assert!(!has("127.0.0.1", "::1"));
+        assert!(has("127.0.0.1", "::ffff:127.0.0.1"));
+        for bad in ["proxy.lan", "10.0.0.0/33", "::/129", "10.0.0.0/x", ""] {
+            assert!(parse_prefix(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn forwarded_for_counts_only_from_a_trusted_proxy() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            "1.1.1.1, 2.2.2.2, 10.0.0.9".parse().unwrap(),
+        );
+        let trusted = Proxies::parse(&["10.0.0.0/8".to_string()]);
+        let proxy: IpAddr = "10.0.0.1".parse().unwrap();
+        let direct: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(
+            trusted.client_ip(proxy, &h),
+            "2.2.2.2".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(trusted.client_ip(direct, &h), direct);
+        assert_eq!(Proxies::default().client_ip(proxy, &h), proxy);
+    }
 
     #[test]
     fn private_addresses() {

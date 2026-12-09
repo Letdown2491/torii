@@ -512,17 +512,7 @@ impl Ingest {
 
     /// Normalized, deduplicated, dialable, and not torii itself.
     fn usable(&self, urls: Vec<String>) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for u in urls {
-            if let Some(n) = net::normalize(&u)
-                && !out.contains(&n)
-                && net::plausible(&n)
-                && !self.state.outbox.is_self(&n)
-            {
-                out.push(n);
-            }
-        }
-        out
+        net::relay_targets(&self.state.own, urls)
     }
 
     /// Reconcile after a warm-up, then every `reconcile_hours`, or when the

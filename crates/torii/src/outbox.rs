@@ -129,14 +129,10 @@ struct UrlSet<'a> {
 
 impl UrlSet<'_> {
     fn add(&mut self, urls: impl IntoIterator<Item = String>) {
-        for u in urls {
-            let Some(n) = net::normalize(&u) else {
-                continue;
-            };
-            if self.out.contains(&n) || self.own.is_self_target(&n) || !net::plausible(&n) {
-                continue;
+        for n in net::relay_targets(self.own, urls) {
+            if !self.out.contains(&n) {
+                self.out.push(n);
             }
-            self.out.push(n);
         }
     }
 }
@@ -431,11 +427,6 @@ impl Outbox {
             Ok(r) => r,
             Err(_) => (Vec::new(), set.out),
         }
-    }
-
-    /// Is this relay URL torii itself? Never a target.
-    pub fn is_self(&self, url: &str) -> bool {
-        self.own.is_self_target(url)
     }
 
     /// Someone's kind:10050 DM relays. Empty if they haven't opted in.

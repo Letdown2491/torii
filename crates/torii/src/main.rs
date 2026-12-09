@@ -23,6 +23,7 @@ mod serve;
 mod stats;
 mod thread;
 mod upgrade;
+mod util;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -327,7 +328,7 @@ async fn management(
     body: Bytes,
 ) -> Response {
     let path = uri.path().to_string();
-    let ip = dashboard::auth::client_ip(peer.ip(), &headers, &state.config().trusted_proxies);
+    let ip = state.config().proxies.client_ip(peer.ip(), &headers);
     let (status, resp) = nip86::handle(state, ip, headers, path, body.to_vec()).await;
     (
         status,
@@ -425,7 +426,7 @@ async fn main() -> anyhow::Result<()> {
     let gate = serve::Gate::new(
         cfg.max_conns_per_ip as usize,
         serve::connection_budget(),
-        cfg.trusted_proxies.clone(),
+        cfg.proxies.clone(),
     );
     let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
     if upgrade::pending(&cfg.data_dir) {
@@ -477,10 +478,7 @@ async fn main() -> anyhow::Result<()> {
         threads: Arc::default(),
         gate: gate.clone(),
         nip98: nip98::Nip98::default(),
-        conn_limit: connlimit::ConnLimiter::new(
-            cfg.max_conns_per_ip as usize,
-            cfg.trusted_proxies.clone(),
-        ),
+        conn_limit: connlimit::ConnLimiter::new(cfg.max_conns_per_ip as usize, cfg.proxies.clone()),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),

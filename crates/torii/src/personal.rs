@@ -5,7 +5,6 @@
 //! the Go build to this one.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -315,25 +314,11 @@ pub fn set_aside(path: &Path, why: &str) {
     }
 }
 
-/// Write through a unique temp file, synced, then renamed into place.
+/// Write a state file durably (see [`crate::util::write_atomic`]), logging
+/// a failure.
 pub fn save_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("{}.tmp", crate::dashboard::random_hex::<6>()));
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        if let Some(dir) = path.parent()
-            && let Ok(d) = std::fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    };
-    write().inspect_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        eprintln!("state: cannot write {}: {e}", path.display());
-    })
+    crate::util::write_atomic(path, bytes)
+        .inspect_err(|e| eprintln!("state: cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]

@@ -456,7 +456,9 @@ TABLOADERS.relays=async function(){
   $('dmrelaylist').innerHTML=(dm&&dm.length)?dm.map(u=>dmRelayRow(u)).join(''):'<p class="hint">No DM relays yet, add one to receive NIP-17 DMs.</p>';
   $('dmrelaynote').textContent='';
 };
-function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^wss?:\/\//.test(u))u='wss://'+u; return u.replace(/\/+$/,''); }
+// As net::normalize does: wss:// when no scheme is given, ws or wss only,
+// lowercase host, no trailing slash. '' for anything else.
+function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(u))u='wss://'+u; try{ const x=new URL(u); if(x.protocol!=='ws:'&&x.protocol!=='wss:'||!x.hostname)return''; return x.href.replace(/\/+$/,''); }catch(e){ return ''; } }
 $('addrelaybtn').onclick=()=>{
   const u=normRelay($('addrelay').value); if(!u)return;
   if([...document.querySelectorAll('#relaylist .relayrow')].some(r=>r.dataset.url===u)){ $('addrelay').value=''; return; }

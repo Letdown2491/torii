@@ -180,21 +180,16 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
     // wraps from where they receive DMs.
     let mut write = app.outbox.write_relays(pk).await;
     write.extend(
-        extra
-            .iter()
-            .filter_map(|u| net::normalize(u))
-            .filter(|u| net::plausible(u))
+        net::relay_targets(&app.own, extra)
+            .into_iter()
             .take(MAX_EXTRA_RELAYS),
     );
     let own = Filter::new().author(pk);
     let dms = Filter::new().kind(Kind::GiftWrap).pubkey(pk);
     let mut targets: Vec<(String, Filter)> = Vec::new();
     let mut add = |urls: Vec<String>, f: &Filter| {
-        for u in urls.into_iter().filter_map(|u| net::normalize(&u)) {
-            if !app.outbox.is_self(&u)
-                && net::plausible(&u)
-                && !targets.iter().any(|(t, tf)| *t == u && tf == f)
-            {
+        for u in net::relay_targets(&app.own, urls) {
+            if !targets.iter().any(|(t, tf)| *t == u && tf == f) {
                 targets.push((u, f.clone()));
             }
         }

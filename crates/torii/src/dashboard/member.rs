@@ -617,14 +617,7 @@ struct SenderCount {
 }
 
 fn display_name(md: Option<&Metadata>) -> String {
-    md.and_then(|m| {
-        [m.name.as_deref(), m.display_name.as_deref()]
-            .into_iter()
-            .flatten()
-            .find(|n| !n.is_empty())
-            .map(str::to_string)
-    })
-    .unwrap_or_default()
+    md.and_then(crate::util::profile_name).unwrap_or_default()
 }
 
 /// The member's allow and block lists for the WoT filter. GET: both lists,

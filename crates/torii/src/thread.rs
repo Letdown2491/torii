@@ -363,16 +363,7 @@ async fn relays_for(state: &AppState, member: PublicKey) -> Vec<String> {
     if urls.is_empty() {
         urls = state.config().discovery_relays();
     }
-    let mut out: Vec<String> = Vec::new();
-    for u in urls {
-        if let Some(n) = net::normalize(&u)
-            && net::plausible(&n)
-            && !state.outbox.is_self(&n)
-            && !out.contains(&n)
-        {
-            out.push(n);
-        }
-    }
+    let mut out = net::relay_targets(&state.own, urls);
     out.truncate(MAX_RELAYS);
     out
 }

@@ -60,13 +60,7 @@ impl Nip98 {
         if ev.created_at.as_secs().abs_diff(Timestamp::now().as_secs()) > WINDOW_SECS {
             return Err("auth event is stale, check your clock and retry");
         }
-        let tag = |name: &str| {
-            ev.tags
-                .iter()
-                .find(|t| t.as_slice().first().is_some_and(|k| k == name))
-                .and_then(|t| t.content())
-                .map(str::to_string)
-        };
+        let tag = |name: &str| crate::util::tag_value(ev, name).map(str::to_string);
         if !tag("method").is_some_and(|m| m.eq_ignore_ascii_case(want.method)) {
             return Err("auth event method mismatch");
         }

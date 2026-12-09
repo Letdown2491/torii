@@ -42,6 +42,9 @@ pub struct Config {
     /// Proxies whose X-Forwarded-For is believed (CIDRs or addresses).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// `trusted_proxies`, parsed.
+    #[serde(skip)]
+    pub proxies: crate::net::Proxies,
     /// Websocket connections one client address may hold. Missing or 0
     /// means 32; negative turns the cap off. Loopback and trusted proxies
     /// are never capped.
@@ -283,7 +286,7 @@ impl Config {
             );
         }
         cfg.trusted_proxies.retain(|p| {
-            let ok = crate::dashboard::auth::valid_prefix(p);
+            let ok = crate::net::parse_prefix(p).is_some();
             if !ok {
                 w.push(format!(
                     "trusted_proxies entry `{p}` isn't an address or CIDR and is left out"
@@ -291,6 +294,7 @@ impl Config {
             }
             ok
         });
+        cfg.proxies = crate::net::Proxies::parse(&cfg.trusted_proxies);
         if cfg.max_conns_per_ip > 100_000 {
             w.push(format!(
                 "max_conns_per_ip {} is above the most allowed, 100000, and is capped there",
@@ -610,33 +614,9 @@ pub fn edit(path: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(
 /// write in place, synced.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let renamed = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        if let Some(dir) = path.parent()
-            && let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            })
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if renamed.is_ok() {
+    if crate::util::write_atomic(path, bytes).is_ok() {
         return Ok(());
     }
-    let _ = std::fs::remove_file(&tmp);
     let mut bak = path.as_os_str().to_os_string();
     bak.push(".bak");
     let _ = std::fs::copy(path, &bak);
