@@ -62,6 +62,19 @@ async fn replies_in_a_members_thread_become_readable_to_them_alone() {
         .await;
     let theirs = torii.authed(&w.b).await.query(thread.clone()).await;
     assert!(!has_id(&theirs, &fid) && !has_id(&theirs, &did), "B can read A's conversation");
+    // A filter naming no thread finds the replies too, for A alone.
+    let feed = json!({"kinds": [1]});
+    let got = ca.query(feed.clone()).await;
+    assert!(has_id(&got, &fid) && has_id(&got, &did), "A's kinds-only view misses the conversation");
+    let theirs = torii.authed(&w.b).await.query(feed).await;
+    assert!(!has_id(&theirs, &fid) && !has_id(&theirs, &did), "B's kinds-only view shows A's conversation");
+    // As does a filter naming the strangers who wrote the replies, beside
+    // A, whom torii reads separately.
+    let by = json!({"authors": [t.public_key().to_hex(), u.public_key().to_hex(), w.a.public_key().to_hex()], "kinds": [1]});
+    let got = ca.query(by.clone()).await;
+    assert!(has_id(&got, &fid) && has_id(&got, &did), "A can't find the replies by their authors");
+    let theirs = torii.authed(&w.b).await.query(by).await;
+    assert!(!has_id(&theirs, &fid) && !has_id(&theirs, &did), "B finds A's conversation by its authors");
 
     // It stays readable after a restart.
     torii.restart().await;

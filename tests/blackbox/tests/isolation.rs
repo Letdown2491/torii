@@ -92,6 +92,16 @@ async fn mentions_reach_the_tagged_member_only() {
     let mut b = w.t.authed(&w.b).await;
     let inbox = b.query(json!({"#p": [b_hex], "kinds": [1]})).await;
     assert!(has_id(&inbox, &mention.id.to_hex()), "B can't see a note that mentions B");
+    // A filter naming no tag finds it too: B's view isn't only B's follows.
+    let all = b.query(json!({"kinds": [1]})).await;
+    assert!(has_id(&all, &mention.id.to_hex()), "B's kinds-only view misses a mention of B");
+    assert_eq!(b.count(json!({"kinds": [1]})).await.unwrap(), CountResult::Count(1));
+    let all = b.query(json!({"limit": 10})).await;
+    assert!(has_id(&all, &mention.id.to_hex()), "B's unfiltered view misses a mention of B");
+    // And so does one naming its author, whom B doesn't follow, beside
+    // one B does (B), which torii reads separately.
+    let by = b.query(json!({"authors": [pk(&stranger), pk(&w.b)], "kinds": [1]})).await;
+    assert!(has_id(&by, &mention.id.to_hex()), "B can't find a mention of B by its author");
 
     let a_view = a.query(json!({"kinds": [1]})).await;
     assert!(!has_id(&a_view, &mention.id.to_hex()), "A sees a mention addressed to B");

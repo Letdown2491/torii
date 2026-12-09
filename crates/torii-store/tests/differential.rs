@@ -3,13 +3,14 @@
 //! adds: index planning, the cursor merge, ordering, limits, replacement and
 //! deletion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use nostr::prelude::*;
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
-use torii_store::{Cursor, Saved, Store, expired};
+use torii_store::{Cursor, Part, Saved, Store, expired};
 
 const KINDS: [u16; 10] = [0, 1, 3, 5, 6, 7, 1059, 1111, 10002, 30023];
 const BASE: u64 = 1_700_000_000;
@@ -281,6 +282,58 @@ fn check(
             store.count(&f, |_, _| true).unwrap(),
             model.query(&f, usize::MAX, |_| true).len(),
             "count {}",
+            f.as_json()
+        );
+
+        // Parts that cover what `keep` accepts give the same answer: some
+        // authors through their own index, and a set of ids through the
+        // filter's, as scope asks for a member's follows and threads.
+        let n = rng.random_range(0..keys.len());
+        let some: HashSet<PublicKey> = keys.sample(rng, n).map(|k| k.public_key()).collect();
+        let picked: HashSet<EventId> = evs.sample(rng, 40).map(|e| e.id).collect();
+        let mut parts = Vec::new();
+        let authors: Vec<PublicKey> = match &f.authors {
+            Some(a) => a.iter().filter(|p| some.contains(p)).copied().collect(),
+            None => some.iter().copied().collect(),
+        };
+        if authors.is_empty() {
+            // Nothing to add: only the ids part covers `keep`.
+        } else if rng.random_bool(0.2) {
+            // Broader than the filter: any author. The filter still decides.
+            let mut g = f.clone();
+            g.authors = None;
+            parts.push(Part::new(g));
+        } else if rng.random_bool(0.5) {
+            // Through each author's own index. Set, not `.authors()`: the
+            // builder adds to the filter's own.
+            let mut g = f.clone();
+            g.authors = Some(authors.into_iter().collect());
+            parts.push(Part::new(g));
+        } else {
+            // Through the filter's index, passing over other authors.
+            parts.push(Part {
+                filter: f.clone(),
+                authors: Some(Arc::new(authors.into_iter().collect())),
+                ids: None,
+            });
+        }
+        parts.push(Part {
+            filter: f.clone(),
+            authors: None,
+            ids: Some(Arc::new(picked.clone())),
+        });
+        let keep = |e: &Event| some.contains(&e.pubkey) || picked.contains(&e.id);
+        let (got, _) = store
+            .query_ids(&f, &parts, limit, usize::MAX, |e, _| keep(e))
+            .unwrap();
+        let got: Vec<EventId> = got
+            .iter()
+            .map(|(_, id)| EventId::from_byte_array(*id))
+            .collect();
+        assert_eq!(
+            got,
+            model.query(&f, limit, keep),
+            "query by parts {}",
             f.as_json()
         );
     }

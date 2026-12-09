@@ -126,6 +126,36 @@ pub struct Stub {
     pub created_at: Timestamp,
 }
 
+/// One way in to a query's matches: the events matching `filter`, walked
+/// through `filter`'s indexes. `filter` is usually a restriction of the
+/// query's, but may be broader when a broader one walks a smaller index. `authors` and `ids` narrow it further
+/// without changing which index is walked: an entry whose index already
+/// shows an author outside `authors`, or whose id isn't in `ids`, is passed
+/// over without reading the event. (The kind index holds each event's
+/// author; the time and tag indexes don't, so there `authors` decides
+/// nothing.)
+///
+/// A query given parts walks them instead of its filter, so between them
+/// they must cover every event the caller would keep. Each result is still
+/// checked against the query's filter, so a part never adds what the filter
+/// wouldn't match, however broad it is.
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub filter: Filter,
+    pub authors: Option<Arc<HashSet<PublicKey>>>,
+    pub ids: Option<Arc<HashSet<EventId>>>,
+}
+
+impl Part {
+    pub fn new(filter: Filter) -> Part {
+        Part {
+            filter,
+            authors: None,
+            ids: None,
+        }
+    }
+}
+
 /// Where a [`Store::kind_page`] starts.
 #[derive(Debug, Clone, Copy)]
 pub enum Cursor {
@@ -513,7 +543,7 @@ impl Inner {
         if limit == 0 {
             return Ok(out);
         }
-        self.scan(filter, usize::MAX, |ev, _, r| {
+        self.scan(filter, &[], usize::MAX, |ev, _, r| {
             if keep(&ev, r) {
                 out.push(ev);
             }
@@ -527,6 +557,7 @@ impl Inner {
     fn query_json(
         &self,
         filter: &Filter,
+        parts: &[Part],
         limit: usize,
         budget: usize,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
@@ -535,7 +566,7 @@ impl Inner {
         if limit == 0 {
             return Ok((out, false));
         }
-        let cut = self.scan(filter, budget, |ev, raw, r| {
+        let cut = self.scan(filter, parts, budget, |ev, raw, r| {
             if keep(&ev, r)
                 && let Ok(json) = std::str::from_utf8(raw)
             {
@@ -552,13 +583,14 @@ impl Inner {
     fn query_ids(
         &self,
         filter: &Filter,
+        parts: &[Part],
         limit: usize,
         budget: usize,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<IdAt>, bool)> {
         let mut out: Vec<IdAt> = Vec::new();
         let mut full = false;
-        let cut = self.scan(filter, budget, |ev, _, r| {
+        let cut = self.scan(filter, parts, budget, |ev, _, r| {
             if keep(&ev, r) {
                 if out.len() == limit {
                     full = true;
@@ -575,11 +607,12 @@ impl Inner {
     fn count(
         &self,
         filter: &Filter,
+        parts: &[Part],
         budget: usize,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(usize, bool)> {
         let mut n = 0;
-        let cut = self.scan(filter, budget, |ev, _, r| {
+        let cut = self.scan(filter, parts, budget, |ev, _, r| {
             if keep(&ev, r) {
                 n += 1;
             }
@@ -590,10 +623,12 @@ impl Inner {
 
     /// Calls `visit` with each matching, unexpired event and its stored JSON,
     /// newest first, until it returns false or `budget` bodies have been
-    /// read. True if the budget ran out first, so there may be more.
+    /// read. True if the budget ran out first, so there may be more. With
+    /// `parts`, only their indexes are walked (see [`Part`]).
     fn scan(
         &self,
         f: &Filter,
+        parts: &[Part],
         mut budget: usize,
         mut visit: impl FnMut(Event, &[u8], &Reader) -> bool,
     ) -> Result<bool> {
@@ -632,57 +667,87 @@ impl Inner {
         if since > until {
             return Ok(false);
         }
-        let authors: Option<HashSet<[u8; 32]>> =
-            nonempty(&f.authors).map(|a| a.iter().map(|p| p.to_bytes()).collect());
-        let kinds: Option<HashSet<u16>> =
-            nonempty(&f.kinds).map(|k| k.iter().map(|k| k.as_u16()).collect());
+        let whole = [Part::new(f.clone())];
+        let parts = if parts.is_empty() { &whole[..] } else { parts };
+
+        // What each part's cursors can check from the index alone.
+        struct Sieve<'p> {
+            authors: Option<HashSet<[u8; 32]>>,
+            kinds: Option<HashSet<u16>>,
+            ids: Option<&'p HashSet<EventId>>,
+        }
+        let sieves: Vec<Sieve> = parts
+            .iter()
+            .map(|p| Sieve {
+                // A filter with authors plans by author, so the part's own
+                // `authors` only matters when its filter has none.
+                authors: nonempty(&p.filter.authors)
+                    .map(|a| a.iter().map(|p| p.to_bytes()).collect())
+                    .or_else(|| {
+                        p.authors
+                            .as_ref()
+                            .map(|a| a.iter().map(|p| p.to_bytes()).collect())
+                    }),
+                kinds: nonempty(&p.filter.kinds).map(|k| k.iter().map(|k| k.as_u16()).collect()),
+                ids: p.ids.as_deref(),
+            })
+            .collect();
 
         let mut cursors = Vec::new();
-        for (ix, prefix) in plan(f) {
-            let mut lo = prefix.clone();
-            lo.extend_from_slice(&inv(until));
-            let mut hi = prefix;
-            hi.extend_from_slice(&inv(since));
-            hi.extend_from_slice(&[0xff; ID]);
-            let range = self
-                .db(ix)
-                .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
-            cursors.push((ix, range));
+        for (n, part) in parts.iter().enumerate() {
+            for (ix, prefix) in plan(&part.filter) {
+                let mut lo = prefix.clone();
+                lo.extend_from_slice(&inv(until));
+                let mut hi = prefix;
+                hi.extend_from_slice(&inv(since));
+                hi.extend_from_slice(&[0xff; ID]);
+                let range = self
+                    .db(ix)
+                    .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
+                cursors.push((ix, n, range));
+            }
         }
 
         // Advance one cursor to its next entry that the index alone can't rule out.
         let advance = |ix: Ix,
+                       sieve: &Sieve,
                        cur: &mut heed::RoRange<'_, Bytes, Bytes>|
          -> Result<Option<([u8; TS], [u8; ID])>> {
             for item in cur {
                 let (key, val) = item?;
                 let ok = match ix {
-                    Ix::Kinds => authors
+                    Ix::Kinds => sieve
+                        .authors
                         .as_ref()
                         .is_none_or(|a| val.try_into().is_ok_and(|pk: [u8; 32]| a.contains(&pk))),
-                    Ix::Authors | Ix::Tags => kinds.as_ref().is_none_or(|k| {
+                    Ix::Authors | Ix::Tags => sieve.kinds.as_ref().is_none_or(|k| {
                         val.try_into()
                             .is_ok_and(|b: [u8; 2]| k.contains(&u16::from_be_bytes(b)))
                     }),
                     Ix::Created | Ix::AuthorKinds => true,
                 };
-                if ok {
-                    return Ok(Some((tail_ts(key), tail_id(key))));
+                let id = tail_id(key);
+                if ok
+                    && sieve
+                        .ids
+                        .is_none_or(|ids| ids.contains(&EventId::from_byte_array(id)))
+                {
+                    return Ok(Some((tail_ts(key), id)));
                 }
             }
             Ok(None)
         };
 
         let mut heap = BinaryHeap::new();
-        for (i, (ix, cur)) in cursors.iter_mut().enumerate() {
-            if let Some((ts, id)) = advance(*ix, cur)? {
+        for (i, (ix, n, cur)) in cursors.iter_mut().enumerate() {
+            if let Some((ts, id)) = advance(*ix, &sieves[*n], cur)? {
                 heap.push(Reverse((ts, id, i)));
             }
         }
         let mut seen = HashSet::new();
         while let Some(Reverse((_, id, i))) = heap.pop() {
-            let (ix, cur) = &mut cursors[i];
-            if let Some((ts, next)) = advance(*ix, cur)? {
+            let (ix, n, cur) = &mut cursors[i];
+            if let Some((ts, next)) = advance(*ix, &sieves[*n], cur)? {
                 heap.push(Reverse((ts, next, i)));
             }
             if !seen.insert(id) {
@@ -1031,11 +1096,12 @@ impl Store {
     pub fn query_json(
         &self,
         filter: &Filter,
+        parts: &[Part],
         limit: usize,
         budget: usize,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<String>, bool)> {
-        self.with(|i| i.query_json(filter, limit, budget, keep))
+        self.with(|i| i.query_json(filter, parts, limit, budget, keep))
     }
 
     /// (created_at, id) of up to `limit` events matching `filter` that `keep`
@@ -1044,11 +1110,12 @@ impl Store {
     pub fn query_ids(
         &self,
         filter: &Filter,
+        parts: &[Part],
         limit: usize,
         budget: usize,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<IdAt>, bool)> {
-        self.with(|i| i.query_ids(filter, limit, budget, keep))
+        self.with(|i| i.query_ids(filter, parts, limit, budget, keep))
     }
 
     /// How many events match `filter` and `keep`.
@@ -1057,7 +1124,7 @@ impl Store {
         filter: &Filter,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<usize> {
-        self.with(|i| i.count(filter, usize::MAX, keep))
+        self.with(|i| i.count(filter, &[], usize::MAX, keep))
             .map(|(n, _)| n)
     }
 
@@ -1066,10 +1133,11 @@ impl Store {
     pub fn count_within(
         &self,
         filter: &Filter,
+        parts: &[Part],
         budget: usize,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(usize, bool)> {
-        self.with(|i| i.count(filter, budget, keep))
+        self.with(|i| i.count(filter, parts, budget, keep))
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -1574,6 +1642,7 @@ mod budget_tests {
         let (got, cut) = store
             .query_json(
                 &Filter::new().kind(Kind::TextNote),
+                &[],
                 10,
                 usize::MAX,
                 |_, _| true,
@@ -1589,17 +1658,17 @@ mod budget_tests {
         let (_d, store, _) = notes(10);
         let f = Filter::new().kind(Kind::TextNote);
         // Keeping nothing, a scan reads every candidate: the budget stops it.
-        let (got, cut) = store.query_json(&f, 10, 4, |_, _| false).unwrap();
+        let (got, cut) = store.query_json(&f, &[], 10, 4, |_, _| false).unwrap();
         assert!(
             got.is_empty() && cut,
             "a scan past its budget didn't say so"
         );
-        let (n, cut) = store.count_within(&f, 4, |_, _| true).unwrap();
+        let (n, cut) = store.count_within(&f, &[], 4, |_, _| true).unwrap();
         assert_eq!((n, cut), (4, true), "a count past its budget");
         // Within budget, nothing is cut.
-        let (n, cut) = store.count_within(&f, 10, |_, _| true).unwrap();
+        let (n, cut) = store.count_within(&f, &[], 10, |_, _| true).unwrap();
         assert_eq!((n, cut), (10, false));
-        let (got, cut) = store.query_json(&f, 3, 3, |_, _| true).unwrap();
+        let (got, cut) = store.query_json(&f, &[], 3, 3, |_, _| true).unwrap();
         assert_eq!(
             (got.len(), cut),
             (3, false),
@@ -1613,7 +1682,7 @@ mod budget_tests {
             .map(|e| e.id)
             .collect();
         let (got, cut) = store
-            .query_json(&Filter::new().ids(ids), 10, 2, |_, _| true)
+            .query_json(&Filter::new().ids(ids), &[], 10, 2, |_, _| true)
             .unwrap();
         assert!(got.len() <= 2 && cut);
     }
@@ -1622,7 +1691,9 @@ mod budget_tests {
     fn id_queries_say_when_there_are_more() {
         let (_d, store, evs) = notes(5);
         let f = Filter::new().kind(Kind::TextNote);
-        let (all, more) = store.query_ids(&f, 5, usize::MAX, |_, _| true).unwrap();
+        let (all, more) = store
+            .query_ids(&f, &[], 5, usize::MAX, |_, _| true)
+            .unwrap();
         assert!(!more, "exactly the limit isn't more");
         let mut want: Vec<(u64, [u8; ID])> = evs
             .iter()
@@ -1630,7 +1701,9 @@ mod budget_tests {
             .collect();
         want.reverse();
         assert_eq!(all, want);
-        let (some, more) = store.query_ids(&f, 4, usize::MAX, |_, _| true).unwrap();
+        let (some, more) = store
+            .query_ids(&f, &[], 4, usize::MAX, |_, _| true)
+            .unwrap();
         assert_eq!(some.len(), 4);
         assert!(more, "one past the limit wasn't reported");
     }

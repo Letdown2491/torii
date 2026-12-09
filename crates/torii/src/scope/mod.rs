@@ -16,7 +16,7 @@ mod wot;
 
 use crate::kinds;
 use crate::util::Shared as _;
-use torii_store::{Cursor, Reader, Store, Stub};
+use torii_store::{Cursor, Part, Reader, Store, Stub};
 
 /// Event bodies one REQ or COUNT may read. A filter that matches a large
 /// part of the store but little a member may see would otherwise hold a
@@ -222,6 +222,14 @@ pub struct WotCover {
 
 /// Thread-context ids kept per member.
 const MAX_THREAD_IDS_PER_MEMBER: usize = 50_000;
+/// The most index cursors [`Scope::parts`] opens for a member's follows
+/// (one per author) when a filter names no kinds. Past it, walking the
+/// filter's own index is cheaper than opening them all.
+const MAX_PART_CURSORS: usize = 5_000;
+/// Up to this many author and kind cursors, [`Scope::parts`] reads each
+/// author's own index rather than a kind's whole index, or the member's
+/// tags.
+const FEW_CURSORS: usize = 64;
 
 /// A member's manual overrides of the WoT inbox filter: an allowed key is
 /// always shown, a blocked one always hidden. They apply while the filter is
@@ -410,6 +418,132 @@ impl View {
         filter.limit.unwrap_or(self.max_limit).min(self.max_limit)
     }
 
+    /// The parts of the store a member's matches can be in, for a filter
+    /// that names no ids or tags: `{"kinds":[1]}`, or a feed of authors.
+    /// The store would otherwise read every event the filter's index finds
+    /// and the scope throw away those the member may not see, which for a
+    /// member who follows few of the authors is nearly all of them. A
+    /// member sees their own and their follows' events, inbox kinds and DMs
+    /// that tag them, and the threads they opened: each is one part,
+    /// through its own index. Empty (the filter itself) for any other
+    /// filter, or when the follows would open more cursors than walking
+    /// the filter's index costs.
+    fn parts(&self, ms: &[Member], f: &Filter) -> Vec<Part> {
+        if f.ids.is_some() || !f.generic_tags.is_empty() {
+            return Vec::new();
+        }
+        let mut mine: HashSet<PublicKey> = ms.iter().map(Member::pubkey).collect();
+        {
+            let follows = self.follows.reading();
+            for m in ms {
+                if let Some((_, f)) = follows.get(&m.pubkey()) {
+                    mine.extend(f.iter().copied());
+                }
+            }
+        }
+        let cursors = |n: usize| n * f.kinds.as_ref().map_or(1, |k| k.len());
+        let mut out = Vec::new();
+        // Whom the other parts must still cover: everyone, or the named
+        // authors the member doesn't follow.
+        let strangers: Option<Vec<PublicKey>> = match &f.authors {
+            Some(named) => {
+                let (followed, others): (Vec<PublicKey>, Vec<PublicKey>) =
+                    named.iter().partition(|p| mine.contains(p));
+                if !followed.is_empty() {
+                    let mut own = f.clone();
+                    own.authors = Some(followed.into_iter().collect());
+                    out.push(Part::new(own));
+                }
+                if others.is_empty() {
+                    return out;
+                }
+                Some(others)
+            }
+            None => {
+                if cursors(mine.len()) <= FEW_CURSORS
+                    || (f.kinds.is_none() && mine.len() <= MAX_PART_CURSORS)
+                {
+                    // A cursor on each author's own index. Cheaper than
+                    // the kinds' whole index for a member who follows
+                    // few, and the only way for any kind: the time index
+                    // doesn't hold authors.
+                    let mut own = f.clone();
+                    own.authors = Some(mine.into_iter().collect());
+                    out.push(Part::new(own));
+                } else if f.kinds.is_some() {
+                    // Walk the kinds' index as the filter would, passing
+                    // over strangers' events by the author it holds.
+                    out.push(Part {
+                        filter: f.clone(),
+                        authors: Some(std::sync::Arc::new(mine)),
+                        ids: None,
+                    });
+                } else {
+                    return Vec::new();
+                }
+                None
+            }
+        };
+        // The filter the remaining parts narrow: the original, or only its
+        // authors the member doesn't follow.
+        let rest = {
+            let mut g = f.clone();
+            if let Some(s) = strangers {
+                g.authors = Some(s.into_iter().collect());
+            }
+            g
+        };
+
+        // Addressed to them: inbox kinds and DMs that p-tag a member.
+        let addressed = kinds::INBOX
+            .into_iter()
+            .chain([kinds::NIP04_DM, kinds::GIFT_WRAP])
+            .map(Kind::from)
+            .filter(|k| f.kinds.as_ref().is_none_or(|ks| ks.contains(k)));
+        let mut tagged = rest.clone();
+        tagged.kinds = Some(addressed.collect());
+        // Many named authors would make the store walk each one's notes:
+        // walk what tags the member instead, which the filter then narrows
+        // to those authors.
+        if tagged
+            .authors
+            .as_ref()
+            .is_some_and(|a| a.len() > FEW_CURSORS)
+        {
+            tagged.authors = None;
+        }
+        if tagged.kinds.as_ref().is_some_and(|k| !k.is_empty()) {
+            // The filter has no tags of its own, so this sets #p.
+            out.push(Part::new(tagged.pubkeys(ms.iter().map(Member::pubkey))));
+        }
+
+        // Threads they opened, checked by id from the filter's own index.
+        let threads = self.threads.reading();
+        let mut sets = ms
+            .iter()
+            .filter_map(|m| threads.get(&m.pubkey()))
+            .filter(|s| !s.is_empty());
+        let ids = match (sets.next(), sets.next()) {
+            (None, _) => None,
+            (Some(one), None) => Some(one.clone()),
+            (Some(one), Some(two)) => {
+                let mut all: HashSet<EventId> = one.iter().chain(two.iter()).copied().collect();
+                for s in sets {
+                    all.extend(s.iter().copied());
+                }
+                Some(std::sync::Arc::new(all))
+            }
+        };
+        if let Some(ids) = ids {
+            out.push(Part {
+                filter: rest,
+                authors: None,
+                ids: Some(ids),
+            });
+        }
+        out
+    }
+
     /// REQ. A by-id lookup of a public event passes through: the caller
     /// already holds the id (a thread parent, a quoted note). Private kinds
     /// (DMs, author-only data) never do.
@@ -422,10 +556,12 @@ impl View {
         }
         let limit = self.page_limit(filter);
         let by_id = filter.ids.is_some();
-        self.store.query_json(filter, limit, SCAN_BUDGET, |e, r| {
-            (by_id && !kinds::is_private(e.kind.as_u16()))
-                || self.visible_any(ms, e, |id| or_log("get", r.get(id)))
-        })
+        let parts = self.parts(ms, filter);
+        self.store
+            .query_json(filter, &parts, limit, SCAN_BUDGET, |e, r| {
+                (by_id && !kinds::is_private(e.kind.as_u16()))
+                    || self.visible_any(ms, e, |id| or_log("get", r.get(id)))
+            })
     }
 
     /// COUNT: exactly how many events a REQ would let these members see, so
@@ -436,9 +572,11 @@ impl View {
         if matches_nothing(filter) {
             return Ok((0, false));
         }
-        self.store.count_within(filter, SCAN_BUDGET, |e, r| {
-            self.visible_any(ms, e, |id| or_log("get", r.get(id)))
-        })
+        let parts = self.parts(ms, filter);
+        self.store
+            .count_within(filter, &parts, SCAN_BUDGET, |e, r| {
+                self.visible_any(ms, e, |id| or_log("get", r.get(id)))
+            })
     }
 
     /// NIP-77 items: the members' scoped view.
@@ -452,9 +590,12 @@ impl View {
         if matches_nothing(filter) {
             return Ok(Some(Vec::new()));
         }
-        let (items, cut) = self.store.query_ids(filter, NEG_MAX, NEG_BUDGET, |e, r| {
-            self.visible_any(ms, e, |id| or_log("get", r.get(id)))
-        })?;
+        let parts = self.parts(ms, filter);
+        let (items, cut) = self
+            .store
+            .query_ids(filter, &parts, NEG_MAX, NEG_BUDGET, |e, r| {
+                self.visible_any(ms, e, |id| or_log("get", r.get(id)))
+            })?;
         Ok((!cut).then_some(items))
     }
 
