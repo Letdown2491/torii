@@ -427,35 +427,6 @@ impl Config {
         })
     }
 
-    /// Read the config again, or keep `fallback` if it no longer loads. The
-    /// first failure of each kind is logged, so a broken edit doesn't go
-    /// unnoticed while torii carries on with the settings it had.
-    pub fn load_or(path: &Path, fallback: &Config) -> Config {
-        static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-        match Config::load(path) {
-            Ok(cfg) => {
-                *LAST.lock().unwrap() = None;
-                cfg
-            }
-            Err(e) => {
-                let why = format!("{e:#}");
-                let mut last = LAST.lock().unwrap();
-                if last.as_deref() != Some(why.as_str()) {
-                    eprintln!(
-                        "config: WARNING {} doesn't load ({why}); keeping the settings torii had",
-                        path.display()
-                    );
-                    *last = Some(why);
-                }
-                let mut cfg = fallback.clone();
-                cfg.warnings.push(format!(
-                    "the config file doesn't load ({e:#}); torii is using the settings it had"
-                ));
-                cfg
-            }
-        }
-    }
-
     /// The longest retention window: backfill goes no deeper.
     pub fn max_retention_days(&self) -> u64 {
         let tiers = self.retention.tiers.as_deref().unwrap_or_default();
@@ -504,6 +475,110 @@ fn fix<T: PartialEq + PartialOrd + Default + Copy>(v: &mut T, default: T, max: T
 
 /// Rewrite the `[[members]]` list in the config file, keeping everything else,
 /// including each kept member's own settings.
+/// The running config: loaded once, shared, and loaded again only when the
+/// file changes (a dashboard or NIP-86 save, or a hand edit). Reading it is a
+/// pointer copy; at most once a second it also checks the file's modification
+/// time and size.
+pub struct Live {
+    path: std::path::PathBuf,
+    cur: std::sync::RwLock<std::sync::Arc<Config>>,
+    seen: std::sync::Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// The file's modification time and size at the last load attempt.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    checked: Option<std::time::Instant>,
+}
+
+/// How often [`Live::changed`] looks at the file, unless asked to now.
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Live {
+    pub fn new(path: &Path, cfg: Config) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            cur: std::sync::RwLock::new(std::sync::Arc::new(cfg)),
+            seen: std::sync::Mutex::new(Seen {
+                stamp: stamp(path),
+                checked: Some(std::time::Instant::now()),
+            }),
+        }
+    }
+
+    /// The config in effect.
+    pub fn get(&self) -> std::sync::Arc<Config> {
+        self.cur.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// If the file changed since it was last read, load it and return the
+    /// new config, which is then in effect. A file that no longer loads is
+    /// logged (once per error) and the settings in effect are kept, with a
+    /// warning for the owner's Overview. `now` skips the once-a-second limit.
+    pub fn changed(&self, now: bool) -> Option<std::sync::Arc<Config>> {
+        // Readers on the hot path don't queue up: if another is checking,
+        // the config in effect is current enough.
+        let mut seen = match self.seen.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if !now => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.seen.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        if !now && seen.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
+            return None;
+        }
+        seen.checked = Some(std::time::Instant::now());
+        let st = stamp(&self.path);
+        if st == seen.stamp {
+            return None;
+        }
+        seen.stamp = st;
+        match Config::load(&self.path) {
+            Ok(cfg) => Some(self.set(cfg)),
+            Err(e) => {
+                eprintln!(
+                    "config: WARNING {} doesn't load ({e:#}); keeping the settings torii had",
+                    self.path.display()
+                );
+                let mut cfg = (*self.get()).clone();
+                cfg.warnings.retain(|w| !w.starts_with(NO_LOAD));
+                cfg.warnings.push(format!(
+                    "{NO_LOAD} ({e:#}); torii is using the settings it had"
+                ));
+                self.set(cfg);
+                None
+            }
+        }
+    }
+
+    /// Load the file now, as after torii saved it: an error is returned, and
+    /// the settings in effect are kept.
+    pub fn reload(&self) -> Result<std::sync::Arc<Config>> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let st = stamp(&self.path);
+        let cfg = Config::load(&self.path)?;
+        seen.stamp = st;
+        seen.checked = Some(std::time::Instant::now());
+        Ok(self.set(cfg))
+    }
+
+    fn set(&self, cfg: Config) -> std::sync::Arc<Config> {
+        let cfg = std::sync::Arc::new(cfg);
+        *self.cur.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+        cfg
+    }
+}
+
+const NO_LOAD: &str = "the config file doesn't load";
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 #[cfg(test)]
 fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
     change_members(path, |m| *m = members.to_vec()).map(|_| ())
@@ -831,18 +906,32 @@ mod tests {
 
     #[test]
     fn a_config_that_stops_loading_keeps_the_old_settings_and_says_so() {
-        let good = load_text("good", "max_query_limit = 77\n").unwrap();
         let dir = std::env::temp_dir().join(format!("torii-config-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
+        std::fs::write(&path, "max_query_limit = 77\n").unwrap();
+        let live = Live::new(&path, Config::load(&path).unwrap());
+        assert!(
+            live.changed(true).is_none(),
+            "an unchanged file was loaded again"
+        );
+
         std::fs::write(&path, "max_query_limit = [\n").unwrap();
-        let cfg = Config::load_or(&path, &good);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(live.changed(true).is_none());
+        let cfg = live.get();
         assert_eq!(cfg.max_query_limit, 77);
         assert!(
             cfg.warnings.iter().any(|w| w.contains("doesn't load")),
             "{:?}",
             cfg.warnings
         );
+        assert!(live.reload().is_err());
+
+        std::fs::write(&path, "max_query_limit = 88\n").unwrap();
+        let cfg = live.changed(true).expect("the fixed file wasn't loaded");
+        assert_eq!(cfg.max_query_limit, 88);
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        assert_eq!(live.get().max_query_limit, 88);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

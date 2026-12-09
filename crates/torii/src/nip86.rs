@@ -9,7 +9,7 @@ use nostr::prelude::*;
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::config::{Config, change_members};
+use crate::config::change_members;
 use crate::nip98::Expect;
 
 fn err(msg: impl Into<String>) -> Value {
@@ -64,12 +64,9 @@ pub async fn handle(
 }
 
 async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
-    // Ownership is read from the config file on each call, as in Go torii, so a
-    // hand edit or a restart can't leave a stale owner in memory.
-    let cfg = match Config::load(&state.config_path) {
-        Ok(c) => c,
-        Err(_) => return err("restricted: could not verify ownership"),
-    };
+    // Ownership is checked against the file as it is now, so a hand edit
+    // can't leave a stale owner in effect, even for a second.
+    let cfg = state.config_now();
     if cfg.owner() != Some(caller) {
         return err("restricted: management is limited to the relay owner");
     }

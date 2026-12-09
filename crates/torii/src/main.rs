@@ -57,7 +57,10 @@ pub struct AppState {
     pub live: broadcast::Sender<Arc<Event>>,
     pub config_path: PathBuf,
     /// The config at startup, for when the file can't be read later.
+    /// The config torii started with: for settings that need a restart
+    /// (addresses, data_dir, map size). Everything else uses [`Self::config`].
     pub cfg: Config,
+    settings: config::Live,
     pub wake: stats::Wake,
     pub personal: Arc<personal::Personal>,
     pub ingest_stats: Arc<stats::IngestStats>,
@@ -79,17 +82,37 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The config as it is on disk now (the dashboard and NIP-86 change it),
-    /// or the startup one if the file can't be read.
-    pub fn config(&self) -> Config {
-        Config::load_or(&self.config_path, &self.cfg)
+    /// The config in effect. A change to the file (a dashboard or NIP-86
+    /// save, or a hand edit) is picked up within a second and applied.
+    pub fn config(&self) -> Arc<Config> {
+        if let Some(cfg) = self.settings.changed(false) {
+            self.apply(&cfg);
+        }
+        self.settings.get()
     }
 
-    /// Apply a saved config to the running relay: the member list, the WoT
-    /// filter switch, and a fresh resolve and trust load. Retention reads the
-    /// file on each pass.
+    /// The config as the file has it this moment, for decisions that must
+    /// not use a settings change older than a second (who the owner is).
+    pub fn config_now(&self) -> Arc<Config> {
+        if let Some(cfg) = self.settings.changed(true) {
+            self.apply(&cfg);
+        }
+        self.settings.get()
+    }
+
+    /// Load and apply the config torii just saved. Errors if it doesn't
+    /// load, keeping the settings in effect.
     pub fn apply_config(&self) -> anyhow::Result<()> {
-        let cfg = Config::load(&self.config_path)?;
+        let cfg = self.settings.reload()?;
+        self.apply(&cfg);
+        Ok(())
+    }
+
+    /// Put a new config into effect: the member list, the WoT filter switch,
+    /// the discovery relays, a fresh resolve and trust load, and Tor. Other
+    /// settings are read where they're used; those that need a restart are
+    /// listed in config.example.toml.
+    fn apply(&self, cfg: &Config) {
         self.view.set_members(cfg.member_keys());
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
         self.outbox.set_discovery(cfg.discovery_relays());
@@ -98,14 +121,15 @@ impl AppState {
         // Tor can be switched on live; switching it off needs a restart.
         if cfg.tor.enabled && net::tor_proxy().is_none() {
             net::enable_tor(&cfg.tor.socks5);
-            tokio::spawn(pool::close_direct());
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(pool::close_direct());
+            }
             eprintln!(
                 "tor: outbound routing enabled via settings ({})",
                 cfg.tor.socks5
             );
         }
         eprintln!("settings: reloaded and applied live");
-        Ok(())
     }
 }
 
@@ -258,9 +282,10 @@ async fn root(
         .and_then(|a| a.to_str().ok())
         .is_some_and(|a| a.contains("application/nostr+json"));
     if wants_nip11 {
+        let cfg = state.config();
         let mut info = json!({
-            "name": state.cfg.relay_info.name,
-            "description": state.cfg.relay_info.description,
+            "name": cfg.relay_info.name,
+            "description": cfg.relay_info.description,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
             "supported_nips": [1, 9, 11, 40, 42, 45, 67, 70, 77, 86],
@@ -273,8 +298,8 @@ async fn root(
         });
         // Unset fields are left out, not sent empty: "" isn't a URL.
         for (k, v) in [
-            ("icon", &state.cfg.relay_info.icon),
-            ("contact", &state.cfg.relay_info.contact),
+            ("icon", &cfg.relay_info.icon),
+            ("contact", &cfg.relay_info.contact),
         ] {
             if !v.is_empty() {
                 info[k] = json!(v);
@@ -440,6 +465,7 @@ async fn main() -> anyhow::Result<()> {
         outbox,
         own,
         live,
+        settings: config::Live::new(&path, cfg.clone()),
         config_path: path,
         cfg: cfg.clone(),
         wake: stats::Wake::default(),
@@ -463,6 +489,16 @@ async fn main() -> anyhow::Result<()> {
     thread::start(state.clone());
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
     tokio::spawn(retention::run(state.clone()));
+    // Hand edits to the config apply without waiting for something to ask.
+    {
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                s.config();
+            }
+        });
+    }
     tokio::spawn(retention::compact_loop(state.clone()));
     tokio::spawn(state.ingest_stats.clone().run());
 

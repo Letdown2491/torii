@@ -1,5 +1,13 @@
 # torii: a private relay for you and people you trust
 # Copy to config.toml and edit. Run: torii -config config.toml
+#
+# torii notices when this file changes, whether the dashboard saved it or you
+# edited it, and applies the new settings within a few seconds. These need a
+# restart: listen_addr, data_dir, map_size_gb, max_query_limit,
+# max_conns_per_ip, trusted_proxies, service_url, private_hosts,
+# [dashboard] listen_addr, and switching [tor] off (switching it on is live).
+# If an edit leaves the file unreadable, torii logs why, shows it on the
+# owner's Overview, and carries on with the settings it had.
 
 # Bind address. Private by default (localhost only). Expose to your other
 # devices via Tailscale, or a Tor hidden service, not the open internet.

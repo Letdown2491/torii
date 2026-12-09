@@ -1,3 +1,7 @@
+# torii's config for Docker. torii applies changes to this file within a few
+# seconds; listen_addr, data_dir, map_size_gb, max_query_limit,
+# max_conns_per_ip, trusted_proxies, service_url, private_hosts,
+# [dashboard] listen_addr and switching [tor] off need a restart.
 listen_addr = "0.0.0.0:3334"
 data_dir = "/data"
 service_url = ""

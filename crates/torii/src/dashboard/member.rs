@@ -28,7 +28,7 @@ pub const FILE_IMPORT_MAX: usize = 100 << 20;
 
 impl Dash {
     /// The signed-in member, with a token for scoped reads.
-    pub(super) fn member(&self, headers: &HeaderMap) -> Result<(Config, Member), Response> {
+    pub(super) fn member(&self, headers: &HeaderMap) -> Result<(Arc<Config>, Member), Response> {
         let (cfg, pk) = self.require(headers, Role::Member)?;
         match self.app.view.access().admit(pk) {
             Some(m) => Ok((cfg, m)),

@@ -50,8 +50,8 @@ pub struct Dash {
 
 impl Dash {
     /// The config as it is on disk now, as everywhere else in the port.
-    fn config(&self) -> Config {
-        Config::load_or(&self.app.config_path, &self.app.cfg)
+    fn config(&self) -> Arc<Config> {
+        self.app.config()
     }
 }
 
@@ -334,7 +334,7 @@ fn json_ok(v: impl Serialize) -> Response {
 
 /// Who is calling: the config now, the session's key and its role.
 struct Caller {
-    cfg: Config,
+    cfg: Arc<Config>,
     pk: Option<PublicKey>,
     role: Role,
 }
@@ -349,7 +349,11 @@ impl Dash {
         Caller { cfg, pk, role }
     }
 
-    fn require(&self, headers: &HeaderMap, min: Role) -> Result<(Config, PublicKey), Response> {
+    fn require(
+        &self,
+        headers: &HeaderMap,
+        min: Role,
+    ) -> Result<(Arc<Config>, PublicKey), Response> {
         let c = self.caller(headers);
         match (c.role, c.pk) {
             (have, Some(pk)) if have >= min => Ok((c.cfg, pk)),

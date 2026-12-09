@@ -48,7 +48,7 @@ const SIZE_CHECK: Duration = Duration::from_secs(5);
 pub async fn run(state: Arc<AppState>) {
     loop {
         let s = state.clone();
-        let cfg = Config::load_or(&state.config_path, &state.cfg);
+        let cfg = state.config();
         let every = Duration::from_secs(cfg.retention.gc_interval_minutes * 60);
         let limit = cfg.prune_above_bytes(state.view.map_bytes());
         let protected = s.personal.protected_ids();
