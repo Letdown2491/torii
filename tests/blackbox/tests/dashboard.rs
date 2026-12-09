@@ -129,8 +129,9 @@ async fn sign_in_refuses_bad_events() {
         assert_eq!(r.status, 401, "{what} signed in ({}): {}", r.status, r.text);
     }
     // Each refusal is logged with the client's address, for fail2ban.
-    let log = t.log_tail(200);
-    assert_eq!(log.matches("dashboard: sign-in refused from 127.0.0.1").count(), refusals, "{log}");
+    let refused = "dashboard: sign-in refused from 127.0.0.1";
+    let log = t.wait_log(refused, refusals).await;
+    assert_eq!(log.matches(refused).count(), refusals, "{log}");
 
     let good = d.login_event(&owner);
     assert_eq!(d.post_login(good.clone()).await.status, 200, "a good event was refused");

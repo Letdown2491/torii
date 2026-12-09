@@ -38,7 +38,7 @@ async fn the_first_start_moves_0_38s_events_over() {
     let m = manifest();
     let (a, b) = (key(&m, "a"), key(&m, "b"));
     let mut t = Torii::start(upgraded(&m)).await;
-    let log = t.log_tail(40);
+    let log = t.wait_log("upgrade: done", 1).await;
     assert!(log.contains("upgrade: done"), "{log}");
 
     let (mut ca, mut cb) = (t.authed(&a).await, t.authed(&b).await);
