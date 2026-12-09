@@ -23,6 +23,17 @@ torii's security rests on a few promises. Anything that breaks one is in scope:
 - **Never announced.** torii never advertises itself, and must never appear in a member's published relay lists.
 - **No outbound abuse.** A relay list a member publishes must not be able to point torii's outbound connections at internal hosts, or turn torii into a spam amplifier.
 
+## How torii handles what it exposes
+
+Some of torii's features reach further than a relay usually does. This is how each is kept in bounds.
+
+- **Signing in with a remote signer (NIP-46).** The dashboard can sign through a bunker or a phone signer instead of a browser extension. The page makes a throwaway key for the session and talks to the signer over the signer's relays, NIP-44 encrypted, so torii's server never sees anything that can sign. The session key lives in the tab's session storage and ends with the tab, unless you tick "remember this signer", which keeps it in local storage for 30 days. Signing out forgets it. When you connect by QR code or nostrconnect:// link, the signer must answer with the link's one-time secret before torii trusts it, so another signer listening on the same relay can't take the session over.
+- **The dashboard's content security policy.** Scripts run only with a per-page nonce, and nothing may frame the page. Its `connect-src` allows `wss:` because a remote signer's relays can be anywhere. That lets the page open websockets, not load code.
+- **Vendored cryptography.** The remote signer uses [noble-secp256k1](https://github.com/paulmillr/noble-secp256k1) for Schnorr signatures and ECDH. It's vendored unmodified in `crates/torii/src/dashboard/vendor/`, which records the release and its npm integrity hash, and is updated only by replacing it with a new release, checking the hash and running the black-box suite.
+- **Connections and messages.** Each client address (an IPv6 /64 counts as one) may hold 32 connections without signing in (`max_conns_per_ip`). One more closes the oldest instead of being refused, so someone holding sockets open can't lock members out, and members' signed-in connections don't count. A message may be at most 512 KB. torii pings every 30 seconds and drops a connection that has been silent for 60. Signed-in members also have limits on subscriptions, filters and query sizes, which torii publishes in its NIP-11 document.
+- **The QR code endpoint.** `/api/qr` answers before sign-in, because the sign-in page needs it to show a nostrconnect:// link as a QR code. It takes at most 2 KB of text by POST and returns an SVG image. It reads nothing and stores nothing.
+- **The Rust rewrite.** torii was rewritten from Go in 0.39. The black-box suite in `tests/blackbox` is its specification: it drives the built binary over websockets and HTTP only, and covers every promise above, each refusal with a check that the allowed path still works. CI runs it on every push and pull request to main, and runs part of it against the Docker image.
+
 ## Public instances
 
 Put a TLS reverse proxy in front (`deploy/Caddyfile.example` is a starting point), set `trusted_proxies` so per-address limits see real clients, keep `max_conns_per_ip` on, and keep the dashboard off the public address with `[dashboard] listen_addr`, reached over SSH or Tailscale. The deployment guide goes through each step.
