@@ -201,17 +201,29 @@ async fn health_probe(listen_addr: &str) -> i32 {
     } else {
         host.to_string()
     };
-    let url = format!("http://{host}:{port}/healthz");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(3))
-        .build();
-    match client.map(|c| c.get(url)) {
-        Ok(req) => match req.send().await {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => 0,
-            _ => 1,
-        },
-        Err(_) => 1,
+    // Plain HTTP over a socket: an HTTPS-capable client would need the
+    // system's CA certificates, which a minimal container may not have.
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let probe = async {
+        let mut sock = tokio::net::TcpStream::connect(format!("{host}:{port}")).await?;
+        sock.write_all(
+            format!("GET /healthz HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        let mut head = [0u8; 12];
+        let mut n = 0;
+        while n < head.len() {
+            match sock.read(&mut head[n..]).await? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        std::io::Result::Ok(head[..n] == *b"HTTP/1.0 200" || head[..n] == *b"HTTP/1.1 200")
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(Ok(true)) => 0,
+        _ => 1,
     }
 }
 

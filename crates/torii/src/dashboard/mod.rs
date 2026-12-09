@@ -36,7 +36,9 @@ pub struct Dash {
     sessions: Sessions,
     /// Per-kind counts walk whole kind indexes, so they're kept a while.
     kind_counts: Mutex<Option<(Instant, Vec<KindCount>, usize)>>,
-    avatars: reqwest::Client,
+    /// None when it can't be built, such as on a system with no CA
+    /// certificates: the dashboard then shows initials instead of pictures.
+    avatars: Option<reqwest::Client>,
     /// Members with a file import running.
     file_imports: Mutex<HashSet<PublicKey>>,
     imports: import::Jobs,
@@ -65,7 +67,12 @@ pub fn router(app: Arc<AppState>) -> Router {
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(PublicOnly))
         .build()
-        .expect("avatar client");
+        .inspect_err(|e| {
+            eprintln!(
+                "dashboard: WARNING profile pictures are off: can't set up HTTPS ({e}). Install the system's CA certificates (ca-certificates) to turn them on."
+            )
+        })
+        .ok();
     let d = Arc::new(Dash {
         app,
         sessions: Sessions::default(),
@@ -504,7 +511,10 @@ async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
             Some(proxy) => d
                 .tor_avatars(&proxy)
                 .ok_or_else(|| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
-            None => d.avatars.clone(),
+            None => d
+                .avatars
+                .clone()
+                .ok_or_else(|| text_error(StatusCode::SERVICE_UNAVAILABLE, "avatars are off"))?,
         };
         let Ok(mut resp) = client.get(url).send().await else {
             return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"));
