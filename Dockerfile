@@ -5,7 +5,7 @@
 # version matches rust-toolchain.toml.
 FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock THIRD-PARTY-NOTICES ./
 COPY crates ./crates
 # The registry and target caches persist across builds; the binary is copied
 # out of the target cache in the same step, since a cache mount isn't part of
@@ -32,6 +32,7 @@ RUN set -eu \
     && mkdir -p /data /etc/torii \
     && chown -R ${UID}:${GID} /data /etc/torii
 COPY --from=build /out/torii /usr/local/bin/torii
+COPY LICENSE THIRD-PARTY-NOTICES /usr/share/doc/torii/
 # Bake the committed example as the in-image default so the image is self-contained
 # (a plain `docker run` works) and the build doesn't depend on a gitignored file.
 # docker-compose bind-mounts your real config.docker.toml over this.

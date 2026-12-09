@@ -25,6 +25,8 @@ The black-box suite in `tests/blackbox` starts the built binary and talks to it 
 
 `rust-toolchain.toml` pins the Rust version CI uses, and rustup picks it up on its own. The oldest Rust torii builds with is the `rust-version` in `Cargo.toml`, which CI checks too.
 
+When a change adds, removes or updates a dependency, regenerate `THIRD-PARTY-NOTICES` with `scripts/notices.sh` (it needs `cargo install --locked --features cli cargo-about`). CI fails when the file is out of date.
+
 The suite's crate has its own `rustfmt.toml`, with wider lines than the rest, so format it with its own command as above.
 
 To run torii from source:

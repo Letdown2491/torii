@@ -1,0 +1,22 @@
+# cargo-about's settings for THIRD-PARTY-NOTICES (made by scripts/notices.sh).
+# Where a crate offers a choice, the first licence here that it offers is
+# the one its notice uses.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+    "MIT-0",
+    "Unlicense",
+    "OpenSSL",
+]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+ignore-build-dependencies = false
+ignore-dev-dependencies = true
+workarounds = ["ring", "rustls"]

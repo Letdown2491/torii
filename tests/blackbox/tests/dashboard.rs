@@ -382,3 +382,20 @@ async fn kinds_can_be_switched_back_on_and_not_all_off() {
     assert_eq!(r.status, 400, "{}", r.text);
     assert!(r.text.contains("at least one kind"), "{}", r.text);
 }
+
+/// The licences of what torii is built from are served, unauthenticated,
+/// and linked from the page; the signer script carries noble's licence.
+#[tokio::test]
+async fn third_party_licences_are_served() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let d = Dash::new(&t);
+    let r = d.get("/licenses").await;
+    assert_eq!(r.status, 200);
+    assert!(r.text.contains("The OpenLDAP Public License"), "LMDB's licence is missing");
+    assert!(r.text.contains("noble-secp256k1"), "noble's licence is missing");
+    let page = d.get("/").await;
+    assert!(page.text.contains("href=\"/licenses\""), "the page doesn't link the licences");
+    let js = d.get("/assets/signer.js").await;
+    assert!(js.text.starts_with("/*! noble-secp256k1") && js.text.contains("Permission is hereby granted"), "signer.js lacks noble's licence");
+}

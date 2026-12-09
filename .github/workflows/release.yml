@@ -55,7 +55,7 @@ jobs:
         run: |
           name="torii-$GITHUB_REF_NAME-x86_64-linux-gnu"
           mkdir "$name"
-          cp target/release/torii README.md LICENSE CHANGELOG.md "$name"/
+          cp target/release/torii README.md LICENSE THIRD-PARTY-NOTICES CHANGELOG.md "$name"/
           cp -r deploy "$name"/
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

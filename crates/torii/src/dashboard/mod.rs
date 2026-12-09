@@ -83,6 +83,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/assets/app.css", get(app_css))
         .route("/assets/circle.js", get(circle_js))
         .route("/assets/icon.svg", get(icon_svg))
+        .route("/licenses", get(licenses))
         .route("/api/qr", any(qr))
         .route("/api/login", any(auth::login))
         .route("/api/logout", any(auth::logout))
@@ -213,17 +214,21 @@ pub fn index() -> Response {
 /// The NIP-46 signer client: noble-secp256k1, then torii's signer.js, in
 /// one function so the library's names stay out of the page's globals. The
 /// library is an ES module; its two export statements are the only change.
+/// Its MIT licence goes first, in full, as the licence asks.
 static SIGNER_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let noble = include_str!("vendor/noble-secp256k1.js")
         .replace("export const __TEST", "const __TEST")
         .replace("export { etc,", "void { etc,");
     format!(
-        "(function () {{
+        "/*! noble-secp256k1 3.2.0, https://github.com/paulmillr/noble-secp256k1
+{}*/
+(function () {{
 'use strict';
 {noble}
 {}
 }})();
 ",
+        include_str!("vendor/noble-secp256k1.LICENSE").replace("*/", "* /"),
         include_str!("signer.js")
     )
 });
@@ -238,6 +243,15 @@ async fn app_js() -> Response {
 
 async fn circle_js() -> Response {
     asset("text/javascript; charset=utf-8", include_str!("circle.js"))
+}
+
+/// The licences of the code torii is built from, which they ask to travel
+/// with every copy (scripts/notices.sh writes the file).
+async fn licenses() -> Response {
+    asset(
+        "text/plain; charset=utf-8",
+        include_str!("../../../../THIRD-PARTY-NOTICES"),
+    )
 }
 
 /// torii's mark, for remote signers to show beside the session (NIP-46

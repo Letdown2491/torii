@@ -1,0 +1,18 @@
+Third-party notices for torii
+
+torii is MIT licensed (see LICENSE). It is built from the Rust crates below,
+some of which bundle C code, and its dashboard serves noble-secp256k1. Their
+licences ask that these notices go with every copy of torii.
+
+{{#each overview}}
+- {{{name}}}: {{count}} crate(s)
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{id}})
+Used by:{{#each used_by}} {{crate.name}} {{crate.version}}{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+
+{{/each}}

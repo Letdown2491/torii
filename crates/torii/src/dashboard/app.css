@@ -156,7 +156,7 @@ td.r{text-align:right;font-variant-numeric:tabular-nums}
 .kchip b{color:var(--ink);font-weight:500}
 footer{margin:2.6rem 0 2.4rem;padding-top:1.4rem;border-top:1px solid var(--hair);display:flex;align-items:center;gap:.7rem;color:var(--faint);font-size:11px;flex-wrap:wrap}
 footer .m{width:17px;height:14px;flex:none}footer .m rect{fill:var(--faint)}
-footer .sep{opacity:.5}
+footer .sep{opacity:.5}footer a{color:inherit}
 @media (prefers-reduced-motion:reduce){.fill,.impfill,.impstrip.indet .impfill,.tgl,.tgl::after{transition:none;animation:none}}
 .sect > .st{font-family:var(--sans);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin-bottom:.6rem;display:flex;align-items:baseline;gap:.5rem}
 .sect > .st .hint{letter-spacing:0;text-transform:none;color:var(--faint);font-family:var(--mono);font-size:10.5px}
