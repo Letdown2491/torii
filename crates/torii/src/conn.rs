@@ -45,7 +45,10 @@ fn sign_in_deadline() -> Duration {
 /// How many EVENTs one connection may have saving at once. Saves from all
 /// connections share disk commits, so a client that publishes without
 /// waiting for each OK gets its events stored in a few commits, not one each.
-const MAX_SAVING: usize = 32;
+/// A waiting save holds only its event (512 KB at most), not a thread, and a
+/// connection gets about this many events stored per commit: at 32, a client
+/// sending 500 a second fell behind whenever a disk sync took over 60 ms.
+const MAX_SAVING: usize = 128;
 
 /// What one connection may ask for, set well above what any client needs so
 /// that only a buggy or hostile one hits them. Published in NIP-11.
@@ -212,11 +215,12 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
                         out.extend(tokio::task::block_in_place(|| publish(&state, m, ev)));
                     }
                     Handled::Publish(m, ev) => {
-                        let (state, done) = (state.clone(), saved_tx.clone());
                         saving += 1;
-                        tokio::task::spawn_blocking(move || {
-                            let _ = done.send(publish(&state, m, ev));
-                        });
+                        // The save that finds nobody committing wakes the
+                        // committer thread.
+                        if publish_queued(&state, m, ev, saved_tx.clone()) {
+                            let _ = state.commit.send(());
+                        }
                     }
                 }
                 out.into_iter().map(Message::text).collect()
@@ -599,15 +603,48 @@ fn event(s: &Session, view: &View, ev: &Event) -> Handled {
     Handled::Publish(m, ev.clone())
 }
 
-/// Store a member's event, then send it live and on to their other relays.
-/// Runs off the connection's task, so one connection can have several
-/// EVENTs saving at once and their commits can be shared.
+/// Store a member's event, then send it live and on to their other relays,
+/// waiting for the commit. For deletions, which must wait their turn.
 fn publish(state: &AppState, m: Member, ev: Event) -> Vec<String> {
-    let view = &state.view;
-    // A gift wrap for a non-member: route it, don't keep it.
+    match route(state, &m, ev) {
+        Ok(ev) => {
+            let saved = state.view.save(&m, &ev);
+            published(state, m, ev, saved)
+        }
+        Err(reply) => reply,
+    }
+}
+
+/// [`publish`] without holding a thread while the commit waits: the replies
+/// go to `done` once the event is on disk. Several EVENTs of one connection
+/// can be saving at once, and their commits are shared. True if the caller
+/// must commit the queue (see [`View::commit_queued`]).
+fn publish_queued(
+    state: &Arc<AppState>,
+    m: Member,
+    ev: Event,
+    done: tokio::sync::mpsc::UnboundedSender<Vec<String>>,
+) -> bool {
+    let ev = match route(state, &m, ev) {
+        Ok(ev) => ev,
+        Err(reply) => {
+            let _ = done.send(reply);
+            return false;
+        }
+    };
+    let st = state.clone();
+    let stored = ev.clone();
+    state.view.save_then(&m, &ev, move |saved| {
+        let _ = done.send(published(&st, m, stored, saved));
+    })
+}
+
+/// What happens to an EVENT before it is stored. A gift wrap for a non-member
+/// is routed, not kept: the replies for it are the Err.
+fn route(state: &AppState, m: &Member, ev: Event) -> Result<Event, Vec<String>> {
     if state.outbox.route_only(&ev) {
         let id = ev.id;
-        return match state.outbox.forward_dm(m.pubkey(), ev) {
+        return Err(match state.outbox.forward_dm(m.pubkey(), ev) {
             DmSend::Sending => vec![json!(["OK", id, true, ""]).to_string()],
             DmSend::Duplicate => {
                 vec![json!(["OK", id, true, "duplicate: already sent"]).to_string()]
@@ -621,13 +658,19 @@ fn publish(state: &AppState, m: Member, ev: Event) -> Vec<String> {
                 ])
                 .to_string(),
             ],
-        };
+        });
     }
     // Fetch the notes a bookmark or pin list points at.
     if crate::hydrate::is_content_list(ev.kind) {
         state.hydrator.enqueue(&ev);
     }
-    match view.save(&m, &ev) {
+    Ok(ev)
+}
+
+/// After a member's event is saved: send it live and on to their other
+/// relays, and answer the EVENT.
+fn published(state: &AppState, m: Member, ev: Event, saved: Saved) -> Vec<String> {
+    match saved {
         Saved::New => {
             let _ = state.live.send(Arc::new(LiveEvent::new(ev.clone())));
             let id = ev.id;

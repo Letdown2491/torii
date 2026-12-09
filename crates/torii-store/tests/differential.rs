@@ -656,6 +656,63 @@ fn concurrent_saves_share_commits_and_each_get_their_own_answer() {
 }
 
 #[test]
+fn saves_that_wait_and_saves_with_callbacks_share_commits() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let keys: Vec<Keys> = (0..6).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    let evs: Vec<Event> = (0..600)
+        .map(|i| {
+            EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                .custom_created_at(Timestamp::from(BASE + rng.random_range(0..300)))
+                .finalize(keys.choose(&mut rng).unwrap())
+                .unwrap()
+        })
+        .collect();
+    // Eight threads save every event and wait; eight more queue every event
+    // with a callback, committing the queue when told to. Every save gets
+    // one answer, and each event is stored exactly once.
+    let (tx, rx) = std::sync::mpsc::channel::<Saved>();
+    let stored = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..16 {
+            let (store, evs, stored, tx) = (&store, &evs, &stored, tx.clone());
+            s.spawn(move || {
+                for i in 0..evs.len() {
+                    let ev = &evs[(i + t * 40) % evs.len()];
+                    if t % 2 == 0 {
+                        if matches!(store.save(ev).unwrap(), Saved::Stored { .. }) {
+                            stored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else {
+                        let tx = tx.clone();
+                        if store.save_then(ev, move |r| tx.send(r.unwrap()).unwrap()) {
+                            store.commit_queued();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    drop(tx);
+    let answers: Vec<Saved> = rx.iter().collect();
+    assert_eq!(
+        answers.len(),
+        8 * evs.len(),
+        "every callback is answered once"
+    );
+    let by_callback = answers
+        .iter()
+        .filter(|s| matches!(s, Saved::Stored { .. }))
+        .count();
+    assert_eq!(stored.into_inner() + by_callback, evs.len());
+    let all = store
+        .query(&Filter::new(), usize::MAX, |_, _| true)
+        .unwrap();
+    assert_eq!(all.len(), evs.len());
+}
+
+#[test]
 fn a_full_store_says_so_and_recovers_with_a_larger_map() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), 1 << 20).unwrap();

@@ -66,6 +66,9 @@ impl LiveEvent {
 
 pub struct AppState {
     pub view: Arc<View>,
+    /// Wakes the committer thread: members' saves queued with nobody
+    /// committing them (see [`View::save_then`]).
+    pub commit: std::sync::mpsc::Sender<()>,
     pub outbox: Arc<outbox::Outbox>,
     /// The addresses torii answers to (see own.rs).
     pub own: Arc<own::OwnHosts>,
@@ -451,8 +454,29 @@ async fn preflight() -> Response {
     (StatusCode::NO_CONTENT, cors()).into_response()
 }
 
+fn main() -> anyhow::Result<()> {
+    limit_arenas();
+    run()
+}
+
+/// glibc gives each thread that allocates under contention an arena of its
+/// own, and keeps what they free. REQs run on tokio's blocking threads, a
+/// couple of hundred under load, and the arenas held twice the memory torii
+/// used. Eight hold it to about half, for a tenth of peak query throughput.
+/// `MALLOC_ARENA_MAX`, if set, still decides.
+fn limit_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: called first thing in main, before any other thread
+        // exists; mallopt only changes the allocator's tuning.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 8);
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let args = args();
     let path = args.config;
     let cfg = Config::load(&path)?;
@@ -514,8 +538,25 @@ async fn main() -> anyhow::Result<()> {
         own.clone(),
     ));
     let (live, _) = broadcast::channel(4096);
+    // Members' saves commit on a thread of their own, so a busy blocking
+    // pool never holds up a write (and the live events waiting on it).
+    let (commit, wake) = std::sync::mpsc::channel::<()>();
+    {
+        let view = view.clone();
+        // What a save's answer sets off (the outbox's sends) runs on tokio.
+        let rt = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("commit".into())
+            .spawn(move || {
+                let _rt = rt.enter();
+                while wake.recv().is_ok() {
+                    view.commit_queued();
+                }
+            })?;
+    }
     let state = Arc::new(AppState {
         view,
+        commit,
         outbox,
         own,
         live,

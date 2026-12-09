@@ -645,6 +645,37 @@ impl View {
         }
     }
 
+    /// [`Self::save`] without holding a thread while the commit waits: `done`
+    /// gets the answer, on the thread that committed it. True if the caller
+    /// must then run [`Self::commit_queued`] on a thread that may block.
+    pub fn save_then(
+        self: &std::sync::Arc<Self>,
+        _by: &Member,
+        ev: &Event,
+        done: impl FnOnce(Saved) + Send + 'static,
+    ) -> bool {
+        if torii_store::expired(ev, Timestamp::now().as_secs()) {
+            done(Saved::Rejected("invalid: event has expired".into()));
+            return false;
+        }
+        if ev.kind.is_ephemeral() {
+            done(Saved::New);
+            return false;
+        }
+        let (view, stored) = (self.clone(), ev.clone());
+        self.store.save_then(ev, move |r| {
+            done(match r {
+                Ok(s) => view.saved(&stored, s),
+                Err(e) => Saved::Failed(e),
+            })
+        })
+    }
+
+    /// Commit the saves [`Self::save_then`] queued.
+    pub fn commit_queued(&self) {
+        self.store.commit_queued();
+    }
+
     /// Save an event fetched from another relay (already verified). True if
     /// it is new here, so live subscribers should get it.
     pub fn ingest(&self, ev: &Event) -> bool {
@@ -722,7 +753,12 @@ impl View {
     }
 
     fn store_event(&self, ev: &Event) -> Result<Saved> {
-        Ok(match self.store.save(ev)? {
+        Ok(self.saved(ev, self.store.save(ev)?))
+    }
+
+    /// What the store's answer means here, once `ev` is saved.
+    fn saved(&self, ev: &Event, s: torii_store::Saved) -> Saved {
+        match s {
             torii_store::Saved::Stored { .. } => {
                 self.note_follows(ev);
                 Saved::New
@@ -730,7 +766,7 @@ impl View {
             torii_store::Saved::Duplicate => Saved::Duplicate("duplicate: already have this event"),
             torii_store::Saved::Superseded => Saved::Duplicate(SUPERSEDED),
             torii_store::Saved::Deleted => Saved::Rejected("blocked: deleted by its author".into()),
-        })
+        }
     }
 
     /// A member's own NIP-09 deletion from the dashboard: keep the tombstone
