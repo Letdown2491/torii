@@ -13,13 +13,19 @@ Thanks for your interest. torii is a small, deliberately plain codebase, and con
 ```sh
 cargo fmt --all --check
 cargo fmt --manifest-path tests/blackbox/Cargo.toml --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
-cargo build --release -p torii
-TORII_BIN=$PWD/target/release/torii cargo test --manifest-path tests/blackbox/Cargo.toml
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo test --locked --workspace --release
+cargo build --locked --release -p torii
+TORII_BIN=$PWD/target/release/torii cargo test --locked --manifest-path tests/blackbox/Cargo.toml
 ```
 
 The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. Most of torii's behaviour is tested there, and CI runs all of it, so a change in behaviour should come with a test there. [Its README](tests/blackbox/README.md) explains how to run it, including in a container with `tests/blackbox/run.sh`.
+
+`rust-toolchain.toml` pins the Rust version CI uses, and rustup picks it up on its own. The oldest Rust torii builds with is the `rust-version` in `Cargo.toml`, which CI checks too.
+
+When a change adds, removes or updates a dependency, regenerate `THIRD-PARTY-NOTICES` with `scripts/notices.sh` (it needs `cargo install --locked --features cli cargo-about`). CI fails when the file is out of date.
 
 The suite's crate has its own `rustfmt.toml`, with wider lines than the rest, so format it with its own command as above.
 
@@ -49,3 +55,11 @@ Add a line to the next release in [CHANGELOG.md](CHANGELOG.md) for anything a us
 ## Versioning
 
 torii follows semver: a minor version for new capabilities, a patch version for fixes and polish. 1.0.0 is kept for when torii is a complete, stable personal relay.
+
+## Releasing
+
+1. Set the version in `Cargo.toml` and add a `## vX.Y.Z (date)` section to `CHANGELOG.md`: a one-line summary, what users must do (if anything), then the changes.
+2. Merge to `main` and wait for CI to pass.
+3. Tag that commit `vX.Y.Z` and push the tag.
+
+The release workflow then checks that the tag matches the version, that the changelog has the section and that CI passed on the commit, builds the Linux binary with its checksum, and publishes the release with the changelog section as its notes. `.github/scripts/release-notes.sh vX.Y.Z` runs the same checks locally and prints the notes.

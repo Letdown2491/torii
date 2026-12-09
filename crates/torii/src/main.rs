@@ -1,24 +1,28 @@
-//! torii, the Rust port: a private relay for a small group. Members sign in
+//! torii: a private relay for you and people you trust. Members sign in
 //! with NIP-42 and each sees only their own events, their follows' events and
 //! what is addressed to them.
 
 mod config;
 mod conn;
-mod connlimit;
 mod dashboard;
 mod hydrate;
 mod ingest;
+mod kinds;
 mod net;
 mod nip86;
+mod nip98;
 mod outbox;
+mod own;
 mod personal;
 mod pool;
 mod profile;
 mod retention;
 mod scope;
+mod serve;
 mod stats;
 mod thread;
 mod upgrade;
+mod util;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -39,20 +43,39 @@ use crate::config::Config;
 use crate::scope::{Access, View};
 
 /// Where relay lists and follow lists are looked up when `[discovery] relays`
-/// is empty, as in Go torii.
+/// is empty.
 pub const DEFAULT_DISCOVERY_RELAYS: [&str; 3] = [
     "wss://purplepag.es",
     "wss://nos.lol",
     "wss://relay.primal.net",
 ];
 
+/// A new event for live subscribers, serialized once for every connection
+/// it goes to.
+pub struct LiveEvent {
+    pub ev: Event,
+    pub json: String,
+}
+
+impl LiveEvent {
+    pub fn new(ev: Event) -> Self {
+        let json = ev.as_json();
+        Self { ev, json }
+    }
+}
+
 pub struct AppState {
     pub view: Arc<View>,
     pub outbox: Arc<outbox::Outbox>,
-    pub live: broadcast::Sender<Arc<Event>>,
+    /// The addresses torii answers to (see own.rs).
+    pub own: Arc<own::OwnHosts>,
+    pub live: broadcast::Sender<Arc<LiveEvent>>,
     pub config_path: PathBuf,
     /// The config at startup, for when the file can't be read later.
+    /// The config torii started with: for settings that need a restart
+    /// (addresses, data_dir, map size). Everything else uses [`Self::config`].
     pub cfg: Config,
+    settings: config::Live,
     pub wake: stats::Wake,
     pub personal: Arc<personal::Personal>,
     pub ingest_stats: Arc<stats::IngestStats>,
@@ -64,40 +87,76 @@ pub struct AppState {
     pub hydrator: Arc<hydrate::Hydrator>,
     /// Fetches conversations members are in.
     pub threads: Arc<thread::Threads>,
-    /// Caps websocket connections per client address.
-    pub conn_limit: Arc<connlimit::ConnLimiter>,
+    /// Admits every TCP connection, on the relay's and the dashboard's
+    /// listeners alike.
+    pub gate: Arc<serve::Gate>,
+    /// NIP-98 auth for the dashboard sign-in and NIP-86.
+    pub nip98: nip98::Nip98,
 }
 
 impl AppState {
-    /// The config as it is on disk now (the dashboard and NIP-86 change it),
-    /// or the startup one if the file can't be read.
-    pub fn config(&self) -> Config {
-        Config::load(&self.config_path).unwrap_or_else(|_| self.cfg.clone())
+    /// The config in effect. A change to the file (a dashboard or NIP-86
+    /// save, or a hand edit) is picked up within a second and applied.
+    pub fn config(&self) -> Arc<Config> {
+        if let Some(cfg) = self.settings.changed(false) {
+            self.apply(&cfg);
+        }
+        self.settings.get()
     }
 
-    /// Apply a saved config to the running relay: the member list, the WoT
-    /// filter switch, and a fresh resolve and trust load. Retention reads the
-    /// file on each pass.
+    /// Whether fetching from other relays is paused (`[ingest] paused`).
+    pub fn paused(&self) -> bool {
+        self.config().ingest.paused
+    }
+
+    /// The config as the file has it this moment, for decisions that must
+    /// not use a settings change older than a second (who the owner is).
+    pub fn config_now(&self) -> Arc<Config> {
+        if let Some(cfg) = self.settings.changed(true) {
+            self.apply(&cfg);
+        }
+        self.settings.get()
+    }
+
+    /// Load and apply the config torii just saved. Errors if it doesn't
+    /// load, keeping the settings in effect.
     pub fn apply_config(&self) -> anyhow::Result<()> {
-        let cfg = Config::load(&self.config_path)?;
-        self.view.access().set(cfg.member_keys());
+        let cfg = self.settings.reload()?;
+        self.apply(&cfg);
+        Ok(())
+    }
+
+    /// Put a new config into effect: the member list, the WoT filter switch,
+    /// the discovery relays, a fresh resolve and trust load, and Tor. Other
+    /// settings are read where they're used; those that need a restart are
+    /// listed in config.example.toml.
+    fn apply(&self, cfg: &Config) {
+        self.view.set_members(cfg.member_keys());
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
+        self.outbox.set_discovery(cfg.discovery_relays());
+        // Tor routing, on, off or to another proxy: connections that went
+        // the old way close and redial the new way. First, so the resolve
+        // below already dials the new way.
+        let proxy = cfg.tor.enabled.then_some(cfg.tor.socks5.as_str());
+        if net::route_via_tor(proxy) {
+            pool::forget_penalties();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(pool::close_rerouted());
+            }
+            match proxy {
+                Some(p) => eprintln!("tor: outbound routing through {p}, applied live"),
+                None => eprintln!(
+                    "tor: outbound routing off, applied live; relays are dialled directly"
+                ),
+            }
+        }
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();
-        // Tor can be switched on live; switching it off needs a restart.
-        if cfg.tor.enabled && net::tor_proxy().is_none() {
-            net::enable_tor(&cfg.tor.socks5);
-            eprintln!(
-                "tor: outbound routing enabled via settings ({})",
-                cfg.tor.socks5
-            );
-        }
         eprintln!("settings: reloaded and applied live");
-        Ok(())
     }
 }
 
-/// Command-line flags, as Go torii takes them (`-config x`, `--config=x`).
+/// Command-line flags (`-config x`, `--config=x`).
 struct Args {
     config: PathBuf,
     /// Probe `/healthz` and exit 0 or 1, for container health checks.
@@ -122,7 +181,8 @@ fn args() -> Args {
                     }
                 }
                 "health" => out.health = true,
-                // Go's switch for its SDK's logs; nothing to quiet here.
+                // 0.38's switch for its library's logs. Accepted and ignored,
+                // so service files that pass it still start.
                 "verbose" => {}
                 _ => {
                     eprintln!("unknown flag {a}; usage: torii [-config path] [-health]");
@@ -148,16 +208,29 @@ async fn health_probe(listen_addr: &str) -> i32 {
     } else {
         host.to_string()
     };
-    let url = format!("http://{host}:{port}/healthz");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build();
-    match client.map(|c| c.get(url)) {
-        Ok(req) => match req.send().await {
-            Ok(r) if r.status() == reqwest::StatusCode::OK => 0,
-            _ => 1,
-        },
-        Err(_) => 1,
+    // Plain HTTP over a socket: an HTTPS-capable client would need the
+    // system's CA certificates, which a minimal container may not have.
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let probe = async {
+        let mut sock = tokio::net::TcpStream::connect(format!("{host}:{port}")).await?;
+        sock.write_all(
+            format!("GET /healthz HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        let mut head = [0u8; 12];
+        let mut n = 0;
+        while n < head.len() {
+            match sock.read(&mut head[n..]).await? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        std::io::Result::Ok(head[..n] == *b"HTTP/1.0 200" || head[..n] == *b"HTTP/1.1 200")
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(Ok(true)) => 0,
+        _ => 1,
     }
 }
 
@@ -173,62 +246,74 @@ fn non_loopback(addr: &str) -> bool {
     }
 }
 
-/// Go torii's startup warnings about settings that quietly break things.
+/// Startup warnings about settings that quietly break things.
 fn warn_about(cfg: &Config) {
     let tls = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
     if !cfg.trusted_proxies.is_empty() && !tls {
         eprintln!(
-            "WARNING: trusted_proxies is set (public TLS front) but service_url={:?} is not wss://; dashboard session cookies won't be Secure and NIP-98 login binding may not match. Set service_url to your public wss:// URL.",
+            "config: WARNING trusted_proxies is set (public TLS front) but service_url={:?} is not wss://, so clients' sign-ins for the public address will be refused. Set service_url to your public wss:// URL.",
             cfg.service_url
         );
     }
-    if cfg.service_url.is_empty() && non_loopback(&cfg.listen_addr) {
+    if cfg.service_url.is_empty() && cfg.private_hosts.is_empty() && non_loopback(&cfg.listen_addr)
+    {
         eprintln!(
-            "WARNING: listen_addr={:?} is not loopback and service_url is unset. If torii is behind a TLS-terminating proxy, clients sign NIP-42 AUTH for wss://<public-host> while torii computes a different URL, so every AUTH is rejected and the relay is unreachable. Set service_url to your public wss:// URL.",
+            "config: NOTE listen_addr={:?} is not loopback, and neither service_url nor private_hosts is set. torii accepts sign-ins for localhost, its onion address and this machine's own addresses. If clients reach it by any other name (a LAN hostname, a MagicDNS name, a TLS proxy's domain, or the host's address when torii runs in Docker), add that to private_hosts, or set service_url to the public wss:// URL, or every AUTH will be refused.",
             cfg.listen_addr
         );
     }
+    if let Some(note) = cfg.cap_warning() {
+        eprintln!("config: NOTE {note}");
+    }
+    for w in &cfg.warnings {
+        eprintln!("config: WARNING {w}");
+    }
     if cfg.member_keys().is_empty() {
         eprintln!(
-            "WARNING: no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
+            "config: WARNING no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
         );
     }
 }
 
-/// The URL clients reach us at: service_url if set, else derived from Host.
-fn base_url(state: &AppState, headers: &HeaderMap, scheme: &str) -> String {
-    if !state.cfg.service_url.is_empty() {
-        return state.cfg.service_url.clone();
+/// Clears a "job running" flag however the job ends, a panic included, so
+/// the job can be started again without a restart.
+pub struct ClearOnDrop<'a>(pub &'a std::sync::atomic::AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or(&state.cfg.listen_addr);
-    format!("{scheme}://{host}")
 }
 
+/// How long shutdown may take before torii exits anyway.
+const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The largest client message torii reads.
-const MAX_MESSAGE_BYTES: usize = 512_000;
+const MAX_MESSAGE_BYTES: usize = net::MAX_EVENT_BYTES;
 
 async fn root(
     State(state): State<Arc<AppState>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    ticket: Option<axum::Extension<Arc<serve::Ticket>>>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     if let Ok(ws) = ws {
-        let Some(slot) = state.conn_limit.acquire(peer.ip(), &headers) else {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        };
-        let url = base_url(&state, &headers, "ws");
-        // Go torii's (khatru's) cap: a bigger message ends the connection
+        let ticket = ticket.map(|axum::Extension(t)| t);
+        // Through a trusted proxy, the client is the address it forwards.
+        let client = state.cfg.proxies.client_ip(peer.ip(), &headers);
+        if let Some(t) = &ticket
+            && client != peer.ip().to_canonical()
+        {
+            t.forwarded_for(client);
+        }
+        // A bigger message ends the connection
         // before it is buffered, AUTH or not.
         return ws
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
-                conn::serve(socket, state, url).await;
-                drop(slot);
+                conn::serve(socket, state, ticket).await;
             });
     }
     let wants_nip11 = headers
@@ -236,9 +321,10 @@ async fn root(
         .and_then(|a| a.to_str().ok())
         .is_some_and(|a| a.contains("application/nostr+json"));
     if wants_nip11 {
+        let cfg = state.config();
         let mut info = json!({
-            "name": state.cfg.relay_info.name,
-            "description": state.cfg.relay_info.description,
+            "name": cfg.relay_info.name,
+            "description": cfg.relay_info.description,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
             "supported_nips": [1, 9, 11, 40, 42, 45, 67, 70, 77, 86],
@@ -246,13 +332,17 @@ async fn root(
                 "auth_required": true,
                 "restricted_writes": true,
                 "max_limit": state.cfg.max_query_limit,
+                "default_limit": state.cfg.max_query_limit,
                 "max_message_length": MAX_MESSAGE_BYTES,
+                "max_subscriptions": conn::limits::SUBSCRIPTIONS,
+                "max_filters": conn::limits::FILTERS,
+                "max_subid_length": conn::limits::SUBID_LENGTH,
             },
         });
         // Unset fields are left out, not sent empty: "" isn't a URL.
         for (k, v) in [
-            ("icon", &state.cfg.relay_info.icon),
-            ("contact", &state.cfg.relay_info.contact),
+            ("icon", &cfg.relay_info.icon),
+            ("contact", &cfg.relay_info.contact),
         ] {
             if !v.is_empty() {
                 info[k] = json!(v);
@@ -273,11 +363,14 @@ async fn root(
 
 async fn management(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let url = base_url(&state, &headers, "http");
-    let (status, resp) = nip86::handle(state, headers, url, body.to_vec()).await;
+    let path = uri.path().to_string();
+    let ip = state.config().proxies.client_ip(peer.ip(), &headers);
+    let (status, resp) = nip86::handle(state, ip, headers, path, body.to_vec()).await;
     (
         status,
         [(header::CONTENT_TYPE, "application/nostr+json+rpc")],
@@ -307,6 +400,7 @@ fn cors() -> [(header::HeaderName, &'static str); 3] {
 async fn upgrade_from_0_38(
     store: torii_store::Store,
     cfg: &Config,
+    gate: Arc<serve::Gate>,
 ) -> anyhow::Result<torii_store::Store> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     let waiting = Router::new()
@@ -323,20 +417,28 @@ async fn upgrade_from_0_38(
         });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        axum::serve(listener, waiting)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
+        serve::serve(listener, waiting, gate, false, async {
+            let _ = stopped.await;
+        })
+        .await
     });
     let data_dir = cfg.data_dir.clone();
+    let (path, map) = (cfg.data_dir.join("store"), cfg.map_size_gb << 30);
     let store = tokio::task::spawn_blocking(move || {
         if let Err(e) = upgrade::run(&store, &data_dir) {
             eprintln!("upgrade: {e}");
         }
-        store
+        // LMDB keeps the pages of the move's large transactions for reuse,
+        // tens of MB the relay never needs again: reopening lets them go.
+        store.close();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: malloc_trim only hands free heap memory back to the system.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        torii_store::Store::open(&path, map)
     })
-    .await?;
+    .await??;
     let _ = stop.send(());
     server.await??;
     Ok(store)
@@ -365,15 +467,20 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     if cfg.tor.enabled {
-        net::enable_tor(&cfg.tor.socks5);
+        net::route_via_tor(Some(&cfg.tor.socks5));
         eprintln!(
             "tor: outbound connections routed through SOCKS5 {}",
             cfg.tor.socks5
         );
     }
+    let gate = serve::Gate::new(
+        cfg.max_conns_per_ip as usize,
+        serve::connection_budget(),
+        cfg.proxies.clone(),
+    );
     let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
     if upgrade::pending(&cfg.data_dir) {
-        store = upgrade_from_0_38(store, &cfg).await?;
+        store = upgrade_from_0_38(store, &cfg, gate.clone()).await?;
     }
     let view = View::new(
         store,
@@ -383,32 +490,34 @@ async fn main() -> anyhow::Result<()> {
     );
     view.load_follows();
     let view = Arc::new(view);
-    let discovery: Vec<String> = if cfg.discovery.relays.is_empty() {
-        DEFAULT_DISCOVERY_RELAYS
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        cfg.discovery.relays.clone()
-    };
+    let discovery = cfg.discovery_relays();
     let personal = Arc::new(personal::Personal::load(&cfg.data_dir));
-    if let Ok(b) = std::fs::read(personal.trust_path()) {
-        view.load_trust(&b);
+    // A file that doesn't parse is moved aside, so the next change doesn't
+    // overwrite every member's lists with just that change.
+    if let Ok(b) = std::fs::read(personal.trust_path())
+        && !view.load_trust(&b)
+    {
+        personal::set_aside(&personal.trust_path(), "not the expected JSON");
     }
-    if let Ok(b) = std::fs::read(personal.threads_path()) {
-        view.load_threads(&b);
+    if let Ok(b) = std::fs::read(personal.threads_path())
+        && !view.load_threads(&b)
+    {
+        personal::set_aside(&personal.threads_path(), "not the expected JSON");
     }
+    let own = Arc::new(own::OwnHosts::new(&cfg));
     let outbox = Arc::new(outbox::Outbox::new(
         view.clone(),
         personal.clone(),
         discovery.clone(),
-        &cfg.service_url,
+        own.clone(),
     ));
     let (live, _) = broadcast::channel(4096);
     let state = Arc::new(AppState {
         view,
         outbox,
+        own,
         live,
+        settings: config::Live::new(&path, cfg.clone()),
         config_path: path,
         cfg: cfg.clone(),
         wake: stats::Wake::default(),
@@ -417,10 +526,8 @@ async fn main() -> anyhow::Result<()> {
         profiler: Arc::default(),
         hydrator: Arc::default(),
         threads: Arc::default(),
-        conn_limit: connlimit::ConnLimiter::new(
-            cfg.max_conns_per_ip as usize,
-            cfg.trusted_proxies.clone(),
-        ),
+        gate: gate.clone(),
+        nip98: nip98::Nip98::default(),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),
@@ -430,6 +537,28 @@ async fn main() -> anyhow::Result<()> {
     thread::start(state.clone());
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
     tokio::spawn(retention::run(state.clone()));
+    // Hand edits to the config apply without waiting for something to ask.
+    {
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                s.config();
+            }
+        });
+    }
+    // Delivery records change with every post a member sends on: save them
+    // every few seconds rather than each time.
+    {
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let p = s.personal.clone();
+                let _ = tokio::task::spawn_blocking(move || p.save_blasts()).await;
+            }
+        });
+    }
     tokio::spawn(retention::compact_loop(state.clone()));
     tokio::spawn(state.ingest_stats.clone().run());
 
@@ -457,24 +586,47 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         cfg.listen_addr
     );
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    if let Some(addr) = cfg.tor.onion_listen() {
+        let onion = tokio::net::TcpListener::bind(&addr).await?;
+        eprintln!("tor: onion listener on {addr}, each circuit counted on its own");
+        let (app, gate) = (app.clone(), gate.clone());
+        tokio::spawn(async move {
+            if let Err(e) = serve::serve(onion, app, gate, true, std::future::pending()).await {
+                eprintln!("tor: onion listener failed: {e}");
+            }
+        });
+    }
+    serve::serve(listener, app, gate, false, async move {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        eprintln!("torii: shutting down");
+        // A second signal, or a shutdown that overruns, ends it at once.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = term.recv() => eprintln!("torii: second signal, exiting now"),
+                _ = tokio::signal::ctrl_c() => eprintln!("torii: second signal, exiting now"),
+                _ = tokio::time::sleep(SHUTDOWN_DEADLINE) => eprintln!("torii: shutdown took too long, exiting now"),
+            }
+            std::process::exit(1);
+        });
         // Save what's only written on a timer, so a restart loses nothing.
         let s = shutdown_state;
         tokio::task::block_in_place(|| {
             thread::flush(&s);
             s.reputation.save();
+            s.personal.save_blasts();
         });
     })
     .await?;
+    // Again, for what connections changed while they drained.
+    tokio::task::block_in_place(|| {
+        thread::flush(&state);
+        state.reputation.save();
+        state.personal.save_blasts();
+    });
     Ok(())
 }

@@ -25,7 +25,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use heed::types::Bytes;
 use heed::{CompactionOption, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
@@ -51,6 +51,9 @@ pub enum Error {
     Corrupt(String),
     /// The store was written by a different schema.
     Schema(u32),
+    /// The store's own metadata can't be read: not a store torii wrote, or
+    /// damaged.
+    Meta(&'static str),
     /// A compaction swap failed and the store could not be reopened.
     Closed,
 }
@@ -63,11 +66,22 @@ impl fmt::Display for Error {
             Error::Corrupt(what) => write!(f, "store: corrupt event {what}"),
             Error::Closed => write!(f, "store: closed after a failed compaction swap"),
             Error::Schema(v) => write!(f, "store: schema {v} on disk, this build reads {SCHEMA}"),
+            Error::Meta(what) => write!(
+                f,
+                "store: its metadata is corrupt ({what}); restore a backup, or move the store aside to start empty"
+            ),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// Is this LMDB's MDB_MAP_FULL: the store has reached `map_size`?
+    pub fn is_full(&self) -> bool {
+        matches!(self, Error::Db(heed::Error::Mdb(heed::MdbError::MapFull)))
+    }
+}
 
 impl From<heed::Error> for Error {
     fn from(e: heed::Error) -> Self {
@@ -87,13 +101,22 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, PartialEq)]
 pub enum Saved {
     /// Stored. `replaced` holds the older versions of a replaceable or
-    /// addressable event that it removed.
-    Stored { replaced: Vec<Event> },
+    /// addressable event that it removed; `deleted` counts the events a
+    /// NIP-09 deletion removed.
+    Stored {
+        replaced: Vec<Event>,
+        deleted: usize,
+    },
     /// Already stored.
     Duplicate,
     /// A newer version of this replaceable or addressable event is stored.
     Superseded,
+    /// Its author deleted it (NIP-09): a stored deletion names it.
+    Deleted,
 }
+
+/// An event's (created_at, id), as negentropy takes them.
+pub type IdAt = (u64, [u8; ID]);
 
 /// An event as the kind index sees it, without reading the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +124,36 @@ pub struct Stub {
     pub id: EventId,
     pub pubkey: PublicKey,
     pub created_at: Timestamp,
+}
+
+/// One way in to a query's matches: the events matching `filter`, walked
+/// through `filter`'s indexes. `filter` is usually a restriction of the
+/// query's, but may be broader when a broader one walks a smaller index. `authors` and `ids` narrow it further
+/// without changing which index is walked: an entry whose index already
+/// shows an author outside `authors`, or whose id isn't in `ids`, is passed
+/// over without reading the event. (The kind index holds each event's
+/// author; the time and tag indexes don't, so there `authors` decides
+/// nothing.)
+///
+/// A query given parts walks them instead of its filter, so between them
+/// they must cover every event the caller would keep. Each result is still
+/// checked against the query's filter, so a part never adds what the filter
+/// wouldn't match, however broad it is.
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub filter: Filter,
+    pub authors: Option<Arc<HashSet<PublicKey>>>,
+    pub ids: Option<Arc<HashSet<EventId>>>,
+}
+
+impl Part {
+    pub fn new(filter: Filter) -> Part {
+        Part {
+            filter,
+            authors: None,
+            ids: None,
+        }
+    }
 }
 
 /// Where a [`Store::kind_page`] starts.
@@ -168,7 +221,10 @@ impl Inner {
         match meta.get(&w, b"schema")? {
             None => meta.put(&mut w, b"schema", &SCHEMA.to_be_bytes())?,
             Some(v) => {
-                let v = v.try_into().map(u32::from_be_bytes).unwrap_or(0);
+                let v = v
+                    .try_into()
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| Error::Meta("schema version"))?;
                 if v != SCHEMA {
                     return Err(Error::Schema(v));
                 }
@@ -205,8 +261,9 @@ impl Inner {
     }
 
     /// Save one event, replacing older versions of a replaceable or
-    /// addressable one. Callers decide what may be stored: ephemeral kinds and
-    /// deletion requests are the relay's business.
+    /// addressable one, and applying NIP-09: a deletion removes what it names
+    /// in the same transaction, and an event its author deleted is refused.
+    /// Callers decide what else may be stored (ephemeral kinds, scoping).
     fn save(&self, ev: &Event) -> Result<Saved> {
         let mut w = self.env.write_txn()?;
         let saved = self.save_in(&mut w, ev)?;
@@ -215,7 +272,7 @@ impl Inner {
     }
 
     /// Save many events in one transaction (one disk sync).
-    fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
+    fn save_many(&self, evs: &[&Event]) -> Result<Vec<Saved>> {
         let mut w = self.env.write_txn()?;
         let mut out = Vec::with_capacity(evs.len());
         for ev in evs {
@@ -229,6 +286,20 @@ impl Inner {
         let id = ev.id.as_bytes();
         if self.events.get(w, id)?.is_some() {
             return Ok(Saved::Duplicate);
+        }
+        // NIP-09 in the same transaction as the save, so a deletion can't
+        // land between the check and the write, and a deletion's targets
+        // can't go without its tombstone staying.
+        if ev.kind == Kind::EventDeletion {
+            let deleted = self.apply_deletion(w, ev)?;
+            self.put(w, ev)?;
+            return Ok(Saved::Stored {
+                replaced: Vec::new(),
+                deleted,
+            });
+        }
+        if self.tombstoned(w, ev)? {
+            return Ok(Saved::Deleted);
         }
         let mut replaced = Vec::new();
         if ev.kind.is_replaceable() || ev.kind.is_addressable() {
@@ -258,11 +329,135 @@ impl Inner {
                 self.remove_in(w, old)?;
             }
         }
-        self.events.put(w, id, ev.as_json().as_bytes())?;
+        self.put(w, ev)?;
+        Ok(Saved::Stored {
+            replaced,
+            deleted: 0,
+        })
+    }
+
+    fn put(&self, w: &mut RwTxn, ev: &Event) -> Result<()> {
+        self.events
+            .put(w, ev.id.as_bytes(), ev.as_json().as_bytes())?;
         for (ix, key, val) in entries(ev) {
             self.db(ix).put(w, &key, &val)?;
         }
-        Ok(Saved::Stored { replaced })
+        Ok(())
+    }
+
+    /// The deletions (kind 5) whose `letter` tag is `value`, as stored.
+    fn deletions_tagging(&self, txn: &RoTxn, letter: char, value: &str) -> Result<Vec<Event>> {
+        let Ok(letter) = SingleLetterTag::from_char(letter) else {
+            return Ok(Vec::new());
+        };
+        let prefix = tag_key(letter, value);
+        let del = Kind::EventDeletion.as_u16().to_be_bytes();
+        let mut ids = Vec::new();
+        for item in self.tags.prefix_iter(txn, &prefix)? {
+            let (key, kind) = item?;
+            if kind == del {
+                ids.push(tail_id(key));
+            }
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(ev) = self.get_in(txn, &id)? {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    /// NIP-09: has the author deleted `ev`, by id, or by address at or
+    /// after its time?
+    fn tombstoned(&self, txn: &RoTxn, ev: &Event) -> Result<bool> {
+        let mine = |d: &Event| d.pubkey == ev.pubkey && d.kind == Kind::EventDeletion;
+        if self
+            .deletions_tagging(txn, 'e', &ev.id.to_hex())?
+            .iter()
+            .any(mine)
+        {
+            return Ok(true);
+        }
+        if !(ev.kind.is_replaceable() || ev.kind.is_addressable()) {
+            return Ok(false);
+        }
+        let base = format!("{}:{}", ev.kind.as_u16(), ev.pubkey.to_hex());
+        let mut coords = vec![format!("{base}:{}", d_tag(ev))];
+        if ev.kind.is_replaceable() {
+            // A replaceable event's address has no d; clients write it with
+            // or without the trailing colon.
+            coords.push(base);
+        }
+        for coord in coords {
+            if self
+                .deletions_tagging(txn, 'a', &coord)?
+                .iter()
+                .any(|d| mine(d) && d.created_at >= ev.created_at)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// NIP-09: remove the author's own events that `del` names, by id (any
+    /// kind but a deletion) or by address (versions up to its time). Returns
+    /// how many it removed.
+    fn apply_deletion(&self, w: &mut RwTxn, del: &Event) -> Result<usize> {
+        let mut doomed: Vec<Event> = Vec::new();
+        for tag in del.tags.iter() {
+            let Some(value) = tag.content() else { continue };
+            match tag.kind() {
+                "e" => {
+                    if let Some(raw) = unhex32(value)
+                        && let Some(target) = self.get_in(w, &raw)?
+                        && target.pubkey == del.pubkey
+                        && target.kind != Kind::EventDeletion
+                    {
+                        doomed.push(target);
+                    }
+                }
+                "a" => {
+                    let mut parts = value.splitn(3, ':');
+                    let (Some(k), Some(p), d) = (parts.next(), parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let (Ok(k), Ok(p)) = (k.parse::<u16>(), PublicKey::from_hex(p)) else {
+                        continue;
+                    };
+                    let kind = Kind::from(k);
+                    if p != del.pubkey || !(kind.is_replaceable() || kind.is_addressable()) {
+                        continue;
+                    }
+                    let d = d.unwrap_or("");
+                    let mut prefix = p.to_bytes().to_vec();
+                    prefix.extend_from_slice(&k.to_be_bytes());
+                    let mut ids = Vec::new();
+                    for item in self.author_kinds.prefix_iter(w, &prefix)? {
+                        ids.push(tail_id(item?.0));
+                    }
+                    for id in ids {
+                        if let Some(old) = self.get_in(w, &id)?
+                            && old.created_at <= del.created_at
+                            && (kind.is_replaceable() || d_tag(&old) == d)
+                        {
+                            doomed.push(old);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        let mut gone = HashSet::new();
+        for ev in doomed {
+            if gone.insert(ev.id) {
+                self.remove_in(w, &ev)?;
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// Delete events by id in one transaction. Missing ids are skipped.
@@ -273,6 +468,10 @@ impl Inner {
         for id in ids {
             if let Some(ev) = self.get_in(&w, id.as_bytes())? {
                 self.remove_in(&mut w, &ev)?;
+                n += 1;
+            } else if self.events.delete(&mut w, id.as_bytes())? {
+                // A body that doesn't decode: its index entries can't be
+                // worked out, but they lead nowhere once it's gone.
                 n += 1;
             }
         }
@@ -294,12 +493,41 @@ impl Inner {
         self.get_in(&r, id.as_bytes())
     }
 
+    /// Which of `ids` are stored, in one read transaction, without decoding.
+    fn retain_stored(&self, ids: &mut Vec<EventId>) -> Result<()> {
+        let r = self.env.read_txn()?;
+        let mut err = None;
+        ids.retain(|id| match self.events.get(&r, id.as_bytes()) {
+            Ok(v) => v.is_some(),
+            Err(e) => {
+                err.get_or_insert(e);
+                true
+            }
+        });
+        match err {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// The event stored under `id`. A body that doesn't decode is treated as
+    /// missing (and reported): one bad record mustn't fail every query whose
+    /// scan reaches it, or stop retention for good.
     fn get_in(&self, txn: &RoTxn, id: &[u8]) -> Result<Option<Event>> {
+        Ok(self.get_raw_in(txn, id)?.map(|(ev, _)| ev))
+    }
+
+    /// [`Self::get_in`], with the stored JSON as well.
+    fn get_raw_in<'t>(&self, txn: &'t RoTxn, id: &[u8]) -> Result<Option<(Event, &'t [u8])>> {
         match self.events.get(txn, id)? {
             None => Ok(None),
-            Some(raw) => Event::from_json(raw)
-                .map(Some)
-                .map_err(|_| Error::Corrupt(hex(id))),
+            Some(raw) => match Event::from_json(raw) {
+                Ok(ev) => Ok(Some((ev, raw))),
+                Err(_) => {
+                    corrupt(id);
+                    Ok(None)
+                }
+            },
         }
     }
 
@@ -315,7 +543,7 @@ impl Inner {
         if limit == 0 {
             return Ok(out);
         }
-        self.scan(filter, |ev, r| {
+        self.scan(filter, &[], usize::MAX, |ev, _, r| {
             if keep(&ev, r) {
                 out.push(ev);
             }
@@ -324,120 +552,219 @@ impl Inner {
         Ok(out)
     }
 
+    /// [`Self::query`], giving each event's JSON as it is stored, so it can
+    /// be sent on without serializing it again.
+    fn query_json(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        budget: usize,
+        mut keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok((out, false));
+        }
+        let cut = self.scan(filter, parts, budget, |ev, raw, r| {
+            if keep(&ev, r)
+                && let Ok(json) = std::str::from_utf8(raw)
+            {
+                out.push(json.to_owned());
+            }
+            out.len() < limit
+        })?;
+        Ok((out, cut))
+    }
+
+    /// (created_at, id) of up to `limit` events matching `filter` that `keep`
+    /// accepts, reading at most `budget` bodies. True with them if either
+    /// ran out, so there may be more.
+    fn query_ids(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        budget: usize,
+        mut keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<IdAt>, bool)> {
+        let mut out: Vec<IdAt> = Vec::new();
+        let mut full = false;
+        let cut = self.scan(filter, parts, budget, |ev, _, r| {
+            if keep(&ev, r) {
+                if out.len() == limit {
+                    full = true;
+                    return false;
+                }
+                out.push((ev.created_at.as_secs(), ev.id.to_bytes()));
+            }
+            true
+        })?;
+        Ok((out, cut || full))
+    }
+
     /// How many events match `filter` and `keep`.
     fn count(
         &self,
         filter: &Filter,
+        parts: &[Part],
+        budget: usize,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         let mut n = 0;
-        self.scan(filter, |ev, r| {
+        let cut = self.scan(filter, parts, budget, |ev, _, r| {
             if keep(&ev, r) {
                 n += 1;
             }
             true
         })?;
-        Ok(n)
+        Ok((n, cut))
     }
 
-    /// Calls `visit` with each matching, unexpired event, newest first, until
-    /// it returns false.
-    fn scan(&self, f: &Filter, mut visit: impl FnMut(Event, &Reader) -> bool) -> Result<()> {
+    /// Calls `visit` with each matching, unexpired event and its stored JSON,
+    /// newest first, until it returns false or `budget` bodies have been
+    /// read. True if the budget ran out first, so there may be more. With
+    /// `parts`, only their indexes are walked (see [`Part`]).
+    fn scan(
+        &self,
+        f: &Filter,
+        parts: &[Part],
+        mut budget: usize,
+        mut visit: impl FnMut(Event, &[u8], &Reader) -> bool,
+    ) -> Result<bool> {
         let r = self.env.read_txn()?;
         let reader = Reader {
             inner: self,
             txn: &r,
         };
         let now = Timestamp::now().as_secs();
-        let matches = |ev: &Event| f.match_event(ev, MatchEventOptions::new()) && !expired(ev, now);
+        let matches = |ev: &Event| matches(f, ev) && !expired(ev, now);
 
         if let Some(ids) = nonempty(&f.ids) {
             let mut evs = Vec::new();
             for id in ids {
-                if let Some(ev) = self.get_in(&r, id.as_bytes())?
+                if budget == 0 {
+                    return Ok(true);
+                }
+                budget -= 1;
+                if let Some((ev, raw)) = self.get_raw_in(&r, id.as_bytes())?
                     && matches(&ev)
                 {
-                    evs.push(ev);
+                    evs.push((ev, raw));
                 }
             }
-            evs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-            for ev in evs {
-                if !visit(ev, &reader) {
+            evs.sort_by(|(a, _), (b, _)| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+            for (ev, raw) in evs {
+                if !visit(ev, raw, &reader) {
                     break;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         let since = f.since.map_or(0, |t| t.as_secs());
         let until = f.until.map_or(u64::MAX, |t| t.as_secs());
         if since > until {
-            return Ok(());
+            return Ok(false);
         }
-        let authors: Option<HashSet<[u8; 32]>> =
-            nonempty(&f.authors).map(|a| a.iter().map(|p| p.to_bytes()).collect());
-        let kinds: Option<HashSet<u16>> =
-            nonempty(&f.kinds).map(|k| k.iter().map(|k| k.as_u16()).collect());
+        let whole = [Part::new(f.clone())];
+        let parts = if parts.is_empty() { &whole[..] } else { parts };
+
+        // What each part's cursors can check from the index alone.
+        struct Sieve<'p> {
+            authors: Option<HashSet<[u8; 32]>>,
+            kinds: Option<HashSet<u16>>,
+            ids: Option<&'p HashSet<EventId>>,
+        }
+        let sieves: Vec<Sieve> = parts
+            .iter()
+            .map(|p| Sieve {
+                // A filter with authors plans by author, so the part's own
+                // `authors` only matters when its filter has none.
+                authors: nonempty(&p.filter.authors)
+                    .map(|a| a.iter().map(|p| p.to_bytes()).collect())
+                    .or_else(|| {
+                        p.authors
+                            .as_ref()
+                            .map(|a| a.iter().map(|p| p.to_bytes()).collect())
+                    }),
+                kinds: nonempty(&p.filter.kinds).map(|k| k.iter().map(|k| k.as_u16()).collect()),
+                ids: p.ids.as_deref(),
+            })
+            .collect();
 
         let mut cursors = Vec::new();
-        for (ix, prefix) in plan(f) {
-            let mut lo = prefix.clone();
-            lo.extend_from_slice(&inv(until));
-            let mut hi = prefix;
-            hi.extend_from_slice(&inv(since));
-            hi.extend_from_slice(&[0xff; ID]);
-            let range = self
-                .db(ix)
-                .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
-            cursors.push((ix, range));
+        for (n, part) in parts.iter().enumerate() {
+            for (ix, prefix) in plan(&part.filter) {
+                let mut lo = prefix.clone();
+                lo.extend_from_slice(&inv(until));
+                let mut hi = prefix;
+                hi.extend_from_slice(&inv(since));
+                hi.extend_from_slice(&[0xff; ID]);
+                let range = self
+                    .db(ix)
+                    .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
+                cursors.push((ix, n, range));
+            }
         }
 
         // Advance one cursor to its next entry that the index alone can't rule out.
         let advance = |ix: Ix,
+                       sieve: &Sieve,
                        cur: &mut heed::RoRange<'_, Bytes, Bytes>|
          -> Result<Option<([u8; TS], [u8; ID])>> {
             for item in cur {
                 let (key, val) = item?;
                 let ok = match ix {
-                    Ix::Kinds => authors
+                    Ix::Kinds => sieve
+                        .authors
                         .as_ref()
                         .is_none_or(|a| val.try_into().is_ok_and(|pk: [u8; 32]| a.contains(&pk))),
-                    Ix::Authors | Ix::Tags => kinds.as_ref().is_none_or(|k| {
+                    Ix::Authors | Ix::Tags => sieve.kinds.as_ref().is_none_or(|k| {
                         val.try_into()
                             .is_ok_and(|b: [u8; 2]| k.contains(&u16::from_be_bytes(b)))
                     }),
                     Ix::Created | Ix::AuthorKinds => true,
                 };
-                if ok {
-                    return Ok(Some((tail_ts(key), tail_id(key))));
+                let id = tail_id(key);
+                if ok
+                    && sieve
+                        .ids
+                        .is_none_or(|ids| ids.contains(&EventId::from_byte_array(id)))
+                {
+                    return Ok(Some((tail_ts(key), id)));
                 }
             }
             Ok(None)
         };
 
         let mut heap = BinaryHeap::new();
-        for (i, (ix, cur)) in cursors.iter_mut().enumerate() {
-            if let Some((ts, id)) = advance(*ix, cur)? {
+        for (i, (ix, n, cur)) in cursors.iter_mut().enumerate() {
+            if let Some((ts, id)) = advance(*ix, &sieves[*n], cur)? {
                 heap.push(Reverse((ts, id, i)));
             }
         }
         let mut seen = HashSet::new();
         while let Some(Reverse((_, id, i))) = heap.pop() {
-            let (ix, cur) = &mut cursors[i];
-            if let Some((ts, next)) = advance(*ix, cur)? {
+            let (ix, n, cur) = &mut cursors[i];
+            if let Some((ts, next)) = advance(*ix, &sieves[*n], cur)? {
                 heap.push(Reverse((ts, next, i)));
             }
             if !seen.insert(id) {
                 continue;
             }
-            let Some(ev) = self.get_in(&r, &id)? else {
+            if budget == 0 {
+                return Ok(true);
+            }
+            budget -= 1;
+            let Some((ev, raw)) = self.get_raw_in(&r, &id)? else {
                 continue;
             };
-            if matches(&ev) && !visit(ev, &reader) {
+            if matches(&ev) && !visit(ev, raw, &reader) {
                 break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -471,7 +798,8 @@ impl Inner {
                 EventId::from_slice(&tail_id(key)),
                 PublicKey::from_slice(val),
             ) else {
-                return Err(Error::Corrupt(hex(&tail_id(key))));
+                corrupt(&tail_id(key));
+                continue;
             };
             out.push(Stub {
                 id,
@@ -491,6 +819,12 @@ impl Inner {
     /// Size of the data file on disk.
     fn file_bytes(&self) -> Result<u64> {
         Ok(self.env.real_disk_size()?)
+    }
+
+    /// How many events the store holds.
+    fn event_count(&self) -> Result<u64> {
+        let r = self.env.read_txn()?;
+        Ok(self.events.len(&r)?)
     }
 
     /// Write a compacted copy of the live store into `dir` (created; must not
@@ -514,10 +848,74 @@ pub struct Store {
     map_size: usize,
     /// None only inside a compaction swap, under the write lock.
     inner: RwLock<Option<Inner>>,
-    /// Writers hold this. Compaction takes it for the whole copy, so no write
-    /// can land after the copy's snapshot and be lost in the swap. Always
-    /// taken before `inner`.
+    /// Writers hold this, and record what they changed in `journal` while
+    /// it holds a compaction's log. Always taken before `inner`.
     writes: Mutex<()>,
+    /// Saves waiting for the next commit (see [`Store::save`]).
+    queue: Mutex<Queue>,
+    /// While compacting: the writes made since the copy began, replayed onto
+    /// the copy before the swap (see [`Store::compact`]).
+    journal: Mutex<Journal>,
+}
+
+/// Writes made during a compaction's copy.
+#[derive(Default)]
+struct Journal {
+    /// Some while a compaction is copying.
+    ops: Option<Vec<Op>>,
+    /// More writes came in than the journal holds: this compaction is off.
+    overflow: bool,
+}
+
+enum Op {
+    Save(Event),
+    Delete(Vec<EventId>),
+}
+
+/// The most writes a compaction replays; past it, it gives up and tries
+/// again later.
+const JOURNAL_MAX: usize = 200_000;
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Pending>,
+    /// A save is committing; it hands the lead on when it's done.
+    leading: bool,
+}
+
+/// A [`Store::save`] waiting its turn: the event, and where its answer goes.
+struct Pending {
+    ev: Event,
+    slot: Arc<Slot>,
+}
+
+/// What a waiting save is told: its result, or to commit the next batch.
+enum Turn {
+    Done(Result<Saved>),
+    Lead,
+}
+
+#[derive(Default)]
+struct Slot {
+    turn: Mutex<Option<Turn>>,
+    ready: Condvar,
+}
+
+impl Slot {
+    fn set(&self, t: Turn) {
+        *self.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(t);
+        self.ready.notify_one();
+    }
+
+    fn wait(&self) -> Turn {
+        let mut g = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(t) = g.take() {
+                return t;
+            }
+            g = self.ready.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 impl Store {
@@ -531,7 +929,34 @@ impl Store {
             map_size,
             inner: RwLock::new(Some(Inner::open(dir, map_size)?)),
             writes: Mutex::new(()),
+            queue: Mutex::new(Queue::default()),
+            journal: Mutex::new(Journal::default()),
         })
+    }
+
+    /// Record writes for a compaction in progress. Called with `writes` held.
+    fn note(&self, ops: impl FnOnce() -> Vec<Op>) {
+        let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(log) = j.ops.as_mut() else {
+            return;
+        };
+        let ops = ops();
+        if log.len() + ops.len() > JOURNAL_MAX {
+            j.ops = None;
+            j.overflow = true;
+        } else {
+            log.extend(ops);
+        }
+    }
+
+    /// Record the events of a batch that were stored.
+    fn note_saved<'a>(&self, saved: impl Iterator<Item = (&'a Event, bool)>) {
+        self.note(|| {
+            saved
+                .filter(|(_, stored)| *stored)
+                .map(|(ev, _)| Op::Save(ev.clone()))
+                .collect()
+        });
     }
 
     fn with<T>(&self, f: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
@@ -556,26 +981,107 @@ impl Store {
     }
 
     /// Save one event, replacing older versions of a replaceable or
-    /// addressable one. Callers decide what may be stored: ephemeral kinds and
-    /// deletion requests are the relay's business.
+    /// addressable one, and applying NIP-09: a deletion removes what it names
+    /// in the same transaction, and an event its author deleted is refused.
+    /// Callers decide what else may be stored (ephemeral kinds, scoping).
+    ///
+    /// Saves from many threads share commits (group commit). Each queues its
+    /// event; one at a time leads, saving everything queued in one
+    /// transaction (one disk sync), handing out the results, then passing the
+    /// lead to the oldest save that queued meanwhile. A lone save commits at
+    /// once, as before. If the shared transaction fails, each event is saved
+    /// again on its own, so one bad event (or a full map) only fails its own
+    /// caller.
     pub fn save(&self, ev: &Event) -> Result<Saved> {
-        self.writing(|i| i.save(ev))
+        let slot = Arc::new(Slot::default());
+        let lead = {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.pending.push(Pending {
+                ev: ev.clone(),
+                slot: slot.clone(),
+            });
+            !std::mem::replace(&mut q.leading, true)
+        };
+        if !lead {
+            match slot.wait() {
+                Turn::Done(r) => return r,
+                Turn::Lead => {}
+            }
+        }
+        // Leading: commit everything queued, this save included.
+        let batch = std::mem::take(
+            &mut self
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending,
+        );
+        let results: Vec<Result<Saved>> = {
+            let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let evs: Vec<&Event> = batch.iter().map(|p| &p.ev).collect();
+            let results: Vec<Result<Saved>> = match self.with(|i| i.save_many(&evs)) {
+                Ok(saved) => saved.into_iter().map(Ok).collect(),
+                Err(_) => evs.iter().map(|ev| self.with(|i| i.save(ev))).collect(),
+            };
+            self.note_saved(
+                evs.iter()
+                    .zip(&results)
+                    .map(|(ev, r)| (*ev, matches!(r, Ok(Saved::Stored { .. })))),
+            );
+            results
+        };
+        let mut mine = None;
+        for (p, r) in batch.into_iter().zip(results) {
+            if Arc::ptr_eq(&p.slot, &slot) {
+                mine = Some(r);
+            } else {
+                p.slot.set(Turn::Done(r));
+            }
+        }
+        // Hand the lead to the oldest save that queued meanwhile, if any.
+        {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            match q.pending.first() {
+                Some(next) => next.slot.set(Turn::Lead),
+                None => q.leading = false,
+            }
+        }
+        mine.expect("this save was in the batch it committed")
     }
 
     /// Save many events in one transaction (one disk sync).
     pub fn save_many(&self, evs: &[Event]) -> Result<Vec<Saved>> {
-        self.writing(|i| i.save_many(evs))
+        self.writing(|i| {
+            let saved = i.save_many(&evs.iter().collect::<Vec<_>>())?;
+            self.note_saved(
+                evs.iter()
+                    .zip(&saved)
+                    .map(|(ev, s)| (ev, matches!(s, Saved::Stored { .. }))),
+            );
+            Ok(saved)
+        })
     }
 
     /// Delete events by id in one transaction. Missing ids are skipped.
     /// Returns how many were removed.
     pub fn delete(&self, ids: &[EventId]) -> Result<usize> {
-        self.writing(|i| i.delete(ids))
+        self.writing(|i| {
+            let n = i.delete(ids)?;
+            if n > 0 {
+                self.note(|| vec![Op::Delete(ids.to_vec())]);
+            }
+            Ok(n)
+        })
     }
 
     /// One event by id, expired or not.
     pub fn get(&self, id: &EventId) -> Result<Option<Event>> {
         self.with(|i| i.get(id))
+    }
+
+    /// Keep only the ids that are stored.
+    pub fn retain_stored(&self, ids: &mut Vec<EventId>) -> Result<()> {
+        self.with(|i| i.retain_stored(ids))
     }
 
     /// Up to `limit` events matching `filter` that `keep` accepts, newest
@@ -590,13 +1096,54 @@ impl Store {
         self.with(|i| i.query(filter, limit, keep))
     }
 
+    /// [`Self::query`], giving each event's JSON as it is stored, and
+    /// reading at most `budget` event bodies. True with the events if the
+    /// budget ran out before the limit was reached, so there may be more.
+    pub fn query_json(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        self.with(|i| i.query_json(filter, parts, limit, budget, keep))
+    }
+
+    /// (created_at, id) of up to `limit` events matching `filter` that `keep`
+    /// accepts, reading at most `budget` bodies. True with them if there may
+    /// be more.
+    pub fn query_ids(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<IdAt>, bool)> {
+        self.with(|i| i.query_ids(filter, parts, limit, budget, keep))
+    }
+
     /// How many events match `filter` and `keep`.
     pub fn count(
         &self,
         filter: &Filter,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<usize> {
-        self.with(|i| i.count(filter, keep))
+        self.with(|i| i.count(filter, &[], usize::MAX, keep))
+            .map(|(n, _)| n)
+    }
+
+    /// [`Self::count`], reading at most `budget` event bodies. True with the
+    /// count if the budget ran out, so the count is a lower bound.
+    pub fn count_within(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(usize, bool)> {
+        self.with(|i| i.count(filter, parts, budget, keep))
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -609,6 +1156,11 @@ impl Store {
     /// reuse but never return to the OS.
     pub fn used_bytes(&self) -> Result<u64> {
         self.with(|i| i.used_bytes())
+    }
+
+    /// The most the store may grow to: the LMDB map size it was opened with.
+    pub fn map_bytes(&self) -> u64 {
+        self.map_size as u64
     }
 
     /// Size of the data file on disk.
@@ -631,12 +1183,15 @@ impl Store {
     /// If anything fails, the original store is put back. A crash midway is
     /// sorted out by the next [`Store::open`].
     pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {
-        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let (tmp, old) = (sibling(&self.dir, "compact"), sibling(&self.dir, "old"));
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&old);
 
-        let before = self.with(|i| {
+        // Start the journal, then copy with writes going on: everything
+        // written from here is replayed onto the copy. A write that lands
+        // before the copy's snapshot is in both; replaying it again changes
+        // nothing.
+        let worth = self.with(|i| {
             let file = i.file_bytes()?;
             let used = i.used_bytes()?;
             if file < floor_bytes
@@ -655,20 +1210,52 @@ impl Store {
                 eprintln!("store: compaction deferred: not enough free disk for the copy");
                 return Ok(None);
             }
-            i.copy_compact_to(&tmp)?;
             Ok(Some(file))
-        });
-        let before = match before {
-            Ok(Some(b)) => b,
-            Ok(None) => return Ok(None),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp);
-                return Err(e);
-            }
+        })?;
+        let Some(before) = worth else {
+            return Ok(None);
         };
+        {
+            let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Journal {
+                ops: Some(Vec::new()),
+                overflow: false,
+            };
+        }
+        let stop_journal = || {
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Journal::default();
+        };
+        if let Err(e) = self.with(|i| i.copy_compact_to(&tmp)) {
+            stop_journal();
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+
+        // Writes wait from here: replay the journal onto the copy, then swap.
+        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let journal =
+            std::mem::take(&mut *self.journal.lock().unwrap_or_else(PoisonError::into_inner));
+        let Some(ops) = journal.ops.filter(|_| !journal.overflow) else {
+            let _ = std::fs::remove_dir_all(&tmp);
+            eprintln!(
+                "store: compaction skipped: more than {JOURNAL_MAX} writes came in during the copy"
+            );
+            return Ok(None);
+        };
+        let replayed = Inner::open(&tmp, self.map_size).and_then(|copy| {
+            let r = replay(&copy, &ops);
+            copy.close();
+            r
+        });
+        if let Err(e) = replayed {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
 
         let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut had = 0;
         if let Some(live) = g.take() {
+            had = live.event_count()?;
             live.close();
         }
         let swapped = std::fs::rename(&self.dir, &old).and_then(|()| {
@@ -678,13 +1265,34 @@ impl Store {
         });
         if let Err(e) = swapped {
             let _ = std::fs::remove_dir_all(&tmp);
-            *g = Some(Inner::open(&self.dir, self.map_size)?);
+            // Reopen the original only if it's back in place: opening a
+            // missing directory would create an empty store and serve it.
+            // Otherwise stay closed; the next start puts `.old` back.
+            if self.dir.join("data.mdb").exists() {
+                *g = Some(Inner::open(&self.dir, self.map_size)?);
+            } else {
+                eprintln!(
+                    "store: compaction swap failed and the original couldn't be put back; it is at {}, and the next start restores it",
+                    old.display()
+                );
+            }
             return Err(e.into());
         }
-        match Inner::open(&self.dir, self.map_size) {
+        let opened = Inner::open(&self.dir, self.map_size).and_then(|copy| {
+            if holds_events(&copy, had) {
+                Ok(copy)
+            } else {
+                copy.close();
+                Err(Error::Corrupt(format!(
+                    "the compacted copy is empty, but the store held {had} events"
+                )))
+            }
+        });
+        match opened {
             Ok(inner) => *g = Some(inner),
             Err(e) => {
-                // The copy won't open: put the original back.
+                // The copy won't open, or lost the events: put the
+                // original back.
                 let _ = std::fs::rename(&self.dir, &tmp);
                 std::fs::rename(&old, &self.dir)?;
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -695,6 +1303,50 @@ impl Store {
         let _ = std::fs::remove_dir_all(&old);
         let after = g.as_ref().ok_or(Error::Closed)?.file_bytes()?;
         Ok(Some((before, after)))
+    }
+}
+
+/// Apply a compaction's journal to the copy, in order.
+fn replay(copy: &Inner, ops: &[Op]) -> Result<()> {
+    let mut saves: Vec<&Event> = Vec::new();
+    for op in ops {
+        match op {
+            Op::Save(ev) => saves.push(ev),
+            Op::Delete(ids) => {
+                if !saves.is_empty() {
+                    copy.save_many(&std::mem::take(&mut saves))?;
+                }
+                copy.delete(ids)?;
+            }
+        }
+    }
+    if !saves.is_empty() {
+        copy.save_many(&saves)?;
+    }
+    Ok(())
+}
+
+/// Report a record that doesn't decode, at most once a minute, with how
+/// many were met since the last report.
+fn corrupt(id: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 60
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        SEEN.fetch_sub(seen, Ordering::Relaxed);
+        eprintln!(
+            "store: WARNING skipped {seen} record(s) that don't decode (latest {}); they are left out of results",
+            hex(id)
+        );
     }
 }
 
@@ -710,12 +1362,57 @@ fn sibling(dir: &Path, suffix: &str) -> PathBuf {
 /// the pre-swap original survives, put it back. Then clear leftovers.
 fn recover_swap(dir: &Path) -> Result<()> {
     let (tmp, old) = (sibling(dir, "compact"), sibling(dir, "old"));
-    if !dir.exists() && old.exists() {
-        std::fs::rename(&old, dir)?;
+    let live = dir.join("data.mdb").exists();
+    if old.join("data.mdb").exists() {
+        if live {
+            // Both: the swap got as far as putting the copy in place. Keep
+            // the original until the copy is known to open with this
+            // schema and hold events, rather than trusting that whatever is
+            // at `dir` is the store.
+            if !opens_with_events(dir, events_in(&old).unwrap_or(0)) {
+                eprintln!(
+                    "store: {} doesn't open, or is empty, after an interrupted compaction; restoring the original",
+                    dir.display()
+                );
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::rename(&old, dir)?;
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::rename(&old, dir)?;
+        }
     }
     let _ = std::fs::remove_dir_all(tmp);
     let _ = std::fs::remove_dir_all(old);
     Ok(())
+}
+
+/// Whether the store at `dir` opens with this build's schema, and holds
+/// events if the store it replaces held `had`.
+fn opens_with_events(dir: &Path, had: u64) -> bool {
+    // A small map: opening only reads, and LMDB grows the map to the file.
+    match Inner::open(dir, 1 << 20) {
+        Ok(i) => {
+            let ok = holds_events(&i, had);
+            i.close();
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+/// How many events the store at `dir` holds, if it opens.
+fn events_in(dir: &Path) -> Option<u64> {
+    let i = Inner::open(dir, 1 << 20).ok()?;
+    let n = i.event_count().ok();
+    i.close();
+    n
+}
+
+/// A copy of a store that held `had` events must hold some itself: an
+/// empty one means the copy went wrong, not that everything was pruned.
+fn holds_events(copy: &Inner, had: u64) -> bool {
+    had == 0 || copy.event_count().is_ok_and(|n| n > 0)
 }
 
 /// Which index prefixes to walk for a filter (ids are handled before this).
@@ -861,6 +1558,21 @@ fn d_tag(ev: &Event) -> &str {
     tag_value(ev, "d").unwrap_or("")
 }
 
+/// Whether `ev` matches `f`, as nostr's `Filter::match_event` decides it,
+/// without its tag step's copy of every tag value into a fresh map: this runs
+/// for every live event against every subscription.
+pub fn matches(f: &Filter, ev: &Event) -> bool {
+    let mut rest = MatchEventOptions::new();
+    rest.tags = false;
+    f.match_event(ev, rest)
+        && f.generic_tags.iter().all(|(letter, values)| {
+            ev.tags.iter().any(|t| {
+                t.single_letter_tag() == Some(*letter)
+                    && t.content().is_some_and(|c| values.contains(c))
+            })
+        })
+}
+
 /// NIP-40: past its `expiration` tag.
 pub fn expired(ev: &Event, now: u64) -> bool {
     tag_value(ev, "expiration")
@@ -892,5 +1604,143 @@ mod disk_tests {
         let free = super::available_bytes(&dir).expect("statvfs on the temp dir");
         assert!(free > 0);
         assert_eq!(super::available_bytes(&dir.join("no-such-dir-here")), None);
+    }
+}
+
+#[cfg(test)]
+mod corrupt_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_that_doesnt_decode_is_skipped_and_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let keys = Keys::generate();
+        let evs: Vec<Event> = (0..3)
+            .map(|i| {
+                EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                    .custom_created_at(Timestamp::from(1_700_000_000 + i))
+                    .finalize(&keys)
+                    .unwrap()
+            })
+            .collect();
+        store.save_many(&evs).unwrap();
+        // Damage the middle one's body, leaving its index entries.
+        store
+            .with(|i| {
+                let mut w = i.env.write_txn()?;
+                i.events.put(&mut w, evs[1].id.as_bytes(), b"{not json")?;
+                w.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        let got = store
+            .query(&Filter::new().kind(Kind::TextNote), 10, |_, _| true)
+            .unwrap();
+        let ids: Vec<EventId> = got.iter().map(|e| e.id).collect();
+        assert_eq!(
+            ids,
+            vec![evs[2].id, evs[0].id],
+            "the query failed or kept the bad record"
+        );
+        assert_eq!(store.get(&evs[1].id).unwrap(), None);
+        assert_eq!(
+            store.delete(&[evs[1].id]).unwrap(),
+            1,
+            "the bad record couldn't be deleted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn notes(n: u64) -> (tempfile::TempDir, Store, Vec<Event>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let keys = Keys::generate();
+        let evs: Vec<Event> = (0..n)
+            .map(|i| {
+                EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                    .custom_created_at(Timestamp::from(1_700_000_000 + i))
+                    .finalize(&keys)
+                    .unwrap()
+            })
+            .collect();
+        store.save_many(&evs).unwrap();
+        (dir, store, evs)
+    }
+
+    #[test]
+    fn stored_json_is_served_as_is() {
+        let (_d, store, evs) = notes(3);
+        let (got, cut) = store
+            .query_json(
+                &Filter::new().kind(Kind::TextNote),
+                &[],
+                10,
+                usize::MAX,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(!cut);
+        let want: Vec<String> = evs.iter().rev().map(|e| e.as_json()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_scan_stops_at_its_budget_and_says_so() {
+        let (_d, store, _) = notes(10);
+        let f = Filter::new().kind(Kind::TextNote);
+        // Keeping nothing, a scan reads every candidate: the budget stops it.
+        let (got, cut) = store.query_json(&f, &[], 10, 4, |_, _| false).unwrap();
+        assert!(
+            got.is_empty() && cut,
+            "a scan past its budget didn't say so"
+        );
+        let (n, cut) = store.count_within(&f, &[], 4, |_, _| true).unwrap();
+        assert_eq!((n, cut), (4, true), "a count past its budget");
+        // Within budget, nothing is cut.
+        let (n, cut) = store.count_within(&f, &[], 10, |_, _| true).unwrap();
+        assert_eq!((n, cut), (10, false));
+        let (got, cut) = store.query_json(&f, &[], 3, 3, |_, _| true).unwrap();
+        assert_eq!(
+            (got.len(), cut),
+            (3, false),
+            "reaching the limit isn't running out"
+        );
+        // By-id lookups spend it too.
+        let ids: Vec<EventId> = store
+            .query(&f, 10, |_, _| true)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        let (got, cut) = store
+            .query_json(&Filter::new().ids(ids), &[], 10, 2, |_, _| true)
+            .unwrap();
+        assert!(got.len() <= 2 && cut);
+    }
+
+    #[test]
+    fn id_queries_say_when_there_are_more() {
+        let (_d, store, evs) = notes(5);
+        let f = Filter::new().kind(Kind::TextNote);
+        let (all, more) = store
+            .query_ids(&f, &[], 5, usize::MAX, |_, _| true)
+            .unwrap();
+        assert!(!more, "exactly the limit isn't more");
+        let mut want: Vec<(u64, [u8; ID])> = evs
+            .iter()
+            .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
+            .collect();
+        want.reverse();
+        assert_eq!(all, want);
+        let (some, more) = store
+            .query_ids(&f, &[], 4, usize::MAX, |_, _| true)
+            .unwrap();
+        assert_eq!(some.len(), 4);
+        assert!(more, "one past the limit wasn't reported");
     }
 }

@@ -33,9 +33,18 @@ async fn the_page_is_served_with_a_fresh_nonce() {
     let scripts = a.text.matches("<script").count();
     assert_eq!(a.text.matches(&format!("<script nonce=\"{n}\"")).count(), scripts, "a script tag without the nonce");
     assert!(!a.text.contains("{{"), "a template placeholder was left in the page");
+    // The kind names and groups the page's script reads, from torii's lists.
+    let kinds = a.text.split(r#"id="kinds">"#).nth(1).and_then(|r| r.split("</script>").next()).expect("no kinds block");
+    let kinds: serde_json::Value = serde_json::from_str(kinds).expect("the kinds block isn't JSON");
+    assert_eq!(kinds["names"]["1"], "notes", "{kinds}");
+    assert_eq!(kinds["names"]["34235"], "videos", "{kinds}");
+    assert!(kinds["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["label"] == "calendar")), "{kinds}");
     // Every script and stylesheet the page loads is served, as what it is.
     let assets: Vec<&str> = a.text.split("\"/assets/").skip(1).filter_map(|r| r.split('"').next()).collect();
-    assert!(assets.len() >= 3, "the page loads too few assets: {assets:?}");
+    let mut names = assets.clone();
+    names.sort();
+    names.dedup();
+    assert_eq!(names, ["app.css", "app.js", "circle.js", "icon.svg", "signer.js"], "the page's assets changed");
     for name in assets {
         let r = d.get(&format!("/assets/{name}")).await;
         assert_eq!(r.status, 200, "/assets/{name}");
@@ -91,13 +100,15 @@ async fn sign_in_maps_keys_to_roles() {
     assert!(s.get("pubkey").is_none(), "an anonymous session has a pubkey: {s}");
 }
 
+/// Ports aren't compared for torii's private addresses, loopback here: an SSH
+/// tunnel or a Docker port mapping puts the dashboard on a port torii doesn't
+/// listen on.
 #[tokio::test]
 async fn sign_in_refuses_bad_events() {
     let owner = Keys::generate();
     let t = Torii::start(ToriiConfig::members(&[&owner])).await;
     let mut d = Dash::new(&t);
     let login = format!("{}/api/login", t.http_url());
-    let other_port = "http://127.0.0.1:1/api/login".to_string();
     let wrong_path = format!("{}/api/logout", t.http_url());
 
     let mut tampered: Value = serde_json::from_str(&d.login_event(&owner)).unwrap();
@@ -106,7 +117,6 @@ async fn sign_in_refuses_bad_events() {
         ("a stale event", d.login_event_with(&owner, 27235, &login, "POST", now() - 300)),
         ("an event from the future", d.login_event_with(&owner, 27235, &login, "POST", now() + 300)),
         ("another host", d.login_event_with(&owner, 27235, "http://evil.test/api/login", "POST", now())),
-        ("another port", d.login_event_with(&owner, 27235, &other_port, "POST", now())),
         ("another endpoint", d.login_event_with(&owner, 27235, &wrong_path, "POST", now())),
         ("the wrong method", d.login_event_with(&owner, 27235, &login, "GET", now())),
         ("the wrong kind", d.login_event_with(&owner, 1, &login, "POST", now())),
@@ -132,16 +142,23 @@ async fn sign_in_refuses_bad_events() {
 
 #[tokio::test]
 async fn sign_in_is_rate_limited() {
-    let t = Torii::start(ToriiConfig::members(&[&Keys::generate()])).await;
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
     let mut d = Dash::new(&t);
     for _ in 0..20 {
         assert_eq!(d.post_login("{}".into()).await.status, 401);
     }
     let r = d.post_login("{}".into()).await;
-    assert_eq!(r.status, 429, "the 21st sign-in attempt in a minute got {}", r.status);
-    // A good event is refused too until the window passes.
-    let good = d.login_event(&Keys::generate());
-    assert_eq!(d.post_login(good).await.status, 429);
+    assert_eq!(r.status, 429, "the 21st failed sign-in in a minute got {}", r.status);
+    // A stranger's well-signed event is refused too until the window passes.
+    let stranger = d.login_event(&Keys::generate());
+    assert_eq!(d.post_login(stranger).await.status, 429);
+    // But a member still gets in: many clients can share one address (every
+    // onion visitor comes from the Tor sidecar's), and one of them mustn't
+    // lock the rest out.
+    let good = d.login_event(&owner);
+    let r = d.post_login(good).await;
+    assert_eq!(r.status, 200, "a member was locked out by others' failures: {}", r.text);
 }
 
 #[tokio::test]
@@ -167,6 +184,8 @@ async fn the_api_is_gated_by_role() {
     assert_eq!(r.status, 403, "a member ran a control action");
     let r = m.post("/api/config", &json!({"members": []})).await;
     assert_eq!(r.status, 403, "a member saved settings");
+    let r = m.post("/api/quick", &json!({"key": "pause", "on": true})).await;
+    assert_eq!(r.status, 403, "a member flipped a quick toggle");
 
     // A member removed from the config loses their session's access at once.
     let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&member)])).await;
@@ -203,7 +222,7 @@ async fn members_see_only_their_own_numbers() {
     let s = Dash::signed_in(&t, &owner).await.get("/api/stats").await.json();
     assert!(s.get("scoped").is_none(), "the owner got scoped stats: {s}");
     assert_eq!(s["owner"], pk(&owner));
-    assert!(s["stored"].as_u64() >= Some(3), "stored: {s}");
+    assert_eq!(s["stored"], 3, "stored: {s}");
     let notes = s["kinds"].as_array().unwrap().iter().find(|k| k["kind"] == 1).map(|k| k["count"].clone());
     assert_eq!(notes, Some(json!(3)), "kind counts: {s}");
     assert!(s["dbBytes"].as_u64() > Some(0), "dbBytes: {s}");
@@ -274,4 +293,220 @@ async fn settings_save_apply_live_and_persist() {
     let o = Dash::signed_in(&t, &owner).await;
     check(&o.get("/api/config").await.json());
     assert!(can_read(&t, &newcomer).await, "a member added in settings lost access on restart");
+}
+
+/// A hostile site can ask the owner to sign in to it, then replay the event
+/// here with its own Host header. The `u` tag must name torii's own address.
+#[tokio::test]
+async fn a_sign_in_signed_for_another_site_is_refused_whatever_the_host_header() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let d = Dash::new(&t);
+    let body = d.login_event_with(&owner, 27235, "http://evil.example/api/login", "POST", now());
+    let r = reqwest::Client::new()
+        .post(format!("{}/api/login", t.http_url()))
+        .header("Host", "evil.example")
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401, "a sign-in for evil.example was accepted");
+}
+
+/// Another page on the same site (a service on another localhost port, whose
+/// requests carry torii's cookie because cookies ignore the port) can't
+/// change anything, and a settings body without members leaves them alone.
+#[tokio::test]
+async fn other_pages_on_the_same_site_cant_change_anything() {
+    let (owner, attacker) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let mut o = Dash::signed_in(&t, &owner).await;
+    let members = |c: &Value| c["members"].as_array().map(Vec::len);
+    let cfg = o.get("/api/config").await.json();
+    let mut evil = cfg.clone();
+    evil["members"] = json!([{"pubkey": pk(&attacker), "ingest": true}]);
+
+    let port = t.http_url().rsplit(':').next().unwrap().to_string();
+    let other = if port == "9999" { "http://localhost:9998" } else { "http://localhost:9999" };
+    for origin in [Some(other.to_string()), Some("null".to_string()), None] {
+        o.origin = origin.clone();
+        let r = o.post_raw("/api/config", evil.to_string()).await;
+        assert_eq!(r.status, 403, "a POST with Origin {origin:?} got {}: {}", r.status, r.text);
+        assert_eq!(o.post("/api/control?action=prune", &json!({})).await.status, 403);
+    }
+    o.origin = Some(t.http_url());
+    let after = o.get("/api/config").await.json();
+    assert_eq!(members(&after), Some(1), "{after}");
+    assert_eq!(after["members"][0]["pubkey"], pk(&owner));
+
+    // A body without members keeps them.
+    let mut partial = cfg.clone();
+    partial.as_object_mut().unwrap().remove("members");
+    let r = o.post("/api/config", &partial).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(members(&o.get("/api/config").await.json()), Some(1), "a body without members wiped them");
+}
+
+/// Saving settings keeps the file's comments and a retention tier written by
+/// hand.
+#[tokio::test]
+async fn saving_settings_keeps_comments_and_hand_made_tiers() {
+    let owner = Keys::generate();
+    let mut cfg = ToriiConfig::members(&[&owner]);
+    cfg.retention_tiers = Some(vec![(30, vec![1, 6, 7, 16, 1111]), (7, vec![1984])]);
+    let t = Torii::start(cfg).await;
+    let path = t.config_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("# my notes about this relay\n{text}")).unwrap();
+
+    let o = Dash::signed_in(&t, &owner).await;
+    let mut c = o.get("/api/config").await.json();
+    c["retention"]["notes"] = json!(45);
+    let r = o.post("/api/config", &c).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("# my notes about this relay"), "the comment was lost:\n{after}");
+    assert!(after.contains("1984"), "the hand-made tier was lost:\n{after}");
+    assert!(after.contains("45"), "the change wasn't saved:\n{after}");
+}
+
+/// Every default kind is offered even when switched off, and switching all
+/// of them off is refused (no kinds would load as the defaults).
+#[tokio::test]
+async fn kinds_can_be_switched_back_on_and_not_all_off() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let mut c = o.get("/api/config").await.json();
+    assert!(c["defaultKinds"].as_array().is_some_and(|k| k.contains(&json!(20))), "{c}");
+    c["kinds"] = json!([1]);
+    assert_eq!(o.post("/api/config", &c).await.status, 200);
+    let c = o.get("/api/config").await.json();
+    assert_eq!(c["kinds"], json!([1]));
+    assert!(c["defaultKinds"].as_array().is_some_and(|k| k.contains(&json!(20))), "pictures lost their toggle");
+    let mut c = c;
+    c["kinds"] = json!([]);
+    let r = o.post("/api/config", &c).await;
+    assert_eq!(r.status, 400, "{}", r.text);
+    assert!(r.text.contains("at least one kind"), "{}", r.text);
+}
+
+/// The licences of what torii is built from are served, unauthenticated,
+/// and linked from the page; the signer script carries noble's licence.
+#[tokio::test]
+async fn third_party_licences_are_served() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let d = Dash::new(&t);
+    let r = d.get("/licenses").await;
+    assert_eq!(r.status, 200);
+    assert!(r.text.contains("The OpenLDAP Public License"), "LMDB's licence is missing");
+    assert!(r.text.contains("noble-secp256k1"), "noble's licence is missing");
+    let page = d.get("/").await;
+    assert!(page.text.contains("href=\"/licenses\""), "the page doesn't link the licences");
+    let js = d.get("/assets/signer.js").await;
+    assert!(
+        js.text.starts_with("/*! noble-secp256k1") && js.text.contains("Permission is hereby granted"),
+        "signer.js lacks noble's licence"
+    );
+}
+
+#[tokio::test]
+async fn quick_toggles_change_their_setting_live() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let stats = o.get("/api/stats").await.json();
+    assert_eq!((stats["paused"].as_bool(), stats["wotInbox"].as_bool()), (Some(false), Some(false)));
+
+    for (key, field, on) in [("pause", "paused", true), ("wot", "wotInbox", true)] {
+        let r = o.post("/api/quick", &json!({"key": key, "on": on})).await;
+        assert_eq!(r.status, 200, "{key}: {}", r.text);
+        assert_eq!(o.get("/api/stats").await.json()[field].as_bool(), Some(on), "{key} didn't apply");
+    }
+    // The settings page shows the same, and the file keeps it.
+    let adv = &o.get("/api/config").await.json()["advanced"];
+    assert_eq!((adv["paused"].as_bool(), adv["wotInbox"].as_bool()), (Some(true), Some(true)));
+    let file = std::fs::read_to_string(t.config_path()).unwrap();
+    assert!(file.contains("paused = true"), "the pause isn't in the config file:\n{file}");
+
+    // And back.
+    let r = o.post("/api/quick", &json!({"key": "pause", "on": false})).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(o.get("/api/stats").await.json()["paused"].as_bool(), Some(false));
+
+    let r = o.post("/api/quick", &json!({"key": "members", "on": true})).await;
+    assert_eq!(r.status, 400, "an unknown toggle was accepted");
+}
+
+/// A form on another page can only send form data or plain text, so every
+/// write must be JSON; and each route takes only its own methods, so a GET
+/// (a link, an image) never signs anyone out or changes anything.
+#[tokio::test]
+async fn writes_must_be_json_and_routes_keep_to_their_methods() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    for ct in ["application/x-www-form-urlencoded", "text/plain", "multipart/form-data; boundary=x"] {
+        let r = o.post_typed("/api/control?action=prune", ct, String::new()).await;
+        assert_eq!(r.status, 415, "a {ct} write got {}: {}", r.status, r.text);
+        let r = o.post_typed("/api/quick", ct, r#"{"key":"pause","on":true}"#.into()).await;
+        assert_eq!(r.status, 415, "a {ct} toggle got {}", r.status);
+    }
+    assert_eq!(o.get("/api/stats").await.json()["paused"].as_bool(), Some(false), "a form-encoded write applied");
+    assert_eq!(o.get("/api/logout").await.status, 405, "GET /api/logout was served");
+    assert_eq!(o.get("/api/session").await.json()["role"], "owner", "a GET signed the owner out");
+    assert_eq!(o.get("/api/quick").await.status, 405);
+    assert_eq!(o.post("/api/stats", &json!({})).await.status, 405);
+    assert_eq!(o.post("/api/logout", &json!({})).await.status, 204);
+    assert_eq!(o.get("/api/session").await.json()["role"], "none", "POST /api/logout didn't sign out");
+}
+
+/// Over https the session cookie is Secure and `__Host-`, so no other host on
+/// the site can plant or overwrite it; a page at service_url on another port
+/// is another origin.
+#[tokio::test]
+async fn the_https_session_cookie_is_host_only() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).setting(r#"service_url = "wss://relay.test""#)).await;
+    let mut d = Dash::new(&t);
+    d.origin = Some("https://relay.test".into());
+    let body = d.login_event_with(&owner, 27235, "https://relay.test/api/login", "POST", now());
+    let r = d.post_login(body).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cookie = r.header("set-cookie");
+    assert!(cookie.starts_with("__Host-torii_session="), "{cookie}");
+    assert!(cookie.contains("Secure") && cookie.contains("Path=/") && !cookie.contains("Domain"), "{cookie}");
+    assert_eq!(d.get("/api/session").await.json()["role"], "owner");
+
+    d.origin = Some("https://relay.test:8443".into());
+    let r = d.post("/api/control?action=prune", &json!({})).await;
+    assert_eq!(r.status, 403, "a page on another port of the public host got {}", r.status);
+}
+
+/// Under Docker the Network Access panel writes TORII_BIND into the host's
+/// `.env`, bind-mounted as a single file into a directory torii can't write:
+/// it can't be renamed over, so torii writes it in place, keeping the rest.
+#[tokio::test]
+async fn the_bind_is_saved_into_a_mounted_env_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let owner = Keys::generate();
+    let etc = tempfile::tempdir().unwrap();
+    let env = etc.path().join("host.env");
+    std::fs::write(&env, "# the host's settings\nTORII_BIND=127.0.0.1\nTORII_PORT=3334\n").unwrap();
+    std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut cfg = ToriiConfig::members(&[&owner]);
+    cfg.env = vec![("TORII_ENV_FILE".into(), env.to_string_lossy().into_owned()), ("TORII_BIND".into(), "127.0.0.1".into())];
+    let t = Torii::start(cfg).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let n = o.get("/api/network").await.json();
+    assert_eq!((n["mode"].as_str(), n["canApply"].as_bool()), (Some("localhost"), Some(true)), "{n}");
+
+    let r = o.post("/api/network", &json!({"bind": "0.0.0.0"})).await;
+    std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("docker compose up -d"), "{}", r.text);
+    let after = std::fs::read_to_string(&env).unwrap();
+    assert_eq!(after, "# the host's settings\nTORII_BIND=0.0.0.0\nTORII_PORT=3334\n");
 }

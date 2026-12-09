@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.40.0 (2026-12-09)
+
+A security and performance release: it fixes everything a full audit of 0.39 found, including six security advisories, and makes torii much faster at writing, replying and reading broad queries.
+
+**What to do.**
+
+- **Docker:** rebuild both images with `docker compose up -d --build`. The Tor sidecar now connects to torii's new onion port, 3335, which only this release listens on.
+- **Names torii can't discover:** if clients reach torii by a LAN hostname, a MagicDNS name, or the host's address when torii runs in Docker, list it in the new `private_hosts` setting, or their sign-ins are refused. localhost, the onion address and (outside Docker) the machine's own addresses work without it.
+- **Public instances:** sign-ins are accepted for `service_url` on its own port only, and the per-address cap now closes a client's oldest connection behind your proxy too, instead of answering 429.
+
+Changes:
+
+- **Security: sign-ins are checked against torii's own addresses.** NIP-42 AUTH, the dashboard's NIP-98 sign-in and NIP-86 calls are accepted only when signed for an address torii knows is its own, never for the one in the request's Host header.
+- **Security: NIP-04 DMs are private.** Kind 4 DMs are readable only by their sender and recipient, no longer by the sender's followers or by id.
+- **Security: connections can't be used to lock members out.** Requests must send their headers within 30 seconds, websockets that haven't signed in close after two minutes, and a client address may hold `max_conns_per_ip` such connections: one more closes the oldest. Over the onion each Tor circuit counts on its own. A stranger's EVENT is refused before its signature is checked, and a connection may try AUTH 32 times.
+- **Security: other relays can't fill the store or memory.** Only mentions a member will see make torii fetch what they point at, upstream events are checked like client ones, and torii holds at most 1,024 relay connections.
+- **Security: the dashboard can't be driven from another page.** Changes must be JSON POSTs from the dashboard's own origin, each endpoint takes only its own methods, the https session cookie is `__Host-`, and a settings save without members no longer removes them all.
+- **Security: torii won't dial tailnet or other non-public addresses**, including carrier-grade NAT (Tailscale's 100.64.0.0/10) and NAT64 or 6to4 forms of private addresses.
+- **Private events stay home.** Drafts, app data, the private-relay list and NIP-70 protected events are no longer sent to your public relays, and torii's private addresses are never announced.
+- **Much faster.** Saves share disk commits (about 50 times the write rate), replies skip a 40 ms wait and leave in one write, stored events go out as stored, and broad queries read only what the member may see. Live delivery is about 30 ms, and the release build is a quarter smaller. `bench/README.md` compares torii with strfry and rnostr.
+- **Quick toggles and Pause fetching.** The Overview switches Tor routing, the web-of-trust filter and the new Pause fetching on and off, all live. Pausing stops every fetch from other relays and catches up when you resume.
+- **The size cap works.** Retention prunes at `global_max_gb` but never past 90% of the store's map, members' own events always have room, and `map_size_gb` defaults to 16.
+- **Your config stays yours.** Dashboard saves keep comments, key order and hand-made tiers, concurrent changes both land, and hand edits apply within seconds. Mistakes are named at startup and on the Overview.
+- **Failures are reported.** State that can't be saved, broken exports and imports, store errors and rate limits say so instead of answering as if they worked.
+- **Reliable deletions, compaction and shutdown.** A deletion and its tombstone are written together, compaction no longer stops writes and never swaps in an empty copy, and shutdown takes 30 seconds at most.
+- **Threads, comments and the web of trust** survive slow relays, partial fetches and a bad load, and blocked authors stay hidden inside threads.
+- **Members aren't linked.** Inbox and DM subscriptions go one REQ per member, and under Tor each on its own circuit.
+- **Limits on what one connection may ask for**, published in NIP-11 and refused with a reason.
+- **Dashboard accessibility**: keyboard and screen reader support, labels on every field, and 4.5:1 contrast.
+- **Licences ship with torii**, served at `/licenses`.
+- **Starts without CA certificates**, with profile pictures off.
+- **For contributors:** a benchmark in `bench/` with a regression check in CI, cargo-deny dependency checks, a pinned toolchain, tests that fail when what they guard breaks, and releases made from tags by a workflow.
+
 ## v0.39.0 (2026-12-08)
 
 torii is now written in Rust. It keeps the same config, dashboard and behaviour, moves your events over by itself on first start, and adds remote-signer sign-in and a map of your circle.

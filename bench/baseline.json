@@ -1,0 +1,30 @@
+{
+  "query/author_timeline": {
+    "p50_ms": 0.76
+  },
+  "query/feed_500_authors": {
+    "p50_ms": 4.77
+  },
+  "query/ids_20": {
+    "p50_ms": 0.31
+  },
+  "query/mentions": {
+    "p50_ms": 1.1
+  },
+  "query/profiles_100": {
+    "p50_ms": 1.2
+  },
+  "query/recent_kind1": {
+    "p50_ms": 1.02
+  },
+  "query/thread_replies": {
+    "p50_ms": 0.18
+  },
+  "query_throughput": {
+    "queries_per_sec": 4212
+  },
+  "write": {
+    "per_sec": 5098,
+    "ack_p50_ms": 172.4
+  }
+}

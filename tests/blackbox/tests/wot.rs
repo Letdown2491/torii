@@ -30,8 +30,16 @@ async fn strangers_are_filtered_but_replies_to_you_get_through() {
     let mut ca = t.authed(&a).await;
     ca.publish_ok(&own_note).await;
 
-    // The filter loads in the background; wait until it hides the stranger's
-    // mention, with everything collected first so "hidden" can't mean "never ingested".
+    // The filter loads in the background. Wait until the dashboard lists the
+    // stranger as held back, so "hidden" can't mean "never ingested" or
+    // "filter not loaded yet".
+    let dash = torii_blackbox::dashboard::Dash::signed_in(&t, &a).await;
+    let s_hex = pk(&s);
+    eventually(std::time::Duration::from_secs(90), "the stranger held back by the filter", || async {
+        let tr = dash.get("/api/trust").await.json();
+        tr["senders"].as_array()?.iter().any(|x| x["pubkey"] == s_hex.as_str()).then_some(())
+    })
+    .await;
     let inbox = json!({"#p": [a_hex], "kinds": [1, 7]});
     let ids = |evs: &[&nostr::prelude::Event]| evs.iter().map(|e| e.id.to_hex()).collect::<Vec<_>>();
     let kept = ids(&[&from_follow, &from_fof, &reply_from_stranger]);
@@ -56,4 +64,55 @@ async fn filter_off_shows_everything() {
     let mut ca = t.authed(&a).await;
     let sid = from_stranger.id.to_hex();
     ca.query_until(json!({"#p": [a_hex]}), ROUTE, "the stranger's mention with the filter off", |got| has_id(got, &sid)).await;
+}
+
+/// A mention the WoT filter hides doesn't make torii fetch what it points at:
+/// a stranger can't steer torii to their relay and have it store what they
+/// put there. A follow's mention still does. Events from upstream dated more
+/// than a few minutes ahead are never stored.
+#[tokio::test]
+async fn hidden_mentions_fetch_nothing_and_future_events_are_refused() {
+    let (a, f, g, s, x) = (Keys::generate(), Keys::generate(), Keys::generate(), Keys::generate(), Keys::generate());
+    let (disc, a_read, hint) = (FakeRelay::start().await, FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&follow_list(&a, &[&f]));
+    disc.seed(&follow_list(&f, &[&g]));
+    disc.seed(&relay_list(&a, &[], &[&a_read.url]));
+    let a_hex = pk(&a);
+    let first = event_at(&s, 1, "hello A", &[&["p", &a_hex]], now() - 600);
+    a_read.seed(&first);
+    // Seeded before torii starts: a stored event only reaches a REQ that
+    // comes after it.
+    let control = event_at(&f, 1, "from F", &[&["p", &a_hex]], now() - 500);
+    a_read.seed(&control);
+
+    let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc.url]).wot_inbox(true)).await;
+    let mut ca = t.authed(&a).await;
+    let (cid, fid) = (control.id.to_hex(), first.id.to_hex());
+    ca.query_until(json!({"#p": [a_hex]}), std::time::Duration::from_secs(90), "the filter to hide S", |got| {
+        has_id(got, &cid) && !has_id(got, &fid)
+    })
+    .await;
+
+    // Now the filter is loaded: S and F each quote a note held only on `hint`.
+    let (theirs, ours) = (event(&x, 1, "S points here", &[]), event(&x, 1, "F points here", &[]));
+    hint.seed(&theirs);
+    hint.seed(&ours);
+    let h = hint.url.as_str();
+    let future = event_at(&f, 1, "from the future", &[&["p", &a_hex]], now() + 3600);
+    for ev in [
+        event(&s, 1, "look", &[&["q", &theirs.id.to_hex(), h], &["p", &a_hex]]),
+        event(&f, 1, "look", &[&["q", &ours.id.to_hex(), h], &["p", &a_hex]]),
+        future.clone(),
+    ] {
+        a_read.push(&ev);
+    }
+    let oid = ours.id.to_hex();
+    ca.query_until(json!({"ids": [oid]}), std::time::Duration::from_secs(60), "F's quoted note", |got| has_id(got, &oid)).await;
+    let tid = theirs.id.to_hex();
+    never(SETTLE, "torii asking for the note S pointed at", || async {
+        hint.reqs().iter().any(|f| f.to_string().contains(&tid))
+    })
+    .await;
+    let got = ca.query(json!({"ids": [future.id.to_hex()]})).await;
+    assert!(!has_id(&got, &future.id.to_hex()), "an event dated an hour ahead was stored");
 }

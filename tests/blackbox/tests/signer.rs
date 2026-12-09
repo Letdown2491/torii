@@ -66,6 +66,9 @@ fn check(r: &Value, bunker: &FakeBunker) {
     assert_eq!(r["restoredPubkey"], me, "a reload lost the signer: {r}");
     assert_eq!(r["restoredLogin"]["status"], 200, "{r}");
     assert_eq!(r["afterForget"], true, "{r}");
+    assert_eq!(r["keptForTabOnly"], true, "a session nobody asked to remember was kept in localStorage: {r}");
+    assert_eq!(r["rememberedRestores"], true, "{r}");
+    assert_eq!(r["expiredRefused"], true, "an expired session was restored or kept: {r}");
     // NIP-46: asked where to talk after connecting, told when the session ends.
     let m = bunker.methods();
     assert!(m.contains(&"switch_relays".to_string()), "never asked switch_relays: {m:?}");
@@ -165,5 +168,5 @@ async fn the_signers_nip44_matches_the_spec_vectors() {
     assert!(out.status.success(), "{text}");
     // 91 spec vectors, plus 9 checks of the extended length prefix (two of the
     // vectors' "invalid" lengths are valid since nips#1907).
-    assert!(text.contains("ok: 100"), "not every vector ran: {text}");
+    assert!(text.lines().any(|l| l.trim() == "ok: 100 NIP-44 vectors"), "not every vector ran: {text}");
 }

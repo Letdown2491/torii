@@ -1,7 +1,6 @@
 //! "Import your history": pull a member's own past events from their write
 //! relays (plus any they name), and their gift wraps from their DM relays,
 //! back to `since`. It runs in the background; the page polls for progress.
-//! As in Go torii's ingest/import.go.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,14 +9,15 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, Method};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{Dash, json_ok};
+use super::{Dash, json_ok, text_error};
 use crate::net;
+use crate::util::Locked as _;
 
 const MAX_EXTRA_RELAYS: usize = 20;
 const MAX_PAGES: usize = 500;
@@ -69,7 +69,7 @@ impl Job {
             started_at: self.now,
             ..Default::default()
         };
-        let j = self.inner.lock().unwrap();
+        let j = self.inner.locked();
         p.relays = j.cursors.len();
         p.error = j.error.clone();
         let mut oldest = self.now;
@@ -122,9 +122,25 @@ pub async fn import(
     };
     let pk = m.pubkey();
     if method == Method::POST {
-        let b: Body = serde_json::from_slice(&body[..body.len().min(64 << 10)]).unwrap_or_default();
+        // An empty body imports everything; one that doesn't parse is a
+        // mistake, not a request for the defaults.
+        let b: Body = if body.iter().all(u8::is_ascii_whitespace) {
+            Body::default()
+        } else if body.len() > 64 << 10 {
+            return text_error(StatusCode::PAYLOAD_TOO_LARGE, "import settings too large");
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return text_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("bad import settings: {e}"),
+                    );
+                }
+            }
+        };
         let job = {
-            let mut jobs = d.imports.lock().unwrap();
+            let mut jobs = d.imports.locked();
             match jobs.get(&pk) {
                 Some(j) if j.running.load(Ordering::Relaxed) => None,
                 _ => {
@@ -144,14 +160,14 @@ pub async fn import(
             let page = cfg.ingest.backfill_page_size;
             let d = d.clone();
             tokio::spawn(async move {
+                let _running = crate::ClearOnDrop(&job.running);
                 let _ = tokio::time::timeout(TIMEOUT, run(&d, pk, b.relays, page, &job)).await;
                 // Imported lists point at notes torii never saw.
                 crate::hydrate::hydrate_member_lists(&d.app, pk);
-                job.running.store(false, Ordering::Relaxed);
             });
         }
     }
-    let status = d.imports.lock().unwrap().get(&pk).map(|j| j.status());
+    let status = d.imports.locked().get(&pk).map(|j| j.status());
     json_ok(status.unwrap_or(Progress {
         percent: -1,
         ..Default::default()
@@ -164,22 +180,16 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
     // wraps from where they receive DMs.
     let mut write = app.outbox.write_relays(pk).await;
     write.extend(
-        extra
-            .iter()
-            .filter_map(|u| net::normalize(u))
-            .filter(|u| net::plausible(u))
+        net::relay_targets(&app.own, extra)
+            .into_iter()
             .take(MAX_EXTRA_RELAYS),
     );
     let own = Filter::new().author(pk);
     let dms = Filter::new().kind(Kind::GiftWrap).pubkey(pk);
     let mut targets: Vec<(String, Filter)> = Vec::new();
-    let skip = app.outbox.self_host().to_string();
     let mut add = |urls: Vec<String>, f: &Filter| {
-        for u in urls.into_iter().filter_map(|u| net::normalize(&u)) {
-            if (skip.is_empty() || !u.contains(&skip))
-                && net::plausible(&u)
-                && !targets.iter().any(|(t, tf)| *t == u && tf == f)
-            {
+        for u in net::relay_targets(&app.own, urls) {
+            if !targets.iter().any(|(t, tf)| *t == u && tf == f) {
                 targets.push((u, f.clone()));
             }
         }
@@ -187,7 +197,7 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
     add(write, &own);
     add(app.outbox.dm_relays(pk).await, &dms);
     {
-        let mut j = job.inner.lock().unwrap();
+        let mut j = job.inner.locked();
         j.cursors = vec![job.now; targets.len()];
         j.dones = vec![false; targets.len()];
         if targets.is_empty() {
@@ -221,9 +231,9 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
                     break;
                 }
                 until = oldest.saturating_sub(1);
-                job.inner.lock().unwrap().cursors[i] = until;
+                job.inner.locked().cursors[i] = until;
             }
-            job.inner.lock().unwrap().dones[i] = true;
+            job.inner.locked().dones[i] = true;
         })
         .await;
     eprintln!(

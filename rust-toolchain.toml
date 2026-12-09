@@ -1,0 +1,5 @@
+# The toolchain CI and the release builds use. A new Rust release changes
+# clippy's lints; bump this on purpose, not when stable moves.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

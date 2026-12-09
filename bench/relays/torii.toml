@@ -1,0 +1,87 @@
+listen_addr = "127.0.0.1:4001"
+data_dir = "/data"
+max_query_limit = 500
+map_size_gb = 10
+max_conns_per_ip = -1
+
+[relay_info]
+name = "bench"
+
+[discovery]
+relays = ["wss://127.0.0.9/"]
+
+[ingest]
+negentropy_sync = false
+
+[retention]
+gc_interval_minutes = 600
+global_max_gb = 0
+default_days = 3650
+
+[[members]]
+pubkey = "544465c350680c5bee7a91b9aa8cac9dd117e26959dd46572b492fdd3f2d755e"
+ingest = false
+
+[[members]]
+pubkey = "b6b352ced1dfb98cf492a303b60b755567571194bfa740f4e7c432ab6d26025c"
+ingest = false
+
+[[members]]
+pubkey = "1178da00a3a15f71219943cac5c41580e2ac26ed7c20b70b21713edf8f1b0bdb"
+ingest = false
+
+[[members]]
+pubkey = "bc1640142a629f9088ddf39d58a388f8fea5f9539149d98a36255cf08f1c0dd6"
+ingest = false
+
+[[members]]
+pubkey = "f9b8a71a512c088f2b85fd683b33c3e8a29d8d57e49fe59abfcc565b266413b4"
+ingest = false
+
+[[members]]
+pubkey = "91acd8cdf5cd91f9987b4291977ef965e152291ba85de6315628852083068c39"
+ingest = false
+
+[[members]]
+pubkey = "148767b95c69e6497a40b797c363f64fdec0fa1b9b8a9d67eef57a9eee54db0f"
+ingest = false
+
+[[members]]
+pubkey = "bae86457af97ee83acb5fa15bce730ff19340d322ad83c39fa7b8e0f41d0e0ec"
+ingest = false
+
+[[members]]
+pubkey = "8aedd9eecc89b58598187249564c70b3b22554a2575af515dbf9276d4a5e78f3"
+ingest = false
+
+[[members]]
+pubkey = "b946d3a9a01a019e4f348bee1c4737cec1cac4c0f279676c061d462b213c80b9"
+ingest = false
+
+[[members]]
+pubkey = "11d7bf16d2d3b11dbd3d1fc45040b911801007676361536663a988687f83c45f"
+ingest = false
+
+[[members]]
+pubkey = "2a9cb08190a968247eec8db7a8f39a0fd4d0baace3abb0c6f934ccf1e13e3024"
+ingest = false
+
+[[members]]
+pubkey = "dfdaea69c3f0dcf8965322d2c45f3d78d41ac0eb0b65d7f52ff1862546ef4dc5"
+ingest = false
+
+[[members]]
+pubkey = "e1ef57fb9a2f07461774385c45045257c645670bea875e8e2308197974045ded"
+ingest = false
+
+[[members]]
+pubkey = "3c3ff17a2b7c3881fe60565284092ae87e51ef4c5607f4181ae12124325a27ca"
+ingest = false
+
+[[members]]
+pubkey = "e04a26c44122f315d7bf3d01a8ac5813a1ecdfa82b251c780a85ae53260c91dc"
+ingest = false
+
+[[members]]
+pubkey = "3f2c5d6c42746d89959b54254988116bcfbe7810e6fb1352614f7f4e3130b127"
+ingest = false

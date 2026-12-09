@@ -77,6 +77,29 @@ async fn deleted_events_stay_deleted() {
     assert!(got.is_empty(), "the deleted note came back");
 }
 
+/// NIP-09 by address works for replaceable kinds too, whose address has no
+/// d tag: the stored version goes, and an older copy can't come back.
+#[tokio::test]
+async fn a_replaceable_event_can_be_deleted_by_address() {
+    let (t, a) = one_member().await;
+    let mut c = t.authed(&a).await;
+    let older = event_at(&a, 10002, "", &[&["r", "wss://one.example"]], now() - 100);
+    let list = event_at(&a, 10002, "", &[&["r", "wss://two.example"]], now() - 10);
+    c.publish_ok(&list).await;
+    let coord = format!("10002:{}:", pk(&a));
+    c.publish_ok(&event(&a, 5, "", &[&["a", &coord]])).await;
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [10002]})).await;
+    assert!(got.is_empty(), "the deleted relay list is still served");
+    let _ = c.publish(&older).await.unwrap();
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [10002]})).await;
+    assert!(got.is_empty(), "an older relay list came back after the deletion");
+    // A newer version, signed after the deletion, is a fresh start.
+    let fresh = event_at(&a, 10002, "", &[&["r", "wss://three.example"]], now() + 1);
+    c.publish_ok(&fresh).await;
+    let got = c.query(json!({"authors": [pk(&a)], "kinds": [10002]})).await;
+    assert!(has_id(&got, &fresh.id.to_hex()), "a list newer than the deletion was refused");
+}
+
 #[tokio::test]
 async fn nobody_else_can_delete_an_event() {
     let a = Keys::generate();
@@ -187,7 +210,9 @@ async fn query_limit_and_order() {
     assert_eq!(ids, want, "limit 3 should return the 3 newest, newest first");
 
     let got = c.query(json!({"authors": [pk(&a)], "limit": 100})).await;
-    assert!(got.len() <= 5, "max_query_limit 5 was exceeded: {}", got.len());
+    let ids: Vec<&str> = got.iter().map(id_of).collect();
+    let want: Vec<String> = notes.iter().rev().take(5).map(|n| n.id.to_hex()).collect();
+    assert_eq!(ids, want, "limit 100 under max_query_limit 5 should return the 5 newest");
 
     let got = c.query(json!({"authors": [pk(&a)], "since": base + 30, "until": base + 50})).await;
     assert_eq!(got.len(), 3, "since/until should bound inclusively");
@@ -214,4 +239,26 @@ async fn an_oversized_message_closes_the_connection() {
     // Ordinary traffic still works.
     let mut c = t.authed(&a).await;
     c.publish_ok(&event(&a, 1, "small enough", &[])).await;
+}
+
+/// NIP-01: a REQ with an id already in use replaces that subscription, even
+/// when the new one has nothing live (a by-id lookup).
+#[tokio::test]
+async fn a_reused_subscription_id_replaces_the_old_filters() {
+    let (t, a) = one_member().await;
+    let mut c = t.authed(&a).await;
+    c.send(json!(["REQ", "s1", {"kinds": [1]}])).await.unwrap();
+    c.wait_for(Duration::from_secs(5), |v| v[0] == "EOSE" && v[1] == "s1").await.unwrap();
+    let held = event(&a, 1, "held", &[]);
+    c.publish_ok(&held).await;
+    assert!(c.live_has("s1", &held.id.to_hex(), Duration::from_secs(5)).await, "the first REQ wasn't live");
+
+    c.send(json!(["REQ", "s1", {"ids": [held.id.to_hex()]}])).await.unwrap();
+    c.wait_for(Duration::from_secs(5), |v| v[0] == "EOSE" && v[1] == "s1").await.unwrap();
+    let later = event(&a, 1, "later", &[]);
+    c.publish_ok(&later).await;
+    assert!(
+        !c.live_has("s1", &later.id.to_hex(), Duration::from_secs(1)).await,
+        "the replaced subscription's kind-1 filter still delivered"
+    );
 }

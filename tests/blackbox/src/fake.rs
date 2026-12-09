@@ -31,10 +31,14 @@ struct State {
     reqs: Vec<Value>,
     /// Websocket connections accepted.
     connections: usize,
+    /// Websocket connections open now.
+    open: usize,
     /// Whether NEG-OPEN is answered (NIP-77) or refused.
     negentropy: bool,
     /// NEG-OPEN requests received.
     neg_opens: usize,
+    /// Send stored matches but never EOSE, like a relay that hangs.
+    no_eose: bool,
 }
 
 pub struct FakeRelay {
@@ -52,16 +56,22 @@ impl Drop for FakeRelay {
 
 impl FakeRelay {
     pub async fn start() -> Self {
-        Self::start_with(false).await
+        Self::start_with(false, "127.0.0.2").await
     }
 
     /// A relay that speaks NIP-77 negentropy.
     pub async fn start_negentropy() -> Self {
-        Self::start_with(true).await
+        Self::start_with(true, "127.0.0.2").await
     }
 
-    async fn start_with(negentropy: bool) -> Self {
-        let listener = TcpListener::bind("127.0.0.2:0").await.expect("bind 127.0.0.2");
+    /// A relay on another loopback address, for telling hosts apart (say, one
+    /// that torii is told is its own).
+    pub async fn start_at(ip: &str) -> Self {
+        Self::start_with(false, ip).await
+    }
+
+    async fn start_with(negentropy: bool, ip: &str) -> Self {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap_or_else(|e| panic!("bind {ip}: {e}"));
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State { negentropy, ..State::default() }));
         let (live, _) = broadcast::channel(1024);
@@ -74,8 +84,13 @@ impl FakeRelay {
                     let live = live.clone();
                     tokio::spawn(async move {
                         if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
-                            state.lock().unwrap().connections += 1;
-                            serve(ws, state, live).await;
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.connections += 1;
+                                s.open += 1;
+                            }
+                            serve(ws, state.clone(), live).await;
+                            state.lock().unwrap().open -= 1;
                         }
                     });
                 }
@@ -114,9 +129,20 @@ impl FakeRelay {
         self.state.lock().unwrap().connections
     }
 
+    /// How many websocket connections are open now.
+    pub fn open_connections(&self) -> usize {
+        self.state.lock().unwrap().open
+    }
+
     /// How many negentropy syncs torii has opened here.
     pub fn neg_opens(&self) -> usize {
         self.state.lock().unwrap().neg_opens
+    }
+
+    /// Stop (or resume) sending EOSE: matches still arrive, but the relay
+    /// never says it's done, so a client waits out its timeout.
+    pub fn withhold_eose(&self, on: bool) {
+        self.state.lock().unwrap().no_eose = on;
     }
 
     pub fn reqs(&self) -> Vec<Value> {
@@ -160,10 +186,10 @@ where
                     Some("REQ") => {
                         let sub = v[1].as_str().unwrap_or("").to_string();
                         let filters: Vec<Value> = v.as_array().map(|a| a[2..].to_vec()).unwrap_or_default();
-                        let st = {
+                        let (st, no_eose) = {
                             let mut st = state.lock().unwrap();
                             st.reqs.extend(filters.iter().cloned());
-                            st.events.clone()
+                            (st.events.clone(), st.no_eose)
                         };
                         for f in &filters {
                             let mut hits: Vec<&Value> = st.iter().filter(|e| matches(f, e)).collect();
@@ -175,7 +201,9 @@ where
                                 out.push(json!(["EVENT", sub, e]));
                             }
                         }
-                        out.push(json!(["EOSE", sub]));
+                        if !no_eose {
+                            out.push(json!(["EOSE", sub]));
+                        }
                         subs.insert(sub, filters);
                     }
                     Some("CLOSE") => {
@@ -230,11 +258,10 @@ where
             ev = feed.recv() => {
                 let Ok(ev) = ev else { continue };
                 for (sub, filters) in &subs {
-                    if filters.iter().any(|f| matches(f, &ev)) {
-                        if tx.send(Message::text(json!(["EVENT", sub, ev]).to_string())).await.is_err() {
+                    if filters.iter().any(|f| matches(f, &ev))
+                        && tx.send(Message::text(json!(["EVENT", sub, ev]).to_string())).await.is_err() {
                             return;
                         }
-                    }
                 }
             }
         }

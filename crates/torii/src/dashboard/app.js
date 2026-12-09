@@ -2,6 +2,11 @@
 // /assets/signer.js (the NIP-46 client).
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
+// Writes go as JSON: torii refuses any other body (see same_origin_writes).
+const JSONH={'content-type':'application/json'};
+// The server's reason for a failed request: errors are plain text (or JSON
+// with an error field), never to be parsed as the success shape.
+async function errText(r){ const t=await r.text().catch(()=>''); try{ const j=JSON.parse(t); if(j&&j.error) return j.error; }catch(e){} return t.trim()||('HTTP '+r.status); }
 const bytes=b=>b<1048576?(b/1024).toFixed(0)+' KiB':b<1073741824?(b/1048576).toFixed(1)+' MiB':(b/1073741824).toFixed(2)+' GiB';
 const host=u=>(u||'').replace(/^wss?:\/\//,'');
 // center-truncate long strings (e.g. onion URLs): keep the head and the tail
@@ -23,6 +28,8 @@ async function tick(){
   $('tor-sep').hidden = !d.tor; $('tor-foot').hidden = !d.tor; // footer reflects real Tor state
   renderOverview(d);
   renderUpgrade(d.upgrade);
+  const cw=d.configWarnings||[]; $('cfgwarn').hidden=!cw.length;
+  $('cfgwarn-text').innerHTML=cw.map(esc).join('<br>');
   // Operational widgets (fleet, kinds, sparkline) are the owner's Sources tab;
   // a scoped member payload carries none of that data, so skip them.
   if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
@@ -32,34 +39,51 @@ function renderUpgrade(u){
   $('upgraded').hidden=!u; if(!u) return;
   const mb=Math.max(1,Math.round(u.oldBytes/1048576));
   if(u.done){
-    const skipped=u.expired+u.unreadable;
+    const skipped=u.expired+u.unreadable+(u.failed||0);
     $('upgraded-text').innerHTML='<b>Your events moved over from torii 0.38.</b> '+fmt(u.moved)+' events are in the new store'+(skipped?' ('+fmt(skipped)+' expired or unreadable ones were left behind)':'')+'. The old store ('+mb+' MB, in <code>'+esc(u.oldPath)+'</code>) is no longer used.';
     $('upgraded-delete').hidden=false;
   }else{
-    $('upgraded-text').innerHTML='<b>Your events from torii 0.38 haven\'t moved over yet.</b> The new store '+esc(u.shortOfDisk)+'. Free some space and restart torii to try again.';
+    $('upgraded-text').innerHTML=u.shortOfDisk
+      ? '<b>Your events from torii 0.38 haven\'t moved over yet.</b> The new store '+esc(u.shortOfDisk)+'. Free some space and restart torii to try again.'
+      : '<b>Moving your events from torii 0.38 stopped partway</b> ('+fmt(u.moved)+' moved so far): '+esc(u.lastError||'unknown error')+'. torii carries on without the rest and tries again at the next start.';
     $('upgraded-delete').hidden=true;
   }
 }
 $('upgraded-delete').onclick=async()=>{
   if(!confirm('Delete the old 0.38 event store? Everything in it is already in the new store.')) return;
   const b=$('upgraded-delete'); b.disabled=true;
-  try{ const r=await fetch('/api/control?action=delete-old-store',{method:'POST'}); if(!r.ok){ alert(await r.text()); b.disabled=false; return; } }catch(e){ b.disabled=false; return; }
+  try{ const r=await fetch('/api/control?action=delete-old-store',{method:'POST',headers:JSONH}); if(!r.ok){ alert(await r.text()); b.disabled=false; return; } }catch(e){ b.disabled=false; return; }
   $('upgraded').hidden=true;
 };
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
 // A header dropdown: toggle on button click, close on any outside click.
+// A menu button: opening moves focus to the first item, arrow keys move
+// between items, and Escape closes it and returns focus to the button.
 function makeDropdown(btnId,menuId){
   const menu=$(menuId),btn=$(btnId);
-  const toggle=force=>{ const open=force===undefined?menu.hidden:force; menu.hidden=!open; btn.setAttribute('aria-expanded',open); };
+  const items=()=>[...menu.querySelectorAll('[role=menuitem]')].filter(b=>!b.hidden);
+  const toggle=(force,focusBtn)=>{
+    const open=force===undefined?menu.hidden:force;
+    menu.hidden=!open; btn.setAttribute('aria-expanded',open);
+    if(open){ const f=items()[0]; if(f) f.focus(); }
+    else if(focusBtn) btn.focus();
+  };
   btn.onclick=e=>{ e.stopPropagation(); toggle(); };
   document.addEventListener('click',()=>{ if(!menu.hidden) toggle(false); });
+  menu.addEventListener('keydown',e=>{
+    const its=items(), i=its.indexOf(document.activeElement);
+    if(e.key==='Escape'){ e.preventDefault(); toggle(false,true); }
+    else if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); const n=its.length; if(n) its[(i+(e.key==='ArrowDown'?1:n-1))%n].focus(); }
+    else if(e.key==='Tab') toggle(false);
+  });
   return toggle;
 }
-// top-level tabs (Overview / Activity / Settings)
+// top-level tabs (Overview / Notifications / Archive / Sources / WoT), plus
+// the Settings and Data panes the account menu opens
 function showTop(name){
   document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
-  document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
+  document.querySelectorAll('.toptab').forEach(t=>{ const on=t.dataset.top===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',on); });
   if(name==='settings') showTab('relays');
   if(name==='inbox') loadInbox();
   if(name==='outbox') loadOutbox();
@@ -69,7 +93,7 @@ document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.
 $('emptycta').onclick=()=>showTop('settings');
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
-document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
+document.querySelectorAll('th[data-sort] .sortbtn').forEach(b=>b.onclick=()=>{ const th=b.closest('th'); const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
 function renderSpark(d){
   // Ingestion is bursty (quiet, then a spike when a generation resolves), so bars
   // read more honestly than a line, and one tall bar looks intentional, not broken.
@@ -88,6 +112,16 @@ function renderSpark(d){
   document.querySelectorAll('.spark').forEach(el=>el.innerHTML=svg);
 }
 // ---- overview pane ----
+// The store's size against its cap. Over 80% of the map it turns red: at the
+// map every save fails, so the owner should raise map_size_gb or the cap.
+function dbCell(d){
+  const tip='Disk space the event store uses. Retention prunes fetched events once the live data passes the size cap ('+bytes(d.capBytes)+'); members\' own events are never pruned. The store can never grow past map_size_gb ('+bytes(d.mapBytes)+').';
+  if(!d.mapBytes) return ['db size',bytes(d.dbBytes),false,tip];
+  const pct=Math.round(100*d.usedBytes/d.mapBytes);
+  const full=pct>=80;
+  const v=bytes(d.dbBytes)+` <small style="color:${full?'var(--shu-ink)':'var(--dim)'};font-weight:${full?600:400}">· ${pct}% of map</small>`;
+  return ['db size',v,false,tip+(full?' It is nearly full: raise map_size_gb, or lower the cap so retention prunes sooner.':'')];
+}
 function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
   const neg=d.negChecked?`${d.negCapable}<small>/${d.negChecked}</small>`:'-';
@@ -96,15 +130,48 @@ function renderOverview(d){
   const cells = d.scoped
     ? [['following',fmt(d.following),true,'The accounts you follow. torii keeps their posts coming in for you.'],['your notes',fmt(d.notes),false,'Events you wrote that torii keeps. Your own events are never pruned.'],['your inbox',inboxVal,false,'Replies, mentions, reactions and zaps addressed to you.'+(filtered>0?' The web-of-trust filter is holding back '+filtered+' more from outside your circle.':'')]]
     : [['events stored',fmt(d.stored),true,"Every event torii holds: members' feeds and inboxes, their own archives, and DMs."],['authors',fmt(d.authors),false,'How many different people have events stored here, mostly the accounts members follow.'],
-       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,"The share of relays torii reads members' follows from that have sent anything since torii connected. Quiet relays often just carry people who rarely post."],
+       ['active relays',d.relays?`${fmt(d.productive)}<small>/${fmt(d.relays)}</small>`:'-',false,"Relays torii reads members' follows from that have sent anything since torii connected, out of all it reads from. Quiet relays often just carry people who rarely post."],
        ['negentropy',neg,false,'Relays that support NIP-77 sync, out of those checked so far. With them, torii can fetch exactly the events it is missing instead of downloading everything again.'],
-       ['db size',bytes(d.dbBytes),false,'Disk space the event store uses.']];
+       dbCell(d)];
+  renderQuick(d);
   $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl"${t?` data-tip="${esc(t)}" tabindex="0"`:''}>${l}</div></div>`).join('');
   const rows=[['local','ws://'+location.host]];
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
   const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
 }
+// Quick toggles: what torii is doing right now, each linking to its section
+// in Settings. Members see the states; only the owner may change them, and
+// a change applies live, as a settings save does.
+const QUICK=[
+  ['tor','Route over Tor','aggregator',d=>d.tor,'Connect to other relays only through Tor.'],
+  ['wot','Web-of-trust inbox','advanced',d=>d.wotInbox,"Hold back inbox events from outside each member's web of trust."],
+  ['pause','Pause fetching','advanced',d=>!!d.paused,"Stop fetching from other relays. Members' own events, the outbox and clients carry on."],
+];
+let quickNote='',quickBusy=false;
+function renderQuick(d){
+  const owner=!d.scoped;
+  $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,tip])=>{ const v=!!on(d);
+    return `<div class="qt"><span class="tgl${v?' on':''}" role="switch" tabindex="${owner?0:-1}" aria-checked="${v}"${owner?'':' aria-disabled="true"'} aria-label="${esc(label)}" data-quick="${k}" title="${esc(tip)}"></span><span class="ql">${esc(label)}</span>${owner?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:''}</div>`; }).join('')
+    +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
+}
+async function flipQuick(t){
+  if(quickBusy) return;
+  quickBusy=true; const key=t.dataset.quick, on=!t.classList.contains('on');
+  flip(t);
+  try{
+    const r=await fetch('/api/quick',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key,on})});
+    quickNote=r.ok?((await r.json()).note||''):'Error: '+await errText(r);
+    if(r.ok&&key==='wot') applyWotVisibility(on);
+  }catch(e){ quickNote='Error saving'; }
+  quickNote=quickNote==='applied live'?'':quickNote;
+  quickBusy=false; await tick();
+}
+$('qtoggles').addEventListener('click',e=>{
+  const t=e.target.closest('.tgl[data-quick]');
+  if(t){ if(t.getAttribute('aria-disabled')!=='true') flipQuick(t); return; }
+  const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab);
+});
 async function fetchNip11(){
   let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
   const lim=n.limitation||{};
@@ -124,16 +191,17 @@ async function fetchNip11(){
 function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);
   live.sort((a,b)=>{ if(sortKey==='url')return sortDir*host(a.url).localeCompare(host(b.url)); return sortDir*((a[sortKey]||0)-(b[sortKey]||0)); });
-  document.querySelectorAll('th[data-sort]').forEach(th=>{ const ar=th.querySelector('.ar'); if(ar)ar.remove(); if(th.dataset.sort===sortKey)th.insertAdjacentHTML('beforeend',`<span class="ar">${sortDir<0?'▼':'▲'}</span>`); });
+  document.querySelectorAll('th[data-sort]').forEach(th=>{ const b=th.querySelector('.sortbtn'), ar=b.querySelector('.ar'); if(ar)ar.remove(); const on=th.dataset.sort===sortKey; th.setAttribute('aria-sort',on?(sortDir<0?'descending':'ascending'):'none'); if(on)b.insertAdjacentHTML('beforeend',`<span class="ar" aria-hidden="true">${sortDir<0?'▼':'▲'}</span>`); });
   $('relaycount').textContent=d.dead?`${fmt(d.dead)} dead relays hidden`:'';
   const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'-';
   $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
-const KNAME={0:'profiles',1:'notes',3:'follows',4:'legacy DMs',6:'reposts',7:'reactions',16:'reposts',20:'pictures',21:'videos',22:'videos',34235:'videos',34236:'videos',1063:'files',1111:'comments',1337:'code',1984:'reports',9802:'highlights',9735:'zaps',1059:'DMs',10000:'mute list',10001:'pinned notes',10002:'relay lists',10003:'bookmarks',10004:'communities',10005:'public chats',10006:'blocked relays',10007:'search relays',10015:'interests',10030:'emojis',10050:'DM relays',30000:'follow sets',30002:'relay sets',30003:'bookmark sets',30015:'interest sets',30023:'articles',30030:'emoji sets',30402:'classifieds',30818:'wiki',1617:'git repo',1621:'git repo',1630:'git repo',1631:'git repo',1632:'git repo',1633:'git repo',30617:'git repo',30618:'git repo',31922:'calendar',31923:'calendar',31924:'calendar',31925:'calendar'};
-// Grouped ingest toggles for multi-kind families (NIP-34 git, NIP-52 calendar):
-// one toggle enables/disables the whole set, so the settings list stays readable.
-const KGROUPS=[{label:'git repo',kinds:[1617,1621,1630,1631,1632,1633,30617,30618]},{label:'calendar',kinds:[31922,31923,31924,31925]}];
+// Kind names and the kinds toggled together (git, calendar and the like),
+// from torii's own lists (kinds.rs), embedded in the page.
+const KINFO=JSON.parse($('kinds').textContent);
+const KNAME=KINFO.names;
+const KGROUPS=KINFO.groups;
 function renderKinds(d){
   const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
   $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;
@@ -226,7 +294,7 @@ async function syncPrivateLists(){
   if(failed>0){ console.warn('torii: '+failed+' private list(s) could not be decrypted; skipping private-list sync'); return; }
   try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
 }
-// Show/hide the WoT surfaces (Trust tab + the Notifications filter toggle) to match
+// Show/hide the WoT surfaces (WoT tab + the Notifications filter toggle) to match
 // whether the filter is on, so enabling it in Settings reveals them without a reload.
 function applyWotVisibility(on){
   $('toptab-trust').hidden=!on;
@@ -299,7 +367,7 @@ async function n46Done(S){
 async function n46Scan(){
   n46Stop(); n46Msg('');
   $('n46pastepane').hidden=true; $('n46scanpane').hidden=false;
-  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], ...n46Meta(), onAuthUrl:n46Auth}); }catch(e){ n46Msg(e.message); return; }
+  let c; try{ c=toriiNip46.nostrConnect({relays:[$('n46relay').value], ...n46Meta(), onAuthUrl:n46Auth, remember:$('n46remember').checked}); }catch(e){ n46Msg(e.message); return; }
   n46conn=c;
   $('n46link').href=c.uri; $('n46qrlink').href=c.uri; $('n46qr').removeAttribute('src');
   try{ const svg=await (await fetch('/api/qr',{method:'POST',body:c.uri})).text(); $('n46qr').src='data:image/svg+xml;base64,'+btoa(svg); }catch(e){}
@@ -313,7 +381,7 @@ async function n46Connect(){
   n46Stop();
   const uri=$('n46uri').value.trim(); if(!uri) return;
   $('n46go').disabled=true; n46Msg('Connecting to your signer. Approve it there if it asks…');
-  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth,meta:n46Meta()})); }
+  try{ await n46Done(await toriiNip46.fromBunker(uri,{onAuthUrl:n46Auth,meta:n46Meta(),remember:$('n46remember').checked})); }
   catch(e){ n46Msg(e.message||'Could not connect to the signer.'); }
   $('n46go').disabled=false;
 }
@@ -336,7 +404,7 @@ async function signOut(){
   n46Stop();
   // Let a remote signer end its side of the session too (it waits at most a few seconds).
   const S=window.toriiSigner; if(S&&S.logout){ try{ await S.logout(); }catch(e){} }
-  n46Drop(); try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+  n46Drop(); try{ await fetch('/api/logout',{method:'POST',headers:JSONH}); }catch(e){} location.reload(); }
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
 $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
@@ -352,10 +420,15 @@ $('imp_btn').onclick=async function(){
   if(!f){ $('imp_note').textContent='choose a file first'; return; }
   this.disabled=true; $('imp_note').textContent='importing…';
   try{
-    const r=await fetch('/api/import/file',{method:'POST',body:f});
-    const j=await r.json();
-    if(r.ok){ $('imp_note').textContent='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped'; evFetch('outbox',false); }
-    else $('imp_note').textContent='import failed';
+    const r=await fetch('/api/import/file',{method:'POST',headers:{'content-type':'application/x-ndjson'},body:f});
+    if(r.ok){
+      const j=await r.json();
+      let t='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped';
+      if(j.failed) t+=' · '+fmt(j.failed)+' failed ('+j.error+')';
+      if(j.truncated) t+=' · stopped at the import limit; import the rest separately';
+      $('imp_note').textContent=t; evFetch('outbox',false);
+    }
+    else $('imp_note').textContent='import failed: '+await errText(r);
   }catch(e){ $('imp_note').textContent='import failed'; }
   this.disabled=false;
 };
@@ -366,15 +439,15 @@ boot();
 // controls
 document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',async()=>{
   const act=b.dataset.act,old=b.innerHTML;b.disabled=true;
-  try{ await fetch('/api/control?action='+act,{method:'POST'}); b.innerHTML='<span class="g">✓</span> started'; }
+  try{ const r=await fetch('/api/control?action='+act,{method:'POST',headers:JSONH}); if(r.ok) b.innerHTML='<span class="g">✓</span> started'; else { b.innerHTML='failed'; b.title=await errText(r); } }
   catch(e){ b.innerHTML='error'; }
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));
 
-// settings sub-tabs (Relays / Outbox / Aggregator / Network)
+// settings sub-tabs (Relays / Aggregator / Retention / Network / Advanced)
 const TABLOADERS={};
 function showTab(name){
-  document.querySelectorAll('.settab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
+  document.querySelectorAll('.settab').forEach(t=>{ const on=t.dataset.tab===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',on); });
   document.querySelectorAll('.setpane').forEach(p=>p.hidden=p.dataset.pane!==name);
   (TABLOADERS[name]||(()=>{}))();
 }
@@ -387,7 +460,8 @@ TABLOADERS.aggregator=async function(){
   $('members').innerHTML=(c.members||[]).map(memRow).join('');
   const on=new Set(c.kinds||[]);
   const grouped=new Set(KGROUPS.flatMap(g=>g.kinds)); // shown as one group toggle, never individually
-  const all=[...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i).filter(k=>!grouped.has(k));
+  // Every default kind keeps its toggle when switched off.
+  const all=[...(c.defaultKinds||[]),...(c.kinds||[]),7,9735].filter((v,i,a)=>a.indexOf(v)===i).filter(k=>!grouped.has(k));
   $('kindtoggles').innerHTML=all.map(k=>`<span class="kt${on.has(k)?' on':''}" data-k="${k}" role="checkbox" tabindex="0" aria-checked="${on.has(k)?'true':'false'}" title="kind ${k}">${KNAME[k]||('kind '+k)}</span>`).join('')
     +KGROUPS.map(g=>{const en=g.kinds.every(k=>on.has(k));return `<span class="kt${en?' on':''}" data-kinds="${g.kinds.join(',')}" role="checkbox" tabindex="0" aria-checked="${en}" title="${g.label}: kinds ${g.kinds.join(', ')}">${g.label}</span>`;}).join('');
   const rt=c.retention||{};
@@ -404,6 +478,7 @@ TABLOADERS.aggregator=async function(){
   $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
   $('adv_thread').classList.toggle('on',a.threadCompletion);$('adv_thread').setAttribute('aria-checked',!!a.threadCompletion);
   $('adv_comments').classList.toggle('on',a.commentBackfill);$('adv_comments').setAttribute('aria-checked',!!a.commentBackfill);
+  $('adv_pause').classList.toggle('on',a.paused);$('adv_pause').setAttribute('aria-checked',!!a.paused);
   $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
   $('savenote2').textContent='';
@@ -420,6 +495,7 @@ $('adv_dead').onclick=()=>flip($('adv_dead'));
 $('adv_wot').onclick=()=>flip($('adv_wot'));
 $('adv_thread').onclick=()=>flip($('adv_thread'));
 $('adv_comments').onclick=()=>flip($('adv_comments'));
+$('adv_pause').onclick=()=>flip($('adv_pause'));
 
 // ---- relays tab (NIP-65 editor) ----
 function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox: torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox: people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
@@ -432,7 +508,9 @@ TABLOADERS.relays=async function(){
   $('dmrelaylist').innerHTML=(dm&&dm.length)?dm.map(u=>dmRelayRow(u)).join(''):'<p class="hint">No DM relays yet, add one to receive NIP-17 DMs.</p>';
   $('dmrelaynote').textContent='';
 };
-function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^wss?:\/\//.test(u))u='wss://'+u; return u.replace(/\/+$/,''); }
+// As net::normalize does: wss:// when no scheme is given, ws or wss only,
+// lowercase host, no trailing slash. '' for anything else.
+function normRelay(u){ u=(u||'').trim(); if(!u)return''; if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(u))u='wss://'+u; try{ const x=new URL(u); if(x.protocol!=='ws:'&&x.protocol!=='wss:'||!x.hostname)return''; return x.href.replace(/\/+$/,''); }catch(e){ return ''; } }
 $('addrelaybtn').onclick=()=>{
   const u=normRelay($('addrelay').value); if(!u)return;
   if([...document.querySelectorAll('#relaylist .relayrow')].some(r=>r.dataset.url===u)){ $('addrelay').value=''; return; }
@@ -475,10 +553,9 @@ $('dmrelaysave').onclick=async()=>{
   }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
 };
 
-// ---- outbox tab ----
+// ---- Notifications and Archive (the inbox and outbox lists) ----
 const kindName=k=>KNAME[k]||('kind '+k); // single source of truth (see KNAME)
 const agoShort=sec=>{ const d=Math.floor(Date.now()/1000)-sec; return d<60?d+'s':d<3600?Math.floor(d/60)+'m':d<86400?Math.floor(d/3600)+'h':Math.floor(d/86400)+'d'; };
-// ---- paginated inbox / outbox event lists ----
 const EVLIST={inbox:{items:[],next:0,done:false,loadingAll:false},outbox:{items:[],next:0,done:false,loadingAll:false}};
 async function evFetch(view,more,limit,quiet){
   const st=EVLIST[view];
@@ -552,7 +629,7 @@ function evRender(view){
 }
 function loadInbox(){ evFetch('inbox',false); }
 function loadOutbox(){ evFetch('outbox',false); }
-// ---- trust tab: web-of-trust filter review + allow/block overrides ----
+// ---- WoT tab: web-of-trust filter review + allow/block overrides ----
 function trustShort(pk){ return pk.slice(0,10)+'…'+pk.slice(-6); }
 // A deterministic identity chip (color + initials) — no avatar fetch, so a list of
 // many accounts stays cheap. Name from the store when we have it, else a short key.
@@ -659,10 +736,12 @@ async function pollImport(){
 }
 async function startRelayImport(sinceId,relaysId,btn){
   const d=$(sinceId).value;
-  const since=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
+  const t=d?Math.floor(new Date(d+'T00:00:00').getTime()/1000):0;
+  const since=Number.isFinite(t)&&t>0?t:0;
   const relays=($(relaysId).value||'').split(/[\s,]+/).map(s=>s.trim()).filter(Boolean);
   IMP.active=true; btn.disabled=true;
-  try{ await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); }catch(e){}
+  btn.title='';
+  try{ const r=await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({since,relays})}); if(!r.ok) btn.title='import failed: '+await errText(r); }catch(e){ btn.title='import failed: '+e.message; }
   btn.disabled=false; pollImport();
 }
 { const b=$('import-btn'); if(b) b.onclick=()=>startRelayImport('import-since','import-relays',b); }
@@ -725,14 +804,16 @@ async function saveSettings(){
       backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
       reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
       negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on'),
-      threadCompletion:$('adv_thread').classList.contains('on'),commentBackfill:$('adv_comments').classList.contains('on')
+      threadCompletion:$('adv_thread').classList.contains('on'),commentBackfill:$('adv_comments').classList.contains('on'),
+      paused:$('adv_pause').classList.contains('on')
     }
   };
   const notes=[$('savenote'),$('savenote2'),$('retnote')];
   const say=(txt,ok)=>notes.forEach(n=>{ if(n){ n.textContent=txt; n.style.color=ok?'var(--jade)':'var(--shu-ink)'; } });
   try{ const r=await fetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    const j=await r.json(); say(r.ok?('✓ '+(j.note||'saved')):('Error: '+(j.error||r.status)), r.ok);
-    if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the Trust tab live
+    if(!r.ok){ say('Error: '+await errText(r), false); return; }
+    const j=await r.json(); say('✓ '+(j.note||'saved'), true);
+    if(r.ok) applyWotVisibility($('adv_wot').classList.contains('on')); // reveal/hide the WoT tab live
   }catch(e){ say('Error saving', false); }
 }
 $('save').onclick=saveSettings;

@@ -5,7 +5,10 @@ SocksPort 0.0.0.0:9050
 # Read the address after first start with:
 #   docker compose exec tor cat /var/lib/tor/torii/hostname
 HiddenServiceDir /var/lib/tor/torii
-HiddenServicePort 80 torii:3334
+# torii's onion port: Tor names each visitor's circuit in a PROXY header, so
+# torii can count onion visitors apart (TORII_ONION_LISTEN in docker-compose.yml).
+HiddenServicePort 80 torii:3335
+HiddenServiceExportCircuitID haproxy
 
 # Keep logs quiet; we only need notices.
 Log notice stdout

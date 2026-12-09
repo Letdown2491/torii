@@ -2,13 +2,13 @@
 //! subscription open.
 //!
 //! Each relay gets one connection, shared by every request to it and kept
-//! open while it's in use, as Go torii's pool does. A relay that refuses a
+//! open while it's in use. A relay that refuses a
 //! connection goes in the penalty box: no dial is tried for 30 s × 1.5 per
 //! failure in a row, up to 10 minutes, so a dead relay in someone's list
 //! isn't redialed for every event.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::net;
+use crate::util::Locked as _;
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(20);
 /// A connection that has been quiet this long is pinged if something is
@@ -30,6 +31,33 @@ const PENALTY_BASE: f64 = 30.0;
 const PENALTY_MAX: f64 = 600.0;
 
 static POOL: LazyLock<Pool> = LazyLock::new(Pool::default);
+
+/// The most relay connections open at once. Relay lists and hints come from
+/// strangers, so without a cap they could have torii hold sockets to
+/// thousands of hosts; past it a dial fails, as an unreachable relay's does,
+/// until one closes. The inbound budget leaves these descriptors free.
+pub const MAX_OUTBOUND: usize = 1024;
+/// Relay connections open now.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one open relay connection while it lives.
+struct Open;
+
+impl Open {
+    fn take() -> Option<Self> {
+        if OPEN.fetch_add(1, Ordering::AcqRel) >= MAX_OUTBOUND {
+            OPEN.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Open)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Default)]
 struct Pool {
@@ -44,18 +72,23 @@ struct Pool {
 #[derive(Clone)]
 struct Conn {
     tx: mpsc::UnboundedSender<Cmd>,
+    /// The Tor proxy it was dialled through, if any. A connection is only
+    /// handed out while routing is still the same.
+    via: Option<String>,
 }
 
 enum Cmd {
     Req {
         id: String,
         msg: String,
-        out: mpsc::UnboundedSender<Msg>,
+        out: mpsc::Sender<Msg>,
     },
     /// End a REQ (`CLOSE`) or a negentropy session (`NEG-CLOSE`).
     Close { id: String, verb: &'static str },
     /// A follow-up message on an open subscription.
     Send(String),
+    /// Close the connection: its subscriptions end and redial.
+    Shutdown,
     Publish {
         id: String,
         msg: String,
@@ -76,36 +109,69 @@ enum Msg {
 
 /// The shared connection to `url`, dialing it if there is none.
 async fn conn(url: &str) -> Result<Conn, String> {
-    let key = net::normalize(url).unwrap_or_else(|| url.to_string());
-    let slot = POOL
-        .conns
-        .lock()
-        .unwrap()
-        .entry(key.clone())
-        .or_default()
-        .clone();
+    conn_as(url, None).await
+}
+
+/// [`conn`], under Tor on a connection and circuit of `isolation`'s own.
+/// Without Tor every connection leaves from the same address, so sharing
+/// one costs nothing more and `isolation` is ignored.
+async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
+    let isolation = isolation.filter(|_| net::tor_proxy().is_some());
+    let mut key = net::normalize(url).unwrap_or_else(|| url.to_string());
+    if let Some(iso) = isolation {
+        key = format!("{key}#{iso}");
+    }
+    // A host that won't answer is the same host whatever the path.
+    let host = host_key(url).unwrap_or_else(|| key.clone());
+    let slot = {
+        let mut conns = POOL.conns.locked();
+        if conns.len() >= SWEEP_AT && !conns.contains_key(&key) {
+            sweep(&mut conns);
+        }
+        conns.entry(key.clone()).or_default().clone()
+    };
     let mut slot = slot.lock().await;
+    let via = net::tor_proxy();
     if let Some(c) = slot.as_ref()
         && !c.tx.is_closed()
     {
-        return Ok(c.clone());
+        if c.via == via {
+            return Ok(c.clone());
+        }
+        let _ = c.tx.send(Cmd::Shutdown);
     }
-    if let Some((_, until)) = POOL.penalty.lock().unwrap().get(&key)
+    if let Some((_, until)) = POOL.penalty.locked().get(&host)
         && *until > Instant::now()
     {
         let left = until.duration_since(Instant::now()).as_secs();
         return Err(format!("in penalty box, {left}s remaining"));
     }
-    match net::connect(url).await {
+    let Some(open) = Open::take() else {
+        static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LOGGED.locked();
+        if last.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            *last = Some(Instant::now());
+            eprintln!(
+                "pool: {MAX_OUTBOUND} relay connections open; not dialling more until one closes"
+            );
+        }
+        return Err(format!("{MAX_OUTBOUND} relay connections already open"));
+    };
+    match net::connect(url, isolation).await {
         Ok(ws) => {
-            POOL.penalty.lock().unwrap().remove(&key);
-            let c = run_conn(ws);
+            POOL.penalty.locked().remove(&host);
+            let c = run_conn(ws, via, open);
             *slot = Some(c.clone());
             Ok(c)
         }
         Err(e) => {
-            let mut p = POOL.penalty.lock().unwrap();
-            let entry = p.entry(key).or_insert((0, Instant::now()));
+            let mut p = POOL.penalty.locked();
+            if p.len() >= SWEEP_AT {
+                // A penalty long over has nothing left to say.
+                let stale = Instant::now() - Duration::from_secs_f64(PENALTY_MAX * 2.0);
+                p.retain(|_, (_, until)| *until > stale);
+            }
+            let entry = p.entry(host).or_insert((0, Instant::now()));
             entry.0 += 1;
             let secs = (PENALTY_BASE * 1.5f64.powi(entry.0 as i32)).min(PENALTY_MAX);
             entry.1 = Instant::now() + Duration::from_secs_f64(secs);
@@ -114,35 +180,114 @@ async fn conn(url: &str) -> Result<Conn, String> {
     }
 }
 
+/// Past this many slots (or penalties), unused ones are swept before
+/// another is added, so hint URLs with made-up paths can't grow the pool
+/// without end.
+const SWEEP_AT: usize = 512;
+/// A relay that doesn't take a message within this long is dropped.
+const SEND_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `host:port` of a relay URL.
+fn host_key(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    Some(format!(
+        "{}:{}",
+        u.host_str()?.to_ascii_lowercase(),
+        u.port_or_known_default()?
+    ))
+}
+
+/// Drop slots with no live connection that nobody is dialling.
+fn sweep(conns: &mut HashMap<String, Arc<tokio::sync::Mutex<Option<Conn>>>>) {
+    conns.retain(|_, slot| match slot.try_lock() {
+        Ok(g) => g.as_ref().is_some_and(|c| !c.tx.is_closed()),
+        // Being dialled or used right now.
+        Err(_) => true,
+    });
+}
+
+/// Messages a subscription may have waiting before its connection waits.
+const SUB_BUFFER: usize = 256;
+/// The most events one [`fetch`] keeps.
+const FETCH_MAX: usize = 5_000;
+/// The most ids a negentropy round may say torii lacks before it gives up.
+const NEG_NEED_MAX: usize = 50_000;
+
 /// Run one connection: send what callers ask, and route what the relay says
 /// back to them by subscription id or event id. Ends when the relay hangs up
 /// or nothing has used it for [`IDLE`]; every waiting caller then sees its
 /// channel close.
-fn run_conn(ws: net::Ws) -> Conn {
+/// Forget which relays failed to answer: after a change of route, how they
+/// failed the old way says nothing about the new.
+pub fn forget_penalties() {
+    POOL.penalty.locked().clear();
+}
+
+/// Close every connection that went the old way, now that Tor routing has
+/// changed: the direct ones once Tor is on, and those through the proxy
+/// once it is off or moved. Their subscriptions end, and redial the new way.
+pub async fn close_rerouted() {
+    let slots: Vec<_> = POOL.conns.locked().values().cloned().collect();
+    let mut n = 0;
+    for slot in slots {
+        // Waits for a dial in progress, so it can't slip through.
+        let mut g = slot.lock().await;
+        let proxy = net::tor_proxy();
+        if g.as_ref().is_some_and(|c| c.via != proxy) {
+            if let Some(c) = g.take() {
+                let _ = c.tx.send(Cmd::Shutdown);
+            }
+            n += 1;
+        }
+    }
+    if n > 0 {
+        let how = if net::tor_proxy().is_some() {
+            "through Tor"
+        } else {
+            "directly"
+        };
+        eprintln!("tor: closed {n} relay connections; they reconnect {how}");
+    }
+}
+
+fn run_conn(ws: net::Ws, via: Option<String>, open: Open) -> Conn {
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     tokio::spawn(async move {
+        let _open = open;
         let (mut sink, mut stream) = ws.split();
-        let mut subs: HashMap<String, mpsc::UnboundedSender<Msg>> = HashMap::new();
+        let mut subs: HashMap<String, mpsc::Sender<Msg>> = HashMap::new();
         let mut oks: HashMap<String, Vec<oneshot::Sender<Result<(), String>>>> = HashMap::new();
+        // A ping is out and nothing has come back since.
+        let mut pinged = false;
+        // A relay that stops reading would otherwise wedge this task, and
+        // every subscription on it, for good.
+        macro_rules! send {
+            ($m:expr) => {
+                match tokio::time::timeout(SEND_TIMEOUT, sink.send($m)).await {
+                    Ok(r) => r.map_err(|e| e.to_string()),
+                    Err(_) => Err("send timed out".to_string()),
+                }
+            };
+        }
         loop {
             tokio::select! {
                 cmd = rx.recv() => {
                     let sent = match cmd {
-                        None => break,
+                        None | Some(Cmd::Shutdown) => break,
                         Some(Cmd::Req { id, msg, out }) => {
                             subs.insert(id, out);
-                            sink.send(Message::text(msg)).await
+                            send!(Message::text(msg))
                         }
                         Some(Cmd::Close { id, verb }) => {
                             if subs.remove(&id).is_none() {
                                 continue;
                             }
-                            sink.send(Message::text(json!([verb, id]).to_string())).await
+                            send!(Message::text(json!([verb, id]).to_string()))
                         }
-                        Some(Cmd::Send(msg)) => sink.send(Message::text(msg)).await,
+                        Some(Cmd::Send(msg)) => send!(Message::text(msg)),
                         Some(Cmd::Publish { id, msg, reply }) => {
                             oks.entry(id).or_default().push(reply);
-                            sink.send(Message::text(msg)).await
+                            send!(Message::text(msg))
                         }
                     };
                     if sent.is_err() {
@@ -152,17 +297,34 @@ fn run_conn(ws: net::Ws) -> Conn {
                 next = tokio::time::timeout(IDLE, stream.next()) => {
                     let t = match next {
                         Err(_) => {
+                            // A whole idle period after a ping with no
+                            // answer: the relay is gone.
+                            if pinged {
+                                break;
+                            }
                             subs.retain(|_, out| !out.is_closed());
+                            // Publishes whose callers gave up waiting.
+                            oks.retain(|_, waiting| {
+                                waiting.retain(|r| !r.is_closed());
+                                !waiting.is_empty()
+                            });
                             if subs.is_empty() && oks.is_empty() {
                                 break;
                             }
-                            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            if send!(Message::Ping(Vec::new().into())).is_err() {
                                 break;
                             }
+                            pinged = true;
                             continue;
                         }
-                        Ok(Some(Ok(Message::Text(t)))) => t,
-                        Ok(Some(Ok(_))) => continue,
+                        Ok(Some(Ok(Message::Text(t)))) => {
+                            pinged = false;
+                            t
+                        }
+                        Ok(Some(Ok(_))) => {
+                            pinged = false;
+                            continue;
+                        }
                         Ok(_) => break,
                     };
                     let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
@@ -171,28 +333,30 @@ fn run_conn(ws: net::Ws) -> Conn {
                     let id = v[1].as_str().unwrap_or_default();
                     match v[0].as_str() {
                         Some("EVENT") => {
+                            // Waiting here holds the relay back (TCP does the
+                            // rest) instead of queueing without limit.
                             if let Some(out) = subs.get(id) {
-                                let _ = out.send(Msg::Event(v[2].clone()));
+                                let _ = out.send(Msg::Event(v[2].clone())).await;
                             }
                         }
                         Some("EOSE") => {
                             if let Some(out) = subs.get(id) {
-                                let _ = out.send(Msg::Eose);
+                                let _ = out.send(Msg::Eose).await;
                             }
                         }
                         Some("CLOSED") => {
                             if let Some(out) = subs.remove(id) {
-                                let _ = out.send(Msg::Closed);
+                                let _ = out.send(Msg::Closed).await;
                             }
                         }
                         Some("NEG-MSG") => {
                             if let Some(out) = subs.get(id) {
-                                let _ = out.send(Msg::Neg(v[2].as_str().unwrap_or_default().to_string()));
+                                let _ = out.send(Msg::Neg(v[2].as_str().unwrap_or_default().to_string())).await;
                             }
                         }
                         Some("NEG-ERR") => {
                             if let Some(out) = subs.remove(id) {
-                                let _ = out.send(Msg::NegErr(v[2].as_str().unwrap_or("error").to_string()));
+                                let _ = out.send(Msg::NegErr(v[2].as_str().unwrap_or("error").to_string())).await;
                             }
                         }
                         Some("OK") => {
@@ -212,14 +376,14 @@ fn run_conn(ws: net::Ws) -> Conn {
         }
         let _ = sink.close().await;
     });
-    Conn { tx }
+    Conn { tx, via }
 }
 
 /// An open REQ or negentropy session. Dropping it closes it.
 struct Sub {
     conn: Conn,
     id: String,
-    rx: mpsc::UnboundedReceiver<Msg>,
+    rx: mpsc::Receiver<Msg>,
     close: &'static str,
 }
 
@@ -233,8 +397,11 @@ impl Drop for Sub {
 }
 
 /// Open a REQ for `filter` on the shared connection to `url`.
-async fn open_sub(url: &str, filter: &Filter) -> Result<Sub, String> {
-    open(url, "CLOSE", |id| json!(["REQ", id, filter]).to_string()).await
+async fn open_sub(url: &str, filter: &Filter, isolation: Option<&str>) -> Result<Sub, String> {
+    open_as(url, isolation, "CLOSE", |id| {
+        json!(["REQ", id, filter]).to_string()
+    })
+    .await
 }
 
 /// Open a subscription whose first message `first` builds from its id. A
@@ -244,10 +411,19 @@ async fn open(
     close: &'static str,
     first: impl Fn(&str) -> String,
 ) -> Result<Sub, String> {
+    open_as(url, None, close, first).await
+}
+
+async fn open_as(
+    url: &str,
+    isolation: Option<&str>,
+    close: &'static str,
+    first: impl Fn(&str) -> String,
+) -> Result<Sub, String> {
     for _ in 0..2 {
-        let conn = conn(url).await?;
+        let conn = conn_as(url, isolation).await?;
         let id = format!("torii-{}", POOL.next_sub.fetch_add(1, Ordering::Relaxed));
-        let (out, rx) = mpsc::unbounded_channel();
+        let (out, rx) = mpsc::channel(SUB_BUFFER);
         let msg = first(&id);
         if conn
             .tx
@@ -311,6 +487,9 @@ pub async fn negentropy_need(
                         }
                         None => break,
                     }
+                    if need.len() > NEG_NEED_MAX {
+                        return Err(format!("more than {NEG_NEED_MAX} events to fetch"));
+                    }
                 }
                 Some(Msg::NegErr(e)) => return Err(e),
                 Some(Msg::Event(_)) | Some(Msg::Eose) => {}
@@ -354,7 +533,48 @@ pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
 fn checked(v: Value, filter: &Filter) -> Option<Event> {
     serde_json::from_value::<Event>(v)
         .ok()
-        .filter(|ev| filter.match_event(ev, MatchEventOptions::new()) && ev.verify().is_ok())
+        .filter(|ev| torii_store::matches(filter, ev) && verified(ev))
+}
+
+/// Signatures checked lately, by (id, signature). The same event usually
+/// arrives from several relays within seconds; its id is checked every time
+/// (a cheap hash, so the body is the one that was signed), and the signature,
+/// fifty times dearer, only once.
+static VERIFIED: LazyLock<Mutex<RecentSigs>> = LazyLock::new(|| Mutex::new(RecentSigs::default()));
+const RECENT_SIGS: usize = 1 << 14;
+
+#[derive(Default)]
+struct RecentSigs {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+fn verified(ev: &Event) -> bool {
+    if !ev.verify_id() {
+        return false;
+    }
+    use sha2::{Digest, Sha256};
+    let key: [u8; 32] = Sha256::new()
+        .chain_update(ev.id.as_bytes())
+        .chain_update(ev.sig.as_bytes())
+        .finalize()
+        .into();
+    if VERIFIED.locked().set.contains(&key) {
+        return true;
+    }
+    if !ev.verify_signature() {
+        return false;
+    }
+    let mut r = VERIFIED.locked();
+    if r.set.insert(key) {
+        r.order.push_back(key);
+        if r.order.len() > RECENT_SIGS
+            && let Some(old) = r.order.pop_front()
+        {
+            r.set.remove(&old);
+        }
+    }
+    true
 }
 
 /// Publish to every relay at once. Returns (accepted, failed) URLs.
@@ -378,14 +598,26 @@ pub async fn publish_many(urls: &[String], ev: &Event) -> (Vec<String>, Vec<Stri
 /// Events matching `filter` from one relay, up to its EOSE. Signatures are
 /// checked; bad events are dropped.
 pub async fn fetch(url: &str, filter: &Filter, timeout: Duration) -> Vec<Event> {
-    let mut out = Vec::new();
+    let mut out: Vec<Event> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // A relay may resend events or ignore the limit; neither grows this.
+    let cap = filter.limit.unwrap_or(FETCH_MAX).min(FETCH_MAX);
     let run = async {
-        let Ok(mut sub) = open_sub(url, filter).await else {
+        let Ok(mut sub) = open_sub(url, filter, None).await else {
             return;
         };
         while let Some(m) = sub.rx.recv().await {
             match m {
-                Msg::Event(v) => out.extend(checked(v, filter)),
+                Msg::Event(v) => {
+                    if let Some(ev) = checked(v, filter)
+                        && seen.insert(ev.id)
+                    {
+                        out.push(ev);
+                    }
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
                 Msg::Eose | Msg::Closed | Msg::NegErr(_) => break,
                 Msg::Neg(_) => {}
             }
@@ -424,7 +656,15 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 /// events first, then live ones. Reconnects with back-off, asking only for
 /// what it may have missed. Events must verify and match `filter`; anything
 /// else a relay sends is dropped.
-pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: impl FnMut(Got)) {
+/// `isolation` keeps it on a connection of its own under Tor, as for
+/// [`conn_as`].
+pub async fn subscribe(
+    url: String,
+    mut filter: Filter,
+    gate: DialGate,
+    isolation: Option<String>,
+    mut on: impl FnMut(Got),
+) {
     let mut wait = RETRY_MIN;
     loop {
         let started = Timestamp::now();
@@ -433,7 +673,7 @@ pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: 
             .ok()
             .and_then(Result::ok);
         let mut got_any = false;
-        if let Ok(mut sub) = open_sub(&url, &filter).await {
+        if let Ok(mut sub) = open_sub(&url, &filter, isolation.as_deref()).await {
             let held = tokio::time::Instant::now();
             loop {
                 let next = tokio::time::timeout(DIAL_HOLD, sub.rx.recv()).await;
@@ -469,5 +709,56 @@ pub async fn subscribe(url: String, mut filter: Filter, gate: DialGate, mut on: 
         if filter.since.is_none_or(|s| s < resume) {
             filter.since = Some(resume);
         }
+    }
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn penalties_are_kept_per_host_and_port() {
+        assert_eq!(
+            host_key("wss://Relay.Example/a/b").as_deref(),
+            Some("relay.example:443")
+        );
+        assert_eq!(
+            host_key("wss://relay.example/other").as_deref(),
+            Some("relay.example:443")
+        );
+        assert_eq!(
+            host_key("ws://relay.example:7000").as_deref(),
+            Some("relay.example:7000")
+        );
+    }
+
+    #[tokio::test]
+    async fn sweeping_keeps_live_and_busy_slots_only() {
+        let mut conns: HashMap<String, Arc<tokio::sync::Mutex<Option<Conn>>>> = HashMap::new();
+        let (live_tx, _live_rx) = mpsc::unbounded_channel();
+        let (dead_tx, dead_rx) = mpsc::unbounded_channel::<Cmd>();
+        drop(dead_rx);
+        conns.insert("empty".into(), Arc::default());
+        conns.insert(
+            "dead".into(),
+            Arc::new(tokio::sync::Mutex::new(Some(Conn {
+                tx: dead_tx,
+                via: None,
+            }))),
+        );
+        conns.insert(
+            "live".into(),
+            Arc::new(tokio::sync::Mutex::new(Some(Conn {
+                tx: live_tx,
+                via: None,
+            }))),
+        );
+        let busy: Arc<tokio::sync::Mutex<Option<Conn>>> = Arc::default();
+        conns.insert("busy".into(), busy.clone());
+        let _dialling = busy.lock().await;
+        sweep(&mut conns);
+        let mut left: Vec<&String> = conns.keys().collect();
+        left.sort();
+        assert_eq!(left, ["busy", "live"]);
     }
 }

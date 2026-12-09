@@ -185,7 +185,7 @@ fn answer(sh: &Shared, ev: &Event) -> Option<String> {
                 .custom_created_at(Timestamp::from(t["created_at"].as_u64()?))
                 .finalize(user)
                 .ok()?;
-            Some(serde_json::to_string(&ev).ok()?)
+            serde_json::to_string(&ev).ok()
         })()
         .ok_or_else(|| "bad event".to_string()),
         "nip44_decrypt" => (|| {

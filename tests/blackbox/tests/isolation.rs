@@ -45,9 +45,15 @@ async fn members_do_not_see_each_others_posts() {
     a.publish_ok(&note).await;
 
     let mut b = w.t.authed(&w.b).await;
-    let by_author = b.query(json!({"authors": [pk(&w.a)]})).await;
-    assert!(by_author.is_empty(), "B read A's events by author: {by_author:?}");
+    // B's own note answers the same queries, so an empty answer can't mean
+    // the query itself is broken.
+    let own = event(&w.b, 1, "b's own note", &[]);
+    b.publish_ok(&own).await;
+    let by_author = b.query(json!({"authors": [pk(&w.a), pk(&w.b)]})).await;
+    assert!(has_id(&by_author, &own.id.to_hex()), "B's by-author query found nothing at all");
+    assert!(!has_id(&by_author, &note.id.to_hex()), "B read A's events by author: {by_author:?}");
     let unscoped = b.query(json!({"kinds": [1]})).await;
+    assert!(has_id(&unscoped, &own.id.to_hex()), "B's unscoped query found nothing at all");
     assert!(!has_id(&unscoped, &note.id.to_hex()), "an unscoped REQ leaked A's note to B");
 }
 
@@ -86,6 +92,16 @@ async fn mentions_reach_the_tagged_member_only() {
     let mut b = w.t.authed(&w.b).await;
     let inbox = b.query(json!({"#p": [b_hex], "kinds": [1]})).await;
     assert!(has_id(&inbox, &mention.id.to_hex()), "B can't see a note that mentions B");
+    // A filter naming no tag finds it too: B's view isn't only B's follows.
+    let all = b.query(json!({"kinds": [1]})).await;
+    assert!(has_id(&all, &mention.id.to_hex()), "B's kinds-only view misses a mention of B");
+    assert_eq!(b.count(json!({"kinds": [1]})).await.unwrap(), CountResult::Count(1));
+    let all = b.query(json!({"limit": 10})).await;
+    assert!(has_id(&all, &mention.id.to_hex()), "B's unfiltered view misses a mention of B");
+    // And so does one naming its author, whom B doesn't follow, beside
+    // one B does (B), which torii reads separately.
+    let by = b.query(json!({"authors": [pk(&stranger), pk(&w.b)], "kinds": [1]})).await;
+    assert!(has_id(&by, &mention.id.to_hex()), "B can't find a mention of B by its author");
 
     let a_view = a.query(json!({"kinds": [1]})).await;
     assert!(!has_id(&a_view, &mention.id.to_hex()), "A sees a mention addressed to B");
@@ -99,8 +115,13 @@ async fn contact_lists_that_tag_a_member_stay_private() {
     let mut a = w.t.authed(&w.a).await;
     let a_follows = follow_list(&w.a, &[&w.b]);
     a.publish_ok(&a_follows).await;
+    // A mention of B answers the same query, so it is known to work.
+    let b_hex = pk(&w.b);
+    let mention = event(&w.a, 1, "hi B", &[&["p", &b_hex]]);
+    a.publish_ok(&mention).await;
     let mut b = w.t.authed(&w.b).await;
-    let got = b.query(json!({"#p": [pk(&w.b)]})).await;
+    let got = b.query(json!({"#p": [b_hex]})).await;
+    assert!(has_id(&got, &mention.id.to_hex()), "B's #p query didn't find a mention of B");
     assert!(!has_id(&got, &a_follows.id.to_hex()), "B read A's contact list via its p-tag");
 }
 
@@ -157,10 +178,36 @@ async fn negentropy_is_scoped() {
     let (_, need) = a.negentropy(json!({"authors": [pk(&w.a)]}), &[]).await.unwrap().expect("A's negentropy");
     assert!(need.contains(&note.id.to_hex()), "A's own note missing from A's negentropy: {need:?}");
 
-    // B reconciling the same filter learns nothing.
+    // B reconciling for A and B learns of B's own note only.
     let mut b = w.t.authed(&w.b).await;
-    match b.negentropy(json!({"authors": [pk(&w.a)]}), &[]).await.unwrap() {
-        Ok((_, need)) => assert!(need.is_empty(), "B's negentropy revealed A's ids: {need:?}"),
-        Err(_) => {} // refusing outright is fine too
+    let own = event(&w.b, 1, "b's note", &[]);
+    b.publish_ok(&own).await;
+    let (_, need) = b.negentropy(json!({"authors": [pk(&w.a), pk(&w.b)]}), &[]).await.unwrap().expect("B's negentropy");
+    assert!(need.contains(&own.id.to_hex()), "B's own note missing from B's negentropy: {need:?}");
+    assert!(!need.contains(&note.id.to_hex()), "B's negentropy revealed A's note: {need:?}");
+}
+
+/// A NIP-04 DM (kind 4) is readable by its author and its recipient only:
+/// not by the author's followers, not by id, and the recipient gets it even
+/// without following the author.
+#[tokio::test]
+async fn nip04_dms_are_for_their_sender_and_recipient_alone() {
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&a, &b, &c])).await;
+    let dm = event(&a, 4, "ciphertext?iv=x", &[&["p", &pk(&b)]]);
+    let id = dm.id.to_hex();
+    {
+        let mut ca = t.authed(&c).await;
+        ca.publish_ok(&follow_list(&c, &[&a])).await;
     }
+    t.authed(&a).await.publish_ok(&dm).await;
+
+    let mut sender = t.authed(&a).await;
+    assert!(has_id(&sender.query(json!({"kinds": [4]})).await, &id), "the sender can't read their DM");
+    let mut recipient = t.authed(&b).await;
+    assert!(has_id(&recipient.query(json!({"kinds": [4], "#p": [pk(&b)]})).await, &id), "the recipient can't read it");
+    let mut follower = t.authed(&c).await;
+    assert!(!has_id(&follower.query(json!({"authors": [pk(&a)]})).await, &id), "a follower of the sender sees the DM");
+    assert!(!has_id(&follower.query(json!({"ids": [id]})).await, &id), "the DM passed through by id");
+    assert_eq!(follower.count(json!({"kinds": [4]})).await.unwrap(), CountResult::Count(0));
 }

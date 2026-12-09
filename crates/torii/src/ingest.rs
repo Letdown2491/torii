@@ -32,11 +32,14 @@ use tokio::task::JoinSet;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::{net, pool, scope};
+use crate::util::Locked as _;
+use crate::{kinds, net, pool, scope};
 
-/// Kinds where a p-tag means "addressed to you", collected for the inbox.
-pub const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
-const GIFT_WRAP: u16 = 1059;
+/// The SOCKS username that keeps a member's subscriptions on a Tor circuit
+/// of their own. It only goes to the local proxy.
+fn isolation(member: &PublicKey) -> String {
+    format!("torii-member-{}", &member.to_hex()[..16])
+}
 /// Gift wraps' created_at is randomized up to two days back (NIP-59), so the
 /// live window for them must reach further.
 const DM_LOOKBACK: Duration = Duration::from_secs(72 * 3600);
@@ -105,25 +108,15 @@ impl Ingest {
     }
 
     /// The config as it is on disk now: NIP-86 changes members there.
-    fn conf(&self) -> Config {
-        Config::load(&self.state.config_path).unwrap_or_else(|_| self.state.cfg.clone())
-    }
-
-    fn discovery(&self, cfg: &Config) -> Vec<String> {
-        if cfg.discovery.relays.is_empty() {
-            crate::DEFAULT_DISCOVERY_RELAYS
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            cfg.discovery.relays.clone()
-        }
+    fn conf(&self) -> Arc<Config> {
+        self.state.config()
     }
 
     pub async fn run(self: Arc<Self>) {
         if let Some(proxy) = crate::net::tor_proxy() {
             eprintln!("tor: waiting for a circuit before resolving the follow graph...");
-            if crate::net::wait_for_tor(&proxy, Duration::from_secs(120)).await {
+            let probe = self.conf().discovery_relays();
+            if crate::net::wait_for_tor(&proxy, &probe, Duration::from_secs(120)).await {
                 eprintln!("tor: circuit ready");
             } else {
                 eprintln!("tor: WARNING no circuit after 120s, resolution may be degraded");
@@ -131,24 +124,52 @@ impl Ingest {
         }
         tokio::spawn(sample_reputation(self.state.clone()));
         tokio::spawn(self.clone().reconcile_loop());
-        let authors = self.resolve_authors().await;
-        self.clone().start(authors, false).await;
-        tokio::spawn(self.clone().wot_loop());
+        // Whether subscriptions are running, so a pause stops them once and
+        // a resume restarts them.
+        let (mut first, mut running, mut wot) = (true, false, false);
+        let mut forced = false;
         loop {
+            if self.state.paused() {
+                if running {
+                    self.stop();
+                    running = false;
+                }
+            } else {
+                let authors = self.resolve_authors().await;
+                if first {
+                    self.clone().start(authors, false).await;
+                    (first, running) = (false, true);
+                } else if authors.is_empty() {
+                    eprintln!("ingest: no authors resolved yet (follow lists not found)");
+                } else if forced || !running || *self.current.locked() != authors {
+                    // After a pause, backfill covers what the pause missed,
+                    // and the webs of trust catch up on follow lists.
+                    if !running {
+                        self.state.wake.wot.notify_one();
+                    }
+                    self.clone().start(authors, true).await;
+                    running = true;
+                }
+            }
+            // The webs of trust read the follow lists the first pass
+            // stored, so they start after it (or at once, if paused).
+            if !wot {
+                tokio::spawn(self.clone().wot_loop());
+                wot = true;
+            }
             let every = Duration::from_secs(self.conf().ingest.refresh_minutes * 60);
-            let forced = tokio::select! {
+            forced = tokio::select! {
                 _ = tokio::time::sleep(every) => false,
                 _ = self.state.wake.resolve.notified() => true,
             };
-            let authors = self.resolve_authors().await;
-            if authors.is_empty() {
-                eprintln!("ingest: no authors resolved yet (follow lists not found)");
-                continue;
-            }
-            if forced || *self.current.lock().unwrap() != authors {
-                self.clone().start(authors, true).await;
-            }
         }
+    }
+
+    /// End every subscription and backfill, for a pause.
+    fn stop(&self) {
+        *self.generation.locked() = JoinSet::new();
+        self.current.locked().clear();
+        eprintln!("ingest: paused; not fetching from other relays until it's turned back on");
     }
 
     /// Members' follow lists (from the discovery relays and the store), and
@@ -159,7 +180,9 @@ impl Ingest {
         if members.is_empty() {
             return BTreeSet::new();
         }
-        let disc = self.discovery(&cfg);
+        let disc = cfg.discovery_relays();
+        // The outbox looks up relay and DM-relay lists on the same relays.
+        self.state.outbox.set_discovery(disc.clone());
         let filter = Filter::new()
             .authors(members.clone())
             .kind(Kind::ContactList);
@@ -193,7 +216,7 @@ impl Ingest {
     /// Load members' webs of trust now, then hourly: they change slowly.
     async fn wot_loop(self: Arc<Self>) {
         loop {
-            if self.conf().ingest.wot_inbox != Some(false) {
+            if self.conf().ingest.wot_inbox != Some(false) && !self.state.paused() {
                 self.load_wot().await;
             }
             tokio::select! {
@@ -207,7 +230,7 @@ impl Ingest {
     /// from the store, topped up from the discovery relays.
     async fn load_wot(&self) {
         let cfg = self.conf();
-        let disc = plausible(&self.discovery(&cfg));
+        let disc = plausible(&cfg.discovery_relays());
         let members = cfg.member_keys();
         for m in &members {
             let follows: Vec<PublicKey> =
@@ -225,11 +248,16 @@ impl Ingest {
             // Not the member: they're never filtered, and someone who follows
             // nobody gets an empty set, which hides nothing (as in Go).
             let mut set: HashSet<u64> = HashSet::new();
+            let mut cover = scope::WotCover {
+                follows: follows.len(),
+                found: 0,
+            };
             for f in &follows {
                 set.insert(scope::wot_key(f));
                 if let Some(list) =
                     tokio::task::block_in_place(|| self.state.view.latest(*f, Kind::ContactList))
                 {
+                    cover.found += 1;
                     set.extend(
                         list.tags
                             .public_keys()
@@ -238,11 +266,12 @@ impl Ingest {
                     );
                 }
             }
-            let size = set.len();
-            if !self.state.view.set_wot(*m, set) {
+            if !self.state.view.set_wot(*m, set, cover) {
                 eprintln!(
-                    "wot: kept the previous web of trust for {} (new load had {size})",
-                    &m.to_hex()[..8]
+                    "wot: kept the previous web of trust for {}: this load found follow lists for only {} of {} follows",
+                    &m.to_hex()[..8],
+                    cover.found,
+                    cover.follows
                 );
             }
         }
@@ -257,7 +286,10 @@ impl Ingest {
     fn keep(&self, ev: &Event) -> bool {
         let new = self.keep_quietly(ev);
         if new {
-            let _ = self.state.live.send(Arc::new(ev.clone()));
+            let _ = self
+                .state
+                .live
+                .send(Arc::new(crate::LiveEvent::new(ev.clone())));
         }
         new
     }
@@ -274,7 +306,7 @@ impl Ingest {
     /// Start a new generation for `authors`, replacing the running one.
     async fn start(self: Arc<Self>, authors: BTreeSet<PublicKey>, backfill: bool) {
         let cfg = self.conf();
-        let disc = self.discovery(&cfg);
+        let disc = cfg.discovery_relays();
         let members = cfg.member_keys();
 
         // Relay lists and profiles in a few batched queries, so routing can
@@ -334,25 +366,32 @@ impl Ingest {
                     .authors(chunk.to_vec())
                     .kinds(kinds.clone())
                     .since(since);
-                self.spawn_sub(&mut tasks, url, f, &gate, Source::Feed);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Feed, None);
                 subs += 1;
             }
         }
         // Inbox and DM relays are the members' own, not the source fleet, so
         // they aren't profiled.
+        // One REQ per member, never one naming several: a relay would learn
+        // that they share this relay, and who gets DMs. Under Tor each
+        // member also gets their own connection and circuit.
         for (url, mems) in &inbox {
-            let f = Filter::new()
-                .pubkeys(mems.clone())
-                .kinds(INBOX_KINDS.map(Kind::from))
-                .since(since);
-            self.spawn_sub(&mut tasks, url, f, &gate, Source::Inbox);
+            for m in mems {
+                let f = Filter::new()
+                    .pubkey(*m)
+                    .kinds(kinds::INBOX.map(Kind::from))
+                    .since(since);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Inbox, Some(isolation(m)));
+            }
         }
         for (url, mems) in &dms {
-            let f = Filter::new()
-                .pubkeys(mems.clone())
-                .kind(Kind::from(GIFT_WRAP))
-                .since(dm_since);
-            self.spawn_sub(&mut tasks, url, f, &gate, Source::Dms);
+            for m in mems {
+                let f = Filter::new()
+                    .pubkey(*m)
+                    .kind(Kind::from(kinds::GIFT_WRAP))
+                    .since(dm_since);
+                self.spawn_sub(&mut tasks, url, f, &gate, Source::Dms, Some(isolation(m)));
+            }
         }
         if backfill {
             let this = self.clone();
@@ -367,10 +406,10 @@ impl Ingest {
             dms.len()
         );
         self.state.ingest_stats.set_authors(authors.len());
-        *self.current.lock().unwrap() = authors;
-        *self.routing.lock().unwrap() = feed;
+        *self.current.locked() = authors;
+        *self.routing.locked() = feed;
         // Dropping the old set aborts the old generation's subscriptions.
-        *self.generation.lock().unwrap() = tasks;
+        *self.generation.locked() = tasks;
     }
 
     fn spawn_sub(
@@ -380,6 +419,7 @@ impl Ingest {
         f: Filter,
         gate: &pool::DialGate,
         source: Source,
+        isolation: Option<String>,
     ) {
         let this = self.clone();
         let (url, started) = (url.to_string(), std::time::Instant::now());
@@ -389,6 +429,7 @@ impl Ingest {
             url.clone(),
             f,
             gate.clone(),
+            isolation,
             move |got| match got {
                 pool::Got::Event(ev) => {
                     this.keep(&ev);
@@ -405,9 +446,13 @@ impl Ingest {
                                 state.threads.enqueue(state, ev.pubkey, &ev, true);
                             }
                         }
+                        // Only what a member will see: a stranger the WoT
+                        // filter hides can't make torii fetch on their say.
                         Source::Inbox => {
-                            state.hydrator.enqueue(&ev);
-                            state.threads.enqueue_from(state, &ev, &members);
+                            if tokio::task::block_in_place(|| state.view.seen_by_a_member(&ev)) {
+                                state.hydrator.enqueue(&ev);
+                                state.threads.enqueue_from(state, &ev, &members);
+                            }
                         }
                         Source::Dms => {}
                     }
@@ -499,18 +544,7 @@ impl Ingest {
 
     /// Normalized, deduplicated, dialable, and not torii itself.
     fn usable(&self, urls: Vec<String>) -> Vec<String> {
-        let self_host = self.state.outbox.self_host();
-        let mut out: Vec<String> = Vec::new();
-        for u in urls {
-            if let Some(n) = net::normalize(&u)
-                && !out.contains(&n)
-                && net::plausible(&n)
-                && (self_host.is_empty() || !n.contains(self_host))
-            {
-                out.push(n);
-            }
-        }
-        out
+        net::relay_targets(&self.state.own, urls)
     }
 
     /// Reconcile after a warm-up, then every `reconcile_hours`, or when the
@@ -536,10 +570,14 @@ impl Ingest {
     /// lands older than its kind is kept. Single-flight.
     async fn reconcile_all(self: Arc<Self>) {
         let cfg = self.conf();
-        if !cfg.ingest.negentropy_sync || self.reconciling.swap(true, Ordering::SeqCst) {
+        if !cfg.ingest.negentropy_sync
+            || cfg.ingest.paused
+            || self.reconciling.swap(true, Ordering::SeqCst)
+        {
             return;
         }
-        let routing = self.routing.lock().unwrap().clone();
+        let _reconciling = crate::ClearOnDrop(&self.reconciling);
+        let routing = self.routing.locked().clone();
         let tiers = kind_tiers(&cfg, &cfg.ingest.kinds);
         let now = Timestamp::now().as_secs();
         let (gained, capable, skipped) = (
@@ -594,7 +632,6 @@ impl Ingest {
             routing.len() - skipped,
             gained.load(Ordering::Relaxed)
         );
-        self.reconciling.store(false, Ordering::SeqCst);
     }
 
     /// Reconcile one filter with one relay and fetch what's missing. Returns
@@ -629,7 +666,7 @@ impl Ingest {
             by_depth.entry(days).or_default().push(Kind::from(*k));
         }
         let mut inbox_depth: HashMap<u64, Vec<Kind>> = HashMap::new();
-        for k in INBOX_KINDS {
+        for k in kinds::INBOX {
             let days = cfg
                 .retention_days(k)
                 .unwrap_or_else(|| cfg.max_retention_days());

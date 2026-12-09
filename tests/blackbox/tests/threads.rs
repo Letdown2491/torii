@@ -62,6 +62,19 @@ async fn replies_in_a_members_thread_become_readable_to_them_alone() {
         .await;
     let theirs = torii.authed(&w.b).await.query(thread.clone()).await;
     assert!(!has_id(&theirs, &fid) && !has_id(&theirs, &did), "B can read A's conversation");
+    // A filter naming no thread finds the replies too, for A alone.
+    let feed = json!({"kinds": [1]});
+    let got = ca.query(feed.clone()).await;
+    assert!(has_id(&got, &fid) && has_id(&got, &did), "A's kinds-only view misses the conversation");
+    let theirs = torii.authed(&w.b).await.query(feed).await;
+    assert!(!has_id(&theirs, &fid) && !has_id(&theirs, &did), "B's kinds-only view shows A's conversation");
+    // As does a filter naming the strangers who wrote the replies, beside
+    // A, whom torii reads separately.
+    let by = json!({"authors": [t.public_key().to_hex(), u.public_key().to_hex(), w.a.public_key().to_hex()], "kinds": [1]});
+    let got = ca.query(by.clone()).await;
+    assert!(has_id(&got, &fid) && has_id(&got, &did), "A can't find the replies by their authors");
+    let theirs = torii.authed(&w.b).await.query(by).await;
+    assert!(!has_id(&theirs, &fid) && !has_id(&theirs, &did), "B finds A's conversation by its authors");
 
     // It stays readable after a restart.
     torii.restart().await;
@@ -139,4 +152,54 @@ async fn comments_on_a_members_article_are_fetched_and_kept() {
     .await;
     let got = ca.query(json!({"ids": [oid.clone()]})).await;
     assert!(has_id(&got, &oid), "an old comment on A's article was pruned");
+}
+
+/// A relay that sends its matches but never EOSE makes every fetch wait out
+/// its timeout. What it sent is still granted: before, the job's own timeout
+/// fired first and the member got nothing, for good.
+#[tokio::test]
+async fn a_relay_that_never_finishes_still_yields_the_thread() {
+    let w = world().await;
+    let t = Keys::generate();
+    let note = event(&w.a, 1, "slow relays?", &[]);
+    let answer = reply(&t, &note, None, "very");
+    w.aw.seed(&note);
+    w.ar.seed(&answer);
+    w.ar.withhold_eose(true);
+
+    let cfg = ToriiConfig::members(&[&w.a, &w.b]).discovery(&[&w.disc.url]).thread_completion(true);
+    let torii = Torii::start(cfg).await;
+    let id = answer.id.to_hex();
+    let mut ca = torii.authed(&w.a).await;
+    ca.query_until(
+        json!({"kinds": [1], "#e": [note.id.to_hex()]}),
+        Duration::from_secs(150),
+        "the reply from a relay that never sends EOSE",
+        |got| has_id(got, &id),
+    )
+    .await;
+}
+
+/// A block holds inside a member's threads too: a blocked author's reply in
+/// a conversation the member is in stays hidden, while the rest shows.
+#[tokio::test]
+async fn a_blocked_authors_reply_stays_hidden_in_a_thread() {
+    let w = world().await;
+    let (pest, guest) = (Keys::generate(), Keys::generate());
+    let note = event(&w.a, 1, "thoughts?", &[]);
+    let rude = reply(&pest, &note, None, "rude");
+    let kind = reply(&guest, &note, None, "kind");
+    w.aw.seed(&note);
+    w.ar.seed(&rude);
+    w.ar.seed(&kind);
+
+    let cfg = ToriiConfig::members(&[&w.a, &w.b]).discovery(&[&w.disc.url]).thread_completion(true).wot_inbox(true);
+    let torii = Torii::start(cfg).await;
+    let d = Dash::signed_in(&torii, &w.a).await;
+    assert_eq!(d.post("/api/trust", &json!({"pubkey": pk(&pest), "mode": "block"})).await.status, 204);
+
+    let thread = json!({"kinds": [1], "#e": [note.id.to_hex()]});
+    let mut ca = torii.authed(&w.a).await;
+    let got = ca.query_until(thread, ROUTE, "the guest's reply", |got| has_id(got, &kind.id.to_hex())).await;
+    assert!(!has_id(&got, &rude.id.to_hex()), "a blocked author's reply showed in the thread");
 }

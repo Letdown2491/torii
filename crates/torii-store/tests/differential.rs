@@ -3,13 +3,14 @@
 //! adds: index planning, the cursor merge, ordering, limits, replacement and
 //! deletion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use nostr::prelude::*;
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
-use torii_store::{Cursor, Saved, Store, expired};
+use torii_store::{Cursor, Part, Saved, Store, expired};
 
 const KINDS: [u16; 10] = [0, 1, 3, 5, 6, 7, 1059, 1111, 10002, 30023];
 const BASE: u64 = 1_700_000_000;
@@ -32,6 +33,46 @@ impl Model {
                 .unwrap_or("")
                 .to_string()
         };
+        let values = |e: &Event, letter: &str| -> Vec<String> {
+            e.tags
+                .iter()
+                .filter(|t| t.kind() == letter)
+                .filter_map(|t| t.content().map(str::to_string))
+                .collect()
+        };
+        // NIP-09, as a deletion's author would expect it.
+        let names_by_address = |del: &Event, e: &Event| {
+            (e.kind.is_replaceable() || e.kind.is_addressable())
+                && e.pubkey == del.pubkey
+                && e.created_at <= del.created_at
+                && values(del, "a").iter().any(|a| {
+                    let base = format!("{}:{}", e.kind.as_u16(), e.pubkey.to_hex());
+                    *a == format!("{base}:{}", d(e)) || (e.kind.is_replaceable() && *a == base)
+                })
+        };
+        if ev.kind == Kind::EventDeletion {
+            let ids = values(ev, "e");
+            let before = self.events.len();
+            self.events.retain(|e| {
+                !(e.pubkey == ev.pubkey
+                    && e.kind != Kind::EventDeletion
+                    && (ids.contains(&e.id.to_hex()) || names_by_address(ev, e)))
+            });
+            let deleted = before - self.events.len();
+            self.events.push(ev.clone());
+            return Saved::Stored {
+                replaced: Vec::new(),
+                deleted,
+            };
+        }
+        let deleted = self.events.iter().any(|del| {
+            del.kind == Kind::EventDeletion
+                && del.pubkey == ev.pubkey
+                && (values(del, "e").contains(&ev.id.to_hex()) || names_by_address(del, ev))
+        });
+        if deleted {
+            return Saved::Deleted;
+        }
         let mut replaced = Vec::new();
         if ev.kind.is_replaceable() || ev.kind.is_addressable() {
             let same = |o: &Event| {
@@ -49,7 +90,10 @@ impl Model {
         }
         self.events.push(ev.clone());
         replaced.sort_by_key(|e| e.id);
-        Saved::Stored { replaced }
+        Saved::Stored {
+            replaced,
+            deleted: 0,
+        }
     }
 
     fn query(&self, f: &Filter, limit: usize, keep: impl Fn(&Event) -> bool) -> Vec<EventId> {
@@ -78,6 +122,32 @@ fn random_event(rng: &mut StdRng, keys: &[Keys], ids: &[EventId]) -> Event {
         30023 => tags.push(Tag::identifier(
             ["x", "y", ""].choose(rng).unwrap().to_string(),
         )),
+        5 => {
+            for _ in 0..rng.random_range(0..3) {
+                if let Some(id) = ids.choose(rng) {
+                    tags.push(Tag::event(*id));
+                }
+            }
+            if rng.random_bool(0.5) {
+                // By address: mostly the author's own, in every form.
+                let who = if rng.random_bool(0.8) {
+                    author.public_key()
+                } else {
+                    pk(rng)
+                };
+                let coord = match rng.random_range(0..4) {
+                    0 => format!(
+                        "30023:{}:{}",
+                        who.to_hex(),
+                        ["x", "y", ""].choose(rng).unwrap()
+                    ),
+                    1 => format!("10002:{}:", who.to_hex()),
+                    2 => format!("0:{}", who.to_hex()),
+                    _ => format!("3:{}:", who.to_hex()),
+                };
+                tags.push(Tag::parse(["a", coord.as_str()]).unwrap());
+            }
+        }
         _ => {
             if rng.random_bool(0.5) {
                 tags.push(Tag::public_key(pk(rng)));
@@ -214,6 +284,58 @@ fn check(
             "count {}",
             f.as_json()
         );
+
+        // Parts that cover what `keep` accepts give the same answer: some
+        // authors through their own index, and a set of ids through the
+        // filter's, as scope asks for a member's follows and threads.
+        let n = rng.random_range(0..keys.len());
+        let some: HashSet<PublicKey> = keys.sample(rng, n).map(|k| k.public_key()).collect();
+        let picked: HashSet<EventId> = evs.sample(rng, 40).map(|e| e.id).collect();
+        let mut parts = Vec::new();
+        let authors: Vec<PublicKey> = match &f.authors {
+            Some(a) => a.iter().filter(|p| some.contains(p)).copied().collect(),
+            None => some.iter().copied().collect(),
+        };
+        if authors.is_empty() {
+            // Nothing to add: only the ids part covers `keep`.
+        } else if rng.random_bool(0.2) {
+            // Broader than the filter: any author. The filter still decides.
+            let mut g = f.clone();
+            g.authors = None;
+            parts.push(Part::new(g));
+        } else if rng.random_bool(0.5) {
+            // Through each author's own index. Set, not `.authors()`: the
+            // builder adds to the filter's own.
+            let mut g = f.clone();
+            g.authors = Some(authors.into_iter().collect());
+            parts.push(Part::new(g));
+        } else {
+            // Through the filter's index, passing over other authors.
+            parts.push(Part {
+                filter: f.clone(),
+                authors: Some(Arc::new(authors.into_iter().collect())),
+                ids: None,
+            });
+        }
+        parts.push(Part {
+            filter: f.clone(),
+            authors: None,
+            ids: Some(Arc::new(picked.clone())),
+        });
+        let keep = |e: &Event| some.contains(&e.pubkey) || picked.contains(&e.id);
+        let (got, _) = store
+            .query_ids(&f, &parts, limit, usize::MAX, |e, _| keep(e))
+            .unwrap();
+        let got: Vec<EventId> = got
+            .iter()
+            .map(|(_, id)| EventId::from_byte_array(*id))
+            .collect();
+        assert_eq!(
+            got,
+            model.query(&f, limit, keep),
+            "query by parts {}",
+            f.as_json()
+        );
     }
 }
 
@@ -226,16 +348,25 @@ fn matches_the_model() {
     let mut model = Model::default();
 
     let mut evs: Vec<Event> = Vec::new();
+    let (mut refused, mut removed) = (0, 0);
     for _ in 0..1500 {
         let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
         let ev = random_event(&mut rng, &keys, &ids);
         let mut got = store.save(&ev).unwrap();
-        if let Saved::Stored { replaced } = &mut got {
+        if let Saved::Stored { replaced, deleted } = &mut got {
             replaced.sort_by_key(|e| e.id);
+            removed += *deleted;
+        }
+        if got == Saved::Deleted {
+            refused += 1;
         }
         assert_eq!(got, model.save(&ev));
         evs.push(ev);
     }
+    assert!(
+        refused > 0 && removed > 0,
+        "no deletion was tested ({refused} refused, {removed} removed)"
+    );
     // Re-saving is a duplicate (or superseded, if it was replaced since).
     for ev in evs.sample(&mut rng, 50) {
         assert_eq!(store.save(ev).unwrap(), model.save(ev));
@@ -439,4 +570,192 @@ fn an_interrupted_swap_is_undone_on_open() {
     let store = Store::open(&live, 1 << 24).unwrap();
     assert!(store.get(&ev.id).unwrap().is_some());
     assert!(!dir.path().join("store.old").exists() && !dir.path().join("store.compact").exists());
+}
+
+/// A crash after both renames leaves the copy live and the original at
+/// store.old. A copy that opens but is empty, when the original wasn't, is
+/// no copy: the original is put back rather than deleted.
+#[test]
+fn an_empty_copy_never_replaces_a_store_with_events() {
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let ev = EventBuilder::new(Kind::TextNote, "survivor")
+        .finalize(&keys)
+        .unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    store.save(&ev).unwrap();
+    store.close();
+    let empty = dir.path().join("empty");
+    Store::open(&empty, 1 << 24).unwrap().close();
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::rename(&empty, &live).unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(
+        store.get(&ev.id).unwrap().is_some(),
+        "the empty copy was kept"
+    );
+    assert!(!dir.path().join("store.old").exists());
+    store.close();
+
+    // A good copy is kept: here the original itself, copied.
+    let copy = dir.path().join("copy");
+    Store::open(&live, 1 << 24)
+        .unwrap()
+        .copy_compact_to(&copy)
+        .unwrap();
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::rename(&copy, &live).unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(store.get(&ev.id).unwrap().is_some());
+    assert!(!dir.path().join("store.old").exists());
+}
+
+#[test]
+fn concurrent_saves_share_commits_and_each_get_their_own_answer() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let keys: Vec<Keys> = (0..6).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    // Plain notes only, so the answer for each save doesn't depend on order.
+    let evs: Vec<Event> = (0..800)
+        .map(|i| {
+            EventBuilder::new(Kind::TextNote, format!("note {i}"))
+                .custom_created_at(Timestamp::from(BASE + rng.random_range(0..300)))
+                .finalize(keys.choose(&mut rng).unwrap())
+                .unwrap()
+        })
+        .collect();
+    // 16 threads each save every event, so every event is saved 16 times at
+    // once: exactly one save may store it, the rest must be duplicates.
+    let stored = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..16 {
+            let (store, evs, stored) = (&store, &evs, &stored);
+            s.spawn(move || {
+                for i in 0..evs.len() {
+                    let ev = &evs[(i + t * 50) % evs.len()];
+                    match store.save(ev).unwrap() {
+                        Saved::Stored { replaced, .. } => {
+                            assert!(replaced.is_empty());
+                            stored.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Saved::Duplicate => {}
+                        Saved::Superseded | Saved::Deleted => panic!("a note can't be superseded"),
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(stored.into_inner(), evs.len());
+    let all = store
+        .query(&Filter::new(), usize::MAX, |_, _| true)
+        .unwrap();
+    let want: BTreeSet<EventId> = evs.iter().map(|e| e.id).collect();
+    assert_eq!(all.iter().map(|e| e.id).collect::<BTreeSet<_>>(), want);
+}
+
+#[test]
+fn a_full_store_says_so_and_recovers_with_a_larger_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 20).unwrap();
+    let keys = Keys::generate();
+    let mut saved = Vec::new();
+    let err = loop {
+        let ev = EventBuilder::new(Kind::TextNote, "x".repeat(2000))
+            .custom_created_at(Timestamp::from(1_700_000_000 + saved.len() as u64))
+            .finalize(&keys)
+            .unwrap();
+        match store.save(&ev) {
+            Ok(_) => saved.push(ev.id),
+            Err(e) => break e,
+        }
+        assert!(saved.len() < 10_000, "a 1 MB store never filled");
+    };
+    assert!(err.is_full(), "expected MDB_MAP_FULL, got {err}");
+    // In a full LMDB even a delete fails (it writes new pages first): this
+    // is why torii prunes at 90% of the map and stops fetching at 95%. The
+    // way out once it happens is a larger map_size_gb and a restart.
+    store.close();
+    let store = Store::open(dir.path(), 4 << 20).unwrap();
+    assert_eq!(
+        store.delete(&saved[..saved.len() / 2]).unwrap(),
+        saved.len() / 2
+    );
+    let ev = EventBuilder::new(Kind::TextNote, "after")
+        .finalize(&keys)
+        .unwrap();
+    assert!(matches!(store.save(&ev), Ok(Saved::Stored { .. })));
+}
+
+#[test]
+fn writes_during_compaction_go_on_and_are_kept() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let keys: Vec<Keys> = (0..4).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let store = Store::open(&live, 1 << 30).unwrap();
+    let evs: Vec<Event> = (0..20_000)
+        .map(|_| random_event(&mut rng, &keys, &[]))
+        .collect();
+    store.save_many(&evs).unwrap();
+    let doomed: Vec<EventId> = evs.iter().skip(2_000).map(|e| e.id).collect();
+    store.delete(&doomed).unwrap();
+
+    // Save and delete from another thread while the copy runs.
+    let during: Vec<Event> = (0..3_000)
+        .map(|i| {
+            EventBuilder::new(Kind::TextNote, format!("during {i}"))
+                .custom_created_at(Timestamp::from(BASE + i))
+                .finalize(&keys[0])
+                .unwrap()
+        })
+        .collect();
+    let gone = evs[0].id;
+    let compacted = std::thread::scope(|s| {
+        let writer = s.spawn(|| {
+            for ev in &during {
+                store.save(ev).unwrap();
+            }
+            store.delete(&[gone]).unwrap();
+        });
+        let r = store.compact(0, 0.3).unwrap();
+        writer.join().unwrap();
+        r
+    });
+    assert!(compacted.is_some(), "it should have compacted");
+    // Whatever order they ran in, every write is there after the swap.
+    for ev in &during {
+        assert!(
+            store.get(&ev.id).unwrap().is_some(),
+            "a save made during compaction was lost"
+        );
+    }
+    assert!(
+        store.get(&gone).unwrap().is_none(),
+        "a delete made during compaction was lost"
+    );
+    assert!(store.get(&evs[1].id).unwrap().is_some());
+}
+
+#[test]
+fn an_unopenable_store_left_by_a_swap_gives_way_to_the_original() {
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let ev = EventBuilder::new(Kind::TextNote, "original")
+        .finalize(&keys)
+        .unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    store.save(&ev).unwrap();
+    store.close();
+    // The original at store.old, and garbage where the live store should be.
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("data.mdb"), b"not an lmdb file").unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(
+        store.get(&ev.id).unwrap().is_some(),
+        "the original was deleted"
+    );
 }

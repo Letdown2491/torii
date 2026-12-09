@@ -124,8 +124,10 @@ async fn auth_is_per_connection() {
 }
 
 /// On a public instance behind a proxy, one client address may hold only
-/// `max_conns_per_ip` sockets: more are refused before the upgrade. Closing
-/// one frees its slot, and other addresses aren't affected.
+/// `max_conns_per_ip` connections that haven't signed in. One more closes the
+/// oldest of them instead of being refused, so someone holding sockets open
+/// can't lock others out; a member's signed-in connection is never closed,
+/// and other addresses aren't affected.
 #[tokio::test]
 async fn connections_per_address_are_capped() {
     let a = Keys::generate();
@@ -133,39 +135,141 @@ async fn connections_per_address_are_capped() {
     let t = Torii::start(cfg).await;
     let url = t.ws_url();
     let from = |ip: &'static str| [("X-Forwarded-For", ip)];
-    let one = Client::connect_with(&url, &from("203.0.113.5")).await.expect("first connection");
-    let _two = Client::connect_with(&url, &from("203.0.113.5")).await.expect("second connection");
-    let err = Client::connect_with(&url, &from("203.0.113.5")).await.err().expect("a third connection was let in");
-    assert!(format!("{err:#}").contains("429"), "refused without 429: {err:#}");
-    Client::connect_with(&url, &from("203.0.113.6")).await.expect("another address was refused");
+    let alive = |q: anyhow::Result<Query>| matches!(q, Ok(Query::Closed(m)) if m.starts_with("auth-required:"));
+    let ask = || vec![json!({"kinds": [1]})];
 
-    drop(one);
-    eventually(Duration::from_secs(5), "a closed connection to free its slot", || async {
-        Client::connect_with(&url, &from("203.0.113.5")).await.ok()
-    })
-    .await;
+    let mut member = Client::connect_with(&url, &from("203.0.113.5")).await.expect("first connection");
+    let (ok, why) = member.auth(&a).await.unwrap();
+    assert!(ok, "{why}");
+    let mut one = Client::connect_with(&url, &from("203.0.113.5")).await.expect("second connection");
+    let mut two = Client::connect_with(&url, &from("203.0.113.5")).await.expect("third connection");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(alive(one.req(ask()).await), "a member's connection counted against the cap");
+    let mut three = Client::connect_with(&url, &from("203.0.113.5")).await.expect("a connection past the cap was refused");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!alive(one.req(ask()).await), "the oldest stranger wasn't closed");
+    assert!(alive(two.req(ask()).await) && alive(three.req(ask()).await), "a newer connection was closed");
+    assert!(member.query(json!({"kinds": [1]})).await.is_empty(), "the member's connection stopped working");
+
+    let mut other = Client::connect_with(&url, &from("203.0.113.6")).await.expect("another address was refused");
+    assert!(alive(other.req(ask()).await));
     // Loopback without a forwarded address is never capped.
     let mut local = Vec::new();
     for _ in 0..4 {
         local.push(t.connect().await);
     }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(alive(local[0].req(ask()).await), "a loopback connection was closed");
 }
 
 /// A client that stops answering (a phone that changed networks) is dropped
-/// after about a minute of silence, so it doesn't hold its slot for good.
-/// This one never reads, so it never answers torii's pings.
+/// after about a minute of silence, so it doesn't hold its place for good.
+/// This one is a bare socket: it upgrades, then never reads a frame or
+/// answers a ping.
 #[tokio::test]
 async fn a_silent_connection_is_dropped() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let a = Keys::generate();
-    let cfg = ToriiConfig::members(&[&a]).setting("max_conns_per_ip = 1").setting(r#"trusted_proxies = ["127.0.0.1"]"#);
-    let t = Torii::start(cfg).await;
-    let url = t.ws_url();
-    let from = [("X-Forwarded-For", "203.0.113.7")];
-    let _silent = Client::connect_with(&url, &from).await.expect("first connection");
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    assert!(Client::connect_with(&url, &from).await.is_err(), "the cap let a second connection in");
-    eventually(Duration::from_secs(120), "the silent connection to be dropped", || async {
-        Client::connect_with(&url, &from).await.ok()
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let addr = t.ws_url().trim_start_matches("ws://").trim_end_matches('/').to_string();
+    let mut tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    tcp.write_all(
+        b"GET / HTTP/1.1\r\nHost: torii\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 4096];
+    let mut got = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
     })
     .await;
+    assert!(closed.is_ok(), "a silent connection was still open after 150 s");
+    assert!(got.starts_with(b"HTTP/1.1 101"), "the upgrade failed: {}", String::from_utf8_lossy(&got));
+    let after = start.elapsed();
+    assert!(after >= Duration::from_secs(50), "dropped after only {after:?}");
+}
+
+/// Whoever connects chooses the Host header, so torii must never take its own
+/// address from it: AUTH signed for the claimed host is refused, and the
+/// refusal doesn't name the addresses torii does answer to.
+#[tokio::test]
+async fn auth_for_the_host_the_connection_claims_is_rejected() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = Client::connect_with(&t.ws_url(), &[("Host", "evil.example")]).await.unwrap();
+    let challenge = c.challenge().await.unwrap();
+    let (ok, why) = c.auth_with(&a, "wss://evil.example", &challenge).await.unwrap();
+    assert!(!ok, "AUTH signed for the Host header's relay was accepted");
+    assert!(!why.contains("127.0.0.1"), "the refusal names torii's address: {why}");
+}
+
+#[tokio::test]
+async fn auth_for_a_private_host_is_accepted() {
+    let a = Keys::generate();
+    let mut cfg = ToriiConfig::members(&[&a]);
+    cfg.settings.push(r#"private_hosts = ["torii.lan"]"#.into());
+    let t = Torii::start(cfg).await;
+    let mut c = t.connect().await;
+    let challenge = c.challenge().await.unwrap();
+    let (ok, why) = c.auth_with(&a, "ws://torii.lan:3334", &challenge).await.unwrap();
+    assert!(ok, "AUTH for a private_hosts name was refused: {why}");
+}
+
+/// Each AUTH may cost torii a signature check, so one connection gets 32
+/// tries, then even a good AUTH is refused.
+#[tokio::test]
+async fn auth_attempts_per_connection_are_limited() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.connect().await;
+    let challenge = c.challenge().await.unwrap();
+    let url = c.url().to_string();
+    for _ in 0..32 {
+        let (ok, _) = c.auth_with(&a, &url, "not-the-challenge").await.unwrap();
+        assert!(!ok, "AUTH with a forged challenge was accepted");
+    }
+    let (ok, why) = c.auth_with(&a, &url, &challenge).await.unwrap();
+    assert!(!ok, "a 33rd AUTH was accepted");
+    assert!(why.starts_with("rate-limited:"), "reason: {why}");
+    // A new connection starts afresh.
+    let mut c = t.connect().await;
+    let challenge = c.challenge().await.unwrap();
+    let (ok, why) = c.auth_with(&a, &url, &challenge).await.unwrap();
+    assert!(ok, "a fresh connection's AUTH was refused: {why}");
+}
+
+/// Every onion visitor connects from Tor's address. On the onion listener Tor
+/// names each circuit in a PROXY header, and each circuit is counted on its
+/// own: one visitor opening sockets evicts only its own, never another's.
+#[tokio::test]
+async fn each_onion_circuit_is_counted_on_its_own() {
+    let a = Keys::generate();
+    let onion = format!("127.0.0.1:{}", torii_blackbox::torii::free_port());
+    let mut cfg = ToriiConfig::members(&[&a]).setting("max_conns_per_ip = 1");
+    cfg.env = vec![("TORII_ONION_LISTEN".into(), onion.clone())];
+    let t = Torii::start(cfg).await;
+    let url = t.ws_url();
+    let (one, two) = ("fc00:dead:beef:4dad::1", "fc00:dead:beef:4dad::2");
+    let alive = |q: anyhow::Result<Query>| matches!(q, Ok(Query::Closed(m)) if m.starts_with("auth-required:"));
+
+    let mut first = Client::connect_proxied(&onion, &url, one).await.expect("first circuit");
+    let mut other = Client::connect_proxied(&onion, &url, two).await.expect("second circuit");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(alive(first.req(vec![json!({"kinds": [1]})]).await), "another circuit evicted the first");
+
+    let mut again = Client::connect_proxied(&onion, &url, one).await.expect("the first circuit again");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!alive(first.req(vec![json!({"kinds": [1]})]).await), "the circuit's cap of 1 let two in");
+    assert!(alive(other.req(vec![json!({"kinds": [1]})]).await), "the other circuit was evicted");
+
+    // A member signs in over the onion as anywhere else.
+    let (ok, why) = again.auth(&a).await.unwrap();
+    assert!(ok, "AUTH over the onion listener was refused: {why}");
 }

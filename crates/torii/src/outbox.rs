@@ -1,7 +1,7 @@
 //! The outbox: torii as a keyless write proxy. When a member publishes a
 //! signed event, torii sends that same event on to the member's NIP-65 write
-//! relays, and for replies, mentions, reactions and reposts to each tagged
-//! person's read relays. Gift wraps (NIP-17) go only to their recipients'
+//! relays, and for replies, mentions, reactions, reposts and highlights to
+//! each tagged person's read relays (see [`kinds::is_notify`]). Gift wraps (NIP-17) go only to their recipients'
 //! kind:10050 DM relays, and a wrap for a non-member is routed but not kept.
 //! torii never signs anything.
 
@@ -12,11 +12,23 @@ use std::time::{Duration, Instant};
 use nostr::prelude::*;
 use tokio::sync::Semaphore;
 
+use crate::kinds;
 use crate::scope::View;
+use crate::util::Throttled;
+use crate::util::{Locked as _, Shared as _};
 use crate::{net, pool};
 
 const BLAST_RATE_MAX: usize = 60; // events a member may fan out per window
+const BLAST_QUEUE_MAX: usize = 1_000; // blasts a member may have waiting
 const DM_RATE_MAX: usize = 120; // gift wraps a member may send per window
+
+/// What [`Outbox::forward_dm`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DmSend {
+    Sending,
+    Duplicate,
+    RateLimited,
+}
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_BLASTS: usize = 16;
 const MAX_RECIPIENTS: usize = 8; // tagged people notified per event
@@ -28,22 +40,10 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(1800); // "has no list", reme
 const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// Where kind:10050 lists are looked up when torii doesn't have one.
-const DM_LIST_INDEXERS: [&str; 3] = [
-    "wss://purplepag.es",
-    "wss://nos.lol",
-    "wss://relay.primal.net",
-];
-
-/// Kinds whose p-tags mean "tell this person": they also go to the tagged
-/// people's read relays. Follow lists, profiles and relay lists carry p-tags
-/// too, but must not.
-fn notify_kind(k: u16) -> bool {
-    matches!(k, 1 | 1111 | 6 | 16 | 7 | 9802)
-}
-
+/// A stored gift wrap, which the outbox routes to its recipient's DM relays.
+/// An ephemeral one (21059) is for whoever is connected now, and isn't sent on.
 fn is_gift_wrap(ev: &Event) -> bool {
-    ev.kind.as_u16() == 1059
+    ev.kind.as_u16() == kinds::GIFT_WRAP
 }
 
 fn tagged(ev: &Event) -> Vec<PublicKey> {
@@ -99,6 +99,9 @@ impl Rate {
 #[derive(Default)]
 struct State {
     blast_rate: Rate,
+    /// Blasts over a member's rate, waiting their turn, and whether a task
+    /// is draining that member's queue.
+    queued: HashMap<PublicKey, (VecDeque<Event>, bool)>,
     dm_rate: Rate,
     /// Gift wraps already routed: a wrap for a non-member isn't stored, so
     /// the store can't catch a replay.
@@ -111,9 +114,10 @@ struct State {
 pub struct Outbox {
     view: Arc<View>,
     personal: Arc<crate::personal::Personal>,
-    discovery: Vec<String>,
-    /// torii's own host, never a target.
-    self_host: String,
+    /// The discovery relays; a settings save changes them live.
+    discovery: std::sync::RwLock<Vec<String>>,
+    /// torii's own addresses, never a target.
+    own: Arc<crate::own::OwnHosts>,
     sem: Semaphore,
     state: Mutex<State>,
 }
@@ -121,23 +125,16 @@ pub struct Outbox {
 /// Normalized, deduplicated relay URLs that pass the quick SSRF check and
 /// aren't torii itself.
 struct UrlSet<'a> {
-    self_host: &'a str,
+    own: &'a crate::own::OwnHosts,
     out: Vec<String>,
 }
 
 impl UrlSet<'_> {
     fn add(&mut self, urls: impl IntoIterator<Item = String>) {
-        for u in urls {
-            let Some(n) = net::normalize(&u) else {
-                continue;
-            };
-            if self.out.contains(&n)
-                || (!self.self_host.is_empty() && n.contains(self.self_host))
-                || !net::plausible(&n)
-            {
-                continue;
+        for n in net::relay_targets(self.own, urls) {
+            if !self.out.contains(&n) {
+                self.out.push(n);
             }
-            self.out.push(n);
         }
     }
 }
@@ -147,18 +144,13 @@ impl Outbox {
         view: Arc<View>,
         personal: Arc<crate::personal::Personal>,
         discovery: Vec<String>,
-        service_url: &str,
+        own: Arc<crate::own::OwnHosts>,
     ) -> Self {
-        let self_host = service_url
-            .trim_start_matches("wss://")
-            .trim_start_matches("ws://")
-            .trim_end_matches('/')
-            .to_lowercase();
         Self {
             view,
             personal,
-            discovery,
-            self_host,
+            discovery: std::sync::RwLock::new(discovery),
+            own,
             sem: Semaphore::new(MAX_CONCURRENT_BLASTS),
             state: Mutex::default(),
         }
@@ -173,54 +165,126 @@ impl Outbox {
                 .any(|pk| self.view.access().admit(pk).is_some())
     }
 
+    /// Send a gift wrap member `who` published to its recipients' DM
+    /// relays, in the background. Decided now, so a client can be told: a
+    /// wrap already sent goes once, and past the member's DM rate it isn't
+    /// sent at all.
+    pub fn forward_dm(self: &Arc<Self>, who: PublicKey, ev: Event) -> DmSend {
+        // The wrap's author is a throwaway key: the gate is the member's
+        // connection, so rate-limit by who sent it.
+        let verdict = {
+            let mut s = self.state.locked();
+            if s.dm_seen.contains(&ev.id) {
+                DmSend::Duplicate
+            } else if !s.dm_rate.allow(who, DM_RATE_MAX) {
+                DmSend::RateLimited
+            } else {
+                if s.dm_seen.len() >= MAX_DM_SEEN {
+                    s.dm_seen.clear();
+                }
+                s.dm_seen.insert(ev.id);
+                DmSend::Sending
+            }
+        };
+        if verdict == DmSend::Sending {
+            let this = self.clone();
+            tokio::spawn(async move { this.blast_dm(ev).await });
+        }
+        verdict
+    }
+
     /// An event member `who` published was accepted (stored, or already
     /// held). Send it on, in the background.
     pub fn on_member_publish(self: &Arc<Self>, who: PublicKey, ev: Event) {
         let this = self.clone();
         if is_gift_wrap(&ev) {
-            // The wrap's author is a throwaway key: the gate is the member's
-            // connection, so rate-limit by who sent it.
-            let allowed = {
-                let mut s = self.state.lock().unwrap();
-                if s.dm_seen.contains(&ev.id) || !s.dm_rate.allow(who, DM_RATE_MAX) {
-                    false
-                } else {
-                    if s.dm_seen.len() >= MAX_DM_SEEN {
-                        s.dm_seen.clear();
-                    }
-                    s.dm_seen.insert(ev.id);
-                    true
-                }
-            };
-            if allowed {
-                tokio::spawn(async move { this.blast_dm(ev).await });
-            }
+            let _ = self.forward_dm(who, ev);
             return;
         }
         if !self.blastable(&ev) {
             return;
         }
-        if !self
-            .state
-            .lock()
-            .unwrap()
-            .blast_rate
-            .allow(ev.pubkey, BLAST_RATE_MAX)
-        {
-            eprintln!(
-                "outbox: rate-limited blasts for {}",
-                &ev.pubkey.to_hex()[..8]
-            );
+        // The budget is the publishing member's, whoever wrote the event:
+        // one member re-sending another's posts spends their own.
+        let mut guard = self.state.locked();
+        let st = &mut *guard;
+        let (queue, draining) = st.queued.entry(who).or_default();
+        if queue.is_empty() && st.blast_rate.allow(who, BLAST_RATE_MAX) {
+            tokio::spawn(async move { this.blast(ev).await });
             return;
         }
-        tokio::spawn(async move { this.blast(ev).await });
+        // Over the rate: wait, in order, rather than drop.
+        if queue.len() >= BLAST_QUEUE_MAX {
+            drop(guard);
+            static FULL: Throttled = Throttled::new(60);
+            FULL.log(|| {
+                format!(
+                    "outbox: {} has {BLAST_QUEUE_MAX} posts waiting to be sent on; not sending {}",
+                    &who.to_hex()[..8],
+                    &ev.id.to_hex()[..8]
+                )
+            });
+            self.personal.record_blast(&ev, &[], &[]);
+            return;
+        }
+        queue.push_back(ev);
+        if !*draining {
+            *draining = true;
+            tokio::spawn(async move { this.drain(who).await });
+        }
     }
 
-    /// Only events a member wrote, and not ephemeral or DM kinds.
+    /// Send a member's queued blasts as their rate allows.
+    async fn drain(self: Arc<Self>, who: PublicKey) {
+        let step = RATE_WINDOW / BLAST_RATE_MAX as u32;
+        loop {
+            tokio::time::sleep(step).await;
+            let next = {
+                let mut st = self.state.locked();
+                let st = &mut *st;
+                let Some((queue, draining)) = st.queued.get_mut(&who) else {
+                    return;
+                };
+                if queue.is_empty() {
+                    *draining = false;
+                    st.queued.remove(&who);
+                    return;
+                }
+                if !st.blast_rate.allow(who, BLAST_RATE_MAX) {
+                    continue;
+                }
+                queue.pop_front()
+            };
+            if let Some(ev) = next {
+                let this = self.clone();
+                tokio::spawn(async move { this.blast(ev).await });
+            }
+        }
+    }
+
+    /// Only events a member wrote, and not ephemeral, DM or author-only
+    /// kinds (app data, drafts, the private-relay list), NIP-70 protected
+    /// events (only their author may publish those elsewhere), or a relay
+    /// list naming one of torii's private addresses.
     fn blastable(&self, ev: &Event) -> bool {
+        let k = ev.kind.as_u16();
         self.view.access().admit(ev.pubkey).is_some()
             && !ev.kind.is_ephemeral()
-            && !matches!(ev.kind.as_u16(), 4 | 1059 | 1060)
+            && !kinds::is_dm(k)
+            && !kinds::is_author_only(k)
+            && !ev.is_protected()
+            && !self.names_private_address(ev)
+    }
+
+    /// A relay list (NIP-65, NIP-17 DM relays) that names one of torii's
+    /// addresses other than its public `service_url`. torii stores it, but
+    /// announcing it would publish a private address.
+    pub fn names_private_address(&self, ev: &Event) -> bool {
+        matches!(ev.kind.as_u16(), 10002 | 10050)
+            && ev.tags.iter().any(|t| {
+                matches!(t.kind(), "r" | "relay")
+                    && t.content().is_some_and(|u| self.own.is_private_url(u))
+            })
     }
 
     async fn blast(&self, ev: Event) {
@@ -230,7 +294,8 @@ impl Outbox {
         let targets = self.blast_targets(&ev).await;
         let short = &ev.id.to_hex()[..8];
         if targets.is_empty() {
-            eprintln!("outbox: no relays for {short} (kind {})", ev.kind.as_u16());
+            static NONE: Throttled = Throttled::new(60);
+            NONE.log(|| format!("outbox: no relays for {short} (kind {})", ev.kind.as_u16()));
             return;
         }
         let (mut ok, mut failed) = pool::publish_many(&targets, &ev).await;
@@ -254,12 +319,12 @@ impl Outbox {
     /// kinds that notify.
     async fn blast_targets(&self, ev: &Event) -> Vec<String> {
         let mut set = UrlSet {
-            self_host: &self.self_host,
+            own: &self.own,
             out: Vec::new(),
         };
         let (_, write) = self.relay_list(ev.pubkey).await;
         set.add(write.into_iter().take(MAX_WRITE_RELAYS));
-        if notify_kind(ev.kind.as_u16()) {
+        if kinds::is_notify(ev.kind.as_u16()) {
             for pk in tagged(ev)
                 .into_iter()
                 .filter(|pk| *pk != ev.pubkey)
@@ -277,10 +342,21 @@ impl Outbox {
             return;
         };
         let mut set = UrlSet {
-            self_host: &self.self_host,
+            own: &self.own,
             out: Vec::new(),
         };
-        for pk in tagged(&ev).into_iter().take(MAX_RECIPIENTS) {
+        // NIP-59: a wrap has one recipient. One with more is routed to none,
+        // since each would multiply what one DM costs.
+        let to = tagged(&ev);
+        if to.len() != 1 {
+            eprintln!(
+                "dm: gift wrap {} names {} recipients, not routed",
+                &ev.id.to_hex()[..8],
+                to.len()
+            );
+            return;
+        }
+        for pk in to {
             let relays = self.dm_relays(pk).await;
             set.add(relays.into_iter().take(MAX_DM_RELAYS));
         }
@@ -289,19 +365,30 @@ impl Outbox {
             eprintln!("dm: no DM relays for gift wrap {short}, not routed");
             return;
         }
-        // No record of where it went: that would be a trail of who gets DMs.
+        // Unlike a blast, nothing is saved about where it went: the
+        // dashboard's delivery record would be a trail of who gets DMs. The
+        // log line says only how many relays took it.
         let (ok, failed) = pool::publish_many(&set.out, &ev).await;
         eprintln!(
-            "dm: routed gift wrap {short} to {}/{} DM relays",
+            "dm: routed a gift wrap to {}/{} DM relays",
             ok.len(),
             ok.len() + failed.len()
         );
     }
 
+    /// Use these discovery relays from now on.
+    pub fn set_discovery(&self, relays: Vec<String>) {
+        *self.discovery.writing() = relays;
+    }
+
+    fn discovery(&self) -> Vec<String> {
+        self.discovery.reading().clone()
+    }
+
     /// (read, write) relays from someone's kind:10002: torii's copy, else one
     /// fetched from the discovery relays (and kept).
     async fn relay_list(&self, pk: PublicKey) -> (Vec<String>, Vec<String>) {
-        let ev = self.list(pk, Kind::RelayList, &self.discovery).await;
+        let ev = self.list(pk, Kind::RelayList, &self.discovery()).await;
         ev.map(|ev| parse_relay_list(&ev)).unwrap_or_default()
     }
 
@@ -328,13 +415,21 @@ impl Outbox {
         relays: Vec<String>,
         announce: bool,
     ) -> (Vec<String>, Vec<String>) {
+        if self.names_private_address(ev) {
+            eprintln!(
+                "outbox: not publishing kind {} {}: it names one of torii's private addresses",
+                ev.kind.as_u16(),
+                &ev.id.to_hex()[..8]
+            );
+            return (Vec::new(), Vec::new());
+        }
         let mut set = UrlSet {
-            self_host: &self.self_host,
+            own: &self.own,
             out: Vec::new(),
         };
         set.add(relays);
         if announce {
-            set.add(self.discovery.clone());
+            set.add(self.discovery());
         }
         let wait = Duration::from_secs(45);
         match tokio::time::timeout(wait, pool::publish_many(&set.out, ev)).await {
@@ -343,15 +438,9 @@ impl Outbox {
         }
     }
 
-    /// torii's own host (from service_url), never a target.
-    pub fn self_host(&self) -> &str {
-        &self.self_host
-    }
-
     /// Someone's kind:10050 DM relays. Empty if they haven't opted in.
     pub async fn dm_relays(&self, pk: PublicKey) -> Vec<String> {
-        let indexers: Vec<String> = DM_LIST_INDEXERS.iter().map(|s| s.to_string()).collect();
-        let Some(ev) = self.list(pk, Kind::from(10050), &indexers).await else {
+        let Some(ev) = self.list(pk, Kind::from(10050), &self.discovery()).await else {
             return Vec::new();
         };
         ev.tags
@@ -371,8 +460,7 @@ impl Outbox {
         let key = (pk, kind.as_u16());
         if self
             .state
-            .lock()
-            .unwrap()
+            .locked()
             .no_list
             .get(&key)
             .is_some_and(|t| t.elapsed() < NEGATIVE_TTL)
@@ -387,7 +475,7 @@ impl Outbox {
         }
         let found = lookup();
         if found.is_none() {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.locked();
             if s.no_list.len() > 10_000 {
                 s.no_list.clear();
             }

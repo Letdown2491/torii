@@ -54,6 +54,11 @@ pub struct ToriiConfig {
     pub settings: Vec<String>,
     /// Extra `[relay_info]` lines, such as `contact = "..."`.
     pub relay_info: Vec<String>,
+    /// `TORII_TEST_SHORT_TIMEOUTS`: a 2 s header timeout and a 3 s sign-in
+    /// deadline, for the tests about them.
+    pub short_timeouts: bool,
+    /// Extra environment for the torii process, such as `TORII_ENV_FILE`.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for ToriiConfig {
@@ -74,6 +79,8 @@ impl Default for ToriiConfig {
             negentropy_sync: false,
             thread_completion: false,
             comment_backfill: false,
+            short_timeouts: false,
+            env: Vec::new(),
         }
     }
 }
@@ -125,6 +132,11 @@ impl ToriiConfig {
     }
 
     /// Add a top-level config line, as written in config.toml.
+    pub fn short_timeouts(mut self) -> Self {
+        self.short_timeouts = true;
+        self
+    }
+
     pub fn setting(mut self, line: &str) -> Self {
         self.settings.push(line.to_string());
         self
@@ -198,7 +210,7 @@ fn binary() -> PathBuf {
     }
 }
 
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
@@ -211,7 +223,7 @@ impl Torii {
         t
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub fn config_path(&self) -> PathBuf {
         self.dir.path().join("config.toml")
     }
 
@@ -219,7 +231,24 @@ impl Torii {
         self.dir.path().join("torii.log")
     }
 
+    /// Start torii, on a new port if another test took this one first:
+    /// `free_port` can only offer a port that was free a moment ago.
     async fn spawn(&mut self) {
+        for _ in 0..5 {
+            if self.spawn_once().await {
+                return;
+            }
+            let old = format!("listen_addr = \"127.0.0.1:{}\"", self.port);
+            self.port = free_port();
+            let new = format!("listen_addr = \"127.0.0.1:{}\"", self.port);
+            let cfg = std::fs::read_to_string(self.config_path()).unwrap().replace(&old, &new);
+            std::fs::write(self.config_path(), cfg).unwrap();
+        }
+        panic!("torii couldn't get a free port:\n{}", self.log_tail(60));
+    }
+
+    /// One start. False if the port was already taken.
+    async fn spawn_once(&mut self) -> bool {
         let data = self.dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         // Only (re)write the config on first start: torii may have rewritten it
@@ -232,7 +261,14 @@ impl Torii {
             }
         }
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.log_path()).unwrap();
-        let child = Command::new(binary())
+        // This start's part of the (appended) log begins here.
+        let from = log.metadata().map_or(0, |m| m.len() as usize);
+        let mut cmd = Command::new(binary());
+        if self.config.short_timeouts {
+            cmd.env("TORII_TEST_SHORT_TIMEOUTS", "1");
+        }
+        cmd.envs(self.config.env.iter().map(|(k, v)| (k, v)));
+        let child = cmd
             .arg("--config")
             .arg(self.config_path())
             .env("TORII_TEST_ALLOW_LOOPBACK_RELAYS", "1")
@@ -243,20 +279,36 @@ impl Torii {
             .spawn()
             .expect("spawn torii");
         self.child = Some(child);
-        self.wait_healthy().await;
+        self.wait_healthy(from).await
     }
 
-    async fn wait_healthy(&mut self) {
+    /// Wait until this torii (not another test's on the same port) answers.
+    /// False if it couldn't bind its port.
+    async fn wait_healthy(&mut self, from: usize) -> bool {
         let url = format!("{}/healthz", self.http_url());
         let http = reqwest::Client::new();
+        let mine = format!("listening on 127.0.0.1:{}", self.port);
+        let since = |p: &std::path::Path| {
+            std::fs::read(p).map(|b| String::from_utf8_lossy(&b[from.min(b.len())..]).to_string()).unwrap_or_default()
+        };
         for _ in 0..200 {
             if let Some(Ok(Some(status))) = self.child.as_mut().map(|c| c.try_wait()) {
+                if since(&self.log_path()).to_ascii_lowercase().contains("address already in use") {
+                    self.child = None;
+                    return false;
+                }
                 panic!("torii exited during startup ({status}):\n{}", self.log_tail(60));
+            }
+            // Until this process says it listens, an answer on the port could
+            // be someone else's.
+            if !since(&self.log_path()).contains(&mine) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             }
             // While it moves a 0.38 store over, torii answers "upgrading".
             if let Ok(r) = http.get(&url).send().await {
                 if r.status().is_success() && r.json::<serde_json::Value>().await.is_ok_and(|v| v["status"] == "ok") {
-                    return;
+                    return true;
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -285,6 +337,25 @@ impl Torii {
             .await
             .expect("run torii -health")
             .success()
+    }
+
+    /// Send torii a signal (SIGTERM, SIGINT…).
+    pub fn signal(&self, sig: i32) {
+        if let Some(pid) = self.child.as_ref().and_then(|c| c.id()) {
+            unsafe {
+                libc::kill(pid as i32, sig);
+            }
+        }
+    }
+
+    /// Wait up to `limit` for torii to exit. True if it did.
+    pub async fn wait_exit(&mut self, limit: Duration) -> bool {
+        let Some(child) = self.child.as_mut() else { return true };
+        let exited = tokio::time::timeout(limit, child.wait()).await.is_ok();
+        if exited {
+            self.child = None;
+        }
+        exited
     }
 
     /// Stop torii (SIGTERM, then SIGKILL) without starting it again.

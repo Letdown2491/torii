@@ -10,7 +10,7 @@
 import { loadSigner } from './load.mjs';
 
 const [base, mode, arg, ciphertext] = process.argv.slice(2);
-const { api } = await loadSigner(base);
+const { api, store, session } = await loadSigner(base);
 const out = {};
 
 // What the page sends a signer about itself (NIP-46 client metadata).
@@ -39,6 +39,9 @@ async function signIn(s) {
 out.login = await signIn(signer);
 out.decrypted = await signer.nip44.decrypt(out.pubkey, ciphertext);
 
+// Not asked to remember: the session is this tab's, never in localStorage.
+out.keptForTabOnly = store.size === 0 && session.size === 1;
+
 // A reload: the saved session signs without connecting again. (A second
 // later, or the same request signed in the same second would be refused as
 // a replay.)
@@ -47,8 +50,20 @@ const restored = api.restore();
 out.restoredPubkey = restored && (await restored.getPublicKey());
 out.restoredLogin = restored ? await signIn(restored) : null;
 if (restored) { await restored.session.switched; restored.close(); }
+
+// Remembered: kept in localStorage until it expires, then deleted.
+const [key, rec] = [...session.entries()][0];
+session.clear();
+store.set(key, JSON.stringify({ ...JSON.parse(rec), expires: Date.now() + 60000 }));
+const remembered = api.restore();
+out.rememberedRestores = !!remembered;
+if (remembered) { await remembered.session.switched; remembered.close(); }
+store.set(key, JSON.stringify({ ...JSON.parse(rec), expires: Date.now() - 1 }));
+out.expiredRefused = api.restore() === null && store.size === 0;
+store.set(key, JSON.stringify({ ...JSON.parse(rec), expires: Date.now() + 60000 }));
+session.set(key, rec);
 api.forget();
-out.afterForget = api.restore() === null;
+out.afterForget = api.restore() === null && store.size === 0 && session.size === 0;
 // Signing out tells the signer to end the session.
 await signer.logout();
 

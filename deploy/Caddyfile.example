@@ -30,9 +30,26 @@
 relay.example.com {
 	# TLS is automatic (Let's Encrypt / ZeroSSL). Nothing to configure.
 
-	# Cap request bodies at the edge. A NIP-98 login is tiny and the websocket
-	# upgrade carries no body, so anything large is junk. Rejects it off-backend.
-	request_body {
+	# Cap request bodies at the edge, so oversized junk never reaches torii.
+	# Relay traffic needs little: the websocket upgrade carries no body, and
+	# logins and NIP-86 calls are small. Three dashboard routes take more, and
+	# torii caps each of them itself: a history file import (100 MiB), the
+	# private-lists sync (4 MiB) and a follow list (1 MiB). Drop those three
+	# blocks if you don't proxy the dashboard.
+	@file_import path /api/import/file
+	request_body @file_import {
+		max_size 100MiB
+	}
+	@private_lists path /api/privatelists
+	request_body @private_lists {
+		max_size 4MiB
+	}
+	@follows path /api/follows
+	request_body @follows {
+		max_size 1MiB
+	}
+	@small not path /api/import/file /api/privatelists /api/follows
+	request_body @small {
 		max_size 256KB
 	}
 

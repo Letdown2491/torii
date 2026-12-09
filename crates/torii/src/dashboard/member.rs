@@ -1,12 +1,12 @@
-//! The dashboard's per-member routes, as in Go torii's dashboard/relays.go.
+//! The dashboard's per-member routes.
 //! Every one is self-scoped: the session's key is the only member it reads or
 //! changes. torii never signs: lists and deletions arrive signed by the
 //! member's browser extension, and torii checks them before storing and
 //! sending them on.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
@@ -20,15 +20,15 @@ use super::auth::Role;
 use super::{Dash, json_ok, text_error};
 use crate::config::Config;
 use crate::outbox::parse_relay_list;
-use crate::retention::CONTENT_LIST_KINDS;
 use crate::scope::{InboxVerdict, Member};
+use crate::util::Locked as _;
 
 const MAX_IMPORT_EVENTS: usize = 100_000;
 pub const FILE_IMPORT_MAX: usize = 100 << 20;
 
 impl Dash {
     /// The signed-in member, with a token for scoped reads.
-    pub(super) fn member(&self, headers: &HeaderMap) -> Result<(Config, Member), Response> {
+    pub(super) fn member(&self, headers: &HeaderMap) -> Result<(Arc<Config>, Member), Response> {
         let (cfg, pk) = self.require(headers, Role::Member)?;
         match self.app.view.access().admit(pk) {
             Some(m) => Ok((cfg, m)),
@@ -44,7 +44,14 @@ fn signed_event(body: &[u8], pk: PublicKey, kind: u16) -> Result<Event, Response
     let max = if kind == 3 { 1 << 20 } else { 64 << 10 };
     let bad = |s, m| Err(text_error(s, m));
     if body.len() > max {
-        return bad(StatusCode::BAD_REQUEST, "malformed event");
+        return bad(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            if kind == 3 {
+                "event too large (1 MiB at most)"
+            } else {
+                "event too large (64 KiB at most)"
+            },
+        );
     }
     let Ok(ev) = serde_json::from_slice::<Event>(body) else {
         return bad(StatusCode::BAD_REQUEST, "malformed event");
@@ -83,6 +90,13 @@ struct RelayEntry {
     write: bool,
 }
 
+/// The least time between two relay-list saves by one member.
+const RELAY_POST_GAP: Duration = Duration::from_secs(10);
+/// The most write relays a saved relay list is sent to.
+const MAX_RELAY_LIST_TARGETS: usize = 20;
+/// The most private-list references one sync fetches.
+const MAX_PRIVATE_FETCH: usize = 2_000;
+
 /// GET: the member's NIP-65 relay list, one row per relay. POST: a signed
 /// kind:10002, stored, sent to the relays it lists for writing and to the
 /// discovery relays, and applied to ingest at once.
@@ -98,6 +112,17 @@ pub async fn relays(
     };
     let pk = m.pubkey();
     if method == Method::POST {
+        // Each save reaches every listed relay and re-resolves the feed.
+        {
+            let mut last = d.relay_posts.locked();
+            if last.get(&pk).is_some_and(|t| t.elapsed() < RELAY_POST_GAP) {
+                return text_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "relay list saved moments ago; try again in a few seconds",
+                );
+            }
+            last.insert(pk, Instant::now());
+        }
         let ev = match signed_event(&body, pk, 10002) {
             Ok(ev) => ev,
             Err(r) => return r,
@@ -106,6 +131,7 @@ pub async fn relays(
             return r;
         }
         let (_, write) = parse_relay_list(&ev);
+        let write = write.into_iter().take(MAX_RELAY_LIST_TARGETS).collect();
         let (ok, failed) = d.app.outbox.publish_to(&ev, write, true).await;
         d.app.wake.resolve.notify_one();
         return json_ok(json!({
@@ -251,9 +277,15 @@ pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         Err(r) => return r,
     };
     let view = d.app.view.clone();
-    let lists = tokio::task::block_in_place(|| view.member_lists(&m, &CONTENT_LIST_KINDS))
-        .unwrap_or_default();
-    // Go answers null for none; the page expects that.
+    let lists =
+        match tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::CONTENT_LISTS)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("dashboard: cannot read lists: {e}");
+                return text_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read your lists");
+            }
+        };
+    // The page takes null for none.
     if lists.is_empty() {
         return json_ok(Value::Null);
     }
@@ -289,10 +321,20 @@ pub async fn private_lists(
         .tags
         .iter()
         .filter_map(|t| crate::hydrate::pointer_from_tag(t))
+        .take(MAX_PRIVATE_FETCH)
         .collect();
-    d.app.personal.set_private_refs(&m.pubkey(), b.tags);
-    // Fetch what they point at, in the background.
-    tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
+    if let Err(e) = d.app.personal.set_private_refs(&m.pubkey(), b.tags) {
+        return text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("couldn't save: {e}"),
+        );
+    }
+    // Fetch what they point at, in the background; a newer sync replaces
+    // one still running, so syncs can't pile up.
+    let job = tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));
+    if let Some(old) = d.private_fetches.locked().insert(m.pubkey(), job) {
+        old.abort();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -427,7 +469,12 @@ pub async fn dismiss(
     let Ok(id) = EventId::from_hex(&b.id) else {
         return text_error(StatusCode::BAD_REQUEST, "invalid event id");
     };
-    d.app.personal.dismiss(&m.pubkey(), &id);
+    if let Err(e) = d.app.personal.dismiss(&m.pubkey(), &id) {
+        return text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("couldn't save: {e}"),
+        );
+    }
     json_ok(json!({"ok": true}))
 }
 
@@ -450,22 +497,25 @@ pub async fn export(
         Err(r) => return r,
     };
     let (full, dms) = (q.scope == "full", q.dms == "1");
-    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(64);
     let view = d.app.view.clone();
     tokio::task::spawn_blocking(move || {
         let r = view.export(&m, full, dms, |ev| {
             let mut line = serde_json::to_vec(ev).unwrap_or_default();
             line.push(b'\n');
             // A closed channel means the download was dropped.
-            tx.blocking_send(Bytes::from(line)).is_ok()
+            tx.blocking_send(Ok(Bytes::from(line))).is_ok()
         });
         if let Err(e) = r {
             eprintln!("export: {e}");
+            // An error in the stream aborts the response before its end, so
+            // the browser reports a failed download instead of saving a file
+            // that looks complete.
+            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
         }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|b| (Ok::<_, Infallible>(b), rx))
-    });
+    let stream =
+        futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
     (
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
@@ -496,48 +546,71 @@ pub async fn file_import(
         Err(r) => return r,
     };
     let pk = m.pubkey();
-    if !d.file_imports.lock().unwrap().insert(pk) {
+    if !d.file_imports.locked().insert(pk) {
         return text_error(StatusCode::CONFLICT, "an import is already running");
     }
     let view = d.app.view.clone();
     let stats = d.app.ingest_stats.clone();
     let counts = tokio::task::spawn_blocking(move || {
-        let (mut imported, mut duplicate, mut invalid) = (0usize, 0usize, 0usize);
+        let mut c = ImportCounts::default();
         let stream = serde_json::Deserializer::from_slice(&body).into_iter::<Event>();
         for ev in stream {
-            if imported + duplicate + invalid >= MAX_IMPORT_EVENTS {
+            if c.imported + c.duplicate + c.invalid + c.failed >= MAX_IMPORT_EVENTS {
+                c.truncated = true;
                 break;
             }
             // A broken stream can't be resynced past this point.
             let Ok(ev) = ev else {
-                invalid += 1;
+                c.invalid += 1;
                 break;
             };
             if ev.verify().is_err() {
-                invalid += 1;
+                c.invalid += 1;
                 continue;
             }
-            if view.ingest(&ev) {
-                stats.record();
-                imported += 1;
-            } else {
-                duplicate += 1;
+            match view.ingest_outcome(&ev) {
+                crate::scope::Ingested::New => {
+                    stats.record();
+                    c.imported += 1;
+                }
+                crate::scope::Ingested::Skipped => c.duplicate += 1,
+                crate::scope::Ingested::Failed(e) => {
+                    c.failed += 1;
+                    c.error.get_or_insert(e);
+                }
             }
         }
-        (imported, duplicate, invalid)
+        c
     })
     .await;
-    d.file_imports.lock().unwrap().remove(&pk);
-    let (imported, duplicate, invalid) = counts.unwrap_or_default();
-    json_ok(json!({"imported": imported, "duplicate": duplicate, "invalid": invalid}))
+    d.file_imports.locked().remove(&pk);
+    match counts {
+        Ok(c) => json_ok(c),
+        Err(e) => text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("the import stopped: {e}"),
+        ),
+    }
+}
+
+/// What a file import did. `truncated` when it stopped at the event cap;
+/// `failed` events the store refused, with the first reason.
+#[derive(Serialize, Default)]
+struct ImportCounts {
+    imported: usize,
+    duplicate: usize,
+    invalid: usize,
+    failed: usize,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct TrustBody {
     #[serde(default)]
     pubkey: String,
-    #[serde(default)]
-    mode: String,
+    mode: crate::scope::TrustMode,
 }
 
 #[derive(Serialize)]
@@ -557,14 +630,7 @@ struct SenderCount {
 }
 
 fn display_name(md: Option<&Metadata>) -> String {
-    md.and_then(|m| {
-        [m.name.as_deref(), m.display_name.as_deref()]
-            .into_iter()
-            .flatten()
-            .find(|n| !n.is_empty())
-            .map(str::to_string)
-    })
-    .unwrap_or_default()
+    md.and_then(crate::util::profile_name).unwrap_or_default()
 }
 
 /// The member's allow and block lists for the WoT filter. GET: both lists,
@@ -584,18 +650,28 @@ pub async fn trust(
     let view = d.app.view.clone();
     if method == Method::POST {
         let Ok(b) = serde_json::from_slice::<TrustBody>(&body[..body.len().min(4 << 10)]) else {
-            return text_error(StatusCode::BAD_REQUEST, "malformed body");
+            return text_error(StatusCode::BAD_REQUEST, "malformed body or invalid mode");
         };
         let Ok(target) = PublicKey::parse(&b.pubkey) else {
             return text_error(StatusCode::BAD_REQUEST, "invalid pubkey");
         };
-        if !matches!(b.mode.as_str(), "allow" | "block" | "clear") {
-            return text_error(StatusCode::BAD_REQUEST, "invalid mode");
-        }
-        if !view.set_trust(pk, target, &b.mode) {
+        if !view.set_trust(pk, target, b.mode) {
             return text_error(StatusCode::CONFLICT, "trust list is full (max 5000)");
         }
-        crate::personal::save_atomic(&d.app.personal.trust_path(), &view.trust_json());
+        if let Err(e) =
+            crate::personal::save_atomic(&d.app.personal.trust_path(), &view.trust_json())
+        {
+            return text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("applied, but couldn't be saved, so it will be lost on restart: {e}"),
+            );
+        }
+        // Their mentions were held back from hydration; fetch for them now.
+        if b.mode == crate::scope::TrustMode::Allow {
+            for ev in tokio::task::block_in_place(|| view.held_mentions(pk, target, 200)) {
+                d.app.hydrator.enqueue(&ev);
+            }
+        }
         return StatusCode::NO_CONTENT.into_response();
     }
     let (allow, block) = view.trust_overrides(&pk);

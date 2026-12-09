@@ -97,3 +97,34 @@ async fn dms_are_collected_from_the_members_dm_relays() {
     ca.query_until(json!({"kinds": [1059], "#p": [pk(&a)]}), ROUTE, "A's gift wrap from A's DM relay", |got| has_id(got, &wid))
         .await;
 }
+
+#[tokio::test]
+async fn pausing_stops_fetching_and_resuming_catches_up() {
+    let (a, f) = (Keys::generate(), Keys::generate());
+    let (disc, f_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&follow_list(&a, &[&f]));
+    disc.seed(&relay_list(&f, &[&f_write.url], &[]));
+    let t = Torii::start(ToriiConfig::members(&[&a]).owner(&a).discovery(&[&disc.url])).await;
+    let mut ca = t.authed(&a).await;
+    let feed = json!({"authors": [pk(&f)], "kinds": [1]});
+
+    // Running: a note on F's relay arrives.
+    let first = event(&f, 1, "before the pause", &[]);
+    f_write.push(&first);
+    let fid = first.id.to_hex();
+    ca.query_until(feed.clone(), ROUTE, "F's note while running", |got| has_id(got, &fid)).await;
+
+    // Paused: the subscriptions close, so the next one doesn't.
+    let o = torii_blackbox::dashboard::Dash::signed_in(&t, &a).await;
+    assert_eq!(o.post("/api/quick", &json!({"key": "pause", "on": true})).await.status, 200);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let second = event(&f, 1, "during the pause", &[]);
+    f_write.push(&second);
+    let sid = second.id.to_hex();
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(!has_id(&ca.query(feed.clone()).await, &sid), "torii fetched while paused");
+
+    // Resumed: it catches up on what the pause missed.
+    assert_eq!(o.post("/api/quick", &json!({"key": "pause", "on": false})).await.status, 200);
+    ca.query_until(feed, ROUTE, "F's note from the pause, after resuming", |got| has_id(got, &sid)).await;
+}

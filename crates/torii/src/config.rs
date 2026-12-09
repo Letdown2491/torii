@@ -1,5 +1,6 @@
-//! torii's config.toml, as far as the port has got. Unknown keys are ignored,
-//! so a Go torii config loads unchanged.
+//! torii's config.toml. Unknown keys are ignored, so an older config loads
+//! unchanged, but each is named in a warning, since a misspelled key is
+//! otherwise a setting that silently does nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,11 @@ pub struct Config {
     pub listen_addr: String,
     #[serde(default)]
     pub service_url: String,
+    /// Names and addresses torii also answers to that it can't discover: a
+    /// LAN hostname, a MagicDNS name, the host's address under Docker. NIP-42
+    /// AUTH and dashboard sign-ins signed for them are accepted. See own.rs.
+    #[serde(default)]
+    pub private_hosts: Vec<String>,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     #[serde(default = "default_limit")]
@@ -36,6 +42,9 @@ pub struct Config {
     /// Proxies whose X-Forwarded-For is believed (CIDRs or addresses).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// `trusted_proxies`, parsed.
+    #[serde(skip)]
+    pub proxies: crate::net::Proxies,
     /// Websocket connections one client address may hold. Missing or 0
     /// means 32; negative turns the cap off. Loopback and trusted proxies
     /// are never capped.
@@ -43,6 +52,10 @@ pub struct Config {
     pub max_conns_per_ip: i64,
     #[serde(skip)]
     pub path: PathBuf,
+    /// Mistakes found while loading that torii worked around: logged at
+    /// startup and shown on the owner's dashboard.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -65,7 +78,7 @@ pub struct Member {
     pub ingest: Option<bool>,
 }
 
-/// `[ingest]`. Zero or missing values take Go torii's defaults in [`Config::load`].
+/// `[ingest]`. Zero or missing values take the defaults in [`Config::load`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct Ingest {
     #[serde(default)]
@@ -93,6 +106,12 @@ pub struct Ingest {
     pub thread_completion: Option<bool>,
     #[serde(default)]
     pub comment_backfill: Option<bool>,
+    /// Stop fetching from other relays: the live feed, inbox and DM
+    /// subscriptions, backfill, reconcile, the web-of-trust lists,
+    /// hydration and thread completion. Clients, members' own posts and the
+    /// outbox carry on.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Default for Ingest {
@@ -110,6 +129,7 @@ impl Default for Ingest {
             avoid_dead_relays: true,
             thread_completion: None,
             comment_backfill: None,
+            paused: false,
         }
     }
 }
@@ -128,6 +148,21 @@ pub struct Tor {
     /// The hidden service's hostname file, to show the .onion address.
     #[serde(default)]
     pub onion_file: String,
+    /// Where the hidden service connects with a PROXY header for each
+    /// circuit (`HiddenServiceExportCircuitID haproxy`), so each onion
+    /// visitor is counted on its own. `TORII_ONION_LISTEN` overrides it.
+    #[serde(default)]
+    pub onion_listen: String,
+}
+
+impl Tor {
+    /// The onion listener's address, if there is one.
+    pub fn onion_listen(&self) -> Option<String> {
+        std::env::var("TORII_ONION_LISTEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(self.onion_listen.clone()).filter(|s| !s.trim().is_empty()))
+    }
 }
 
 impl Default for Tor {
@@ -136,6 +171,7 @@ impl Default for Tor {
             enabled: false,
             socks5: default_socks5(),
             onion_file: String::new(),
+            onion_listen: String::new(),
         }
     }
 }
@@ -149,7 +185,7 @@ fn default_socks5() -> String {
 pub struct Retention {
     #[serde(default)]
     pub default_days: u64,
-    /// 0 means no cap; missing means 10, as in Go torii.
+    /// 0 means no cap; missing means 10.
     #[serde(default = "default_global_max_gb")]
     pub global_max_gb: u64,
     #[serde(default)]
@@ -184,26 +220,8 @@ pub struct RetentionTier {
     pub kinds: Vec<u16>,
 }
 
-/// What torii ingests when `[ingest] kinds` is empty, as in Go torii.
-pub const DEFAULT_INGEST_KINDS: [u16; 19] = [
-    0, 3, 10002, // profiles, follow lists, relay lists
-    1,     // notes
-    6, 16,   // reposts
-    1111, // comments
-    7, 9735, // reactions, zaps
-    20,   // pictures
-    21, 22, 34235, 34236, // videos
-    9802,  // highlights
-    1337,  // code
-    30023, // articles
-    30818, // wiki
-    30402, // classifieds
-];
-
-/// The dashboard's three retention buckets.
-pub const TIER_NOTES: [u16; 6] = [1, 6, 16, 1111, 7, 9735];
-pub const TIER_MEDIA: [u16; 5] = [20, 21, 22, 34235, 34236];
-pub const TIER_LONG: [u16; 5] = [9802, 1337, 30023, 30818, 30402];
+use crate::kinds::{DEFAULT_INGEST, TIER_LONG, TIER_MEDIA, TIER_NOTES};
+use crate::util::{Locked as _, Shared as _};
 
 /// The default retention tiers: notes 30 days, media 90, long-form 365.
 fn default_tiers() -> Vec<RetentionTier> {
@@ -251,15 +269,62 @@ fn default_limit() -> usize {
 }
 
 fn default_map_size_gb() -> usize {
-    10
+    16
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text).context("parsing config")?;
+        let mut unknown = Vec::new();
+        let de = toml::Deserializer::parse(&text).context("parsing config")?;
+        let mut cfg: Config = serde_ignored::deserialize(de, |key| unknown.push(key.to_string()))
+            .context("parsing config")?;
         cfg.path = path.to_path_buf();
+        let w = &mut cfg.warnings;
+        for key in unknown {
+            w.push(format!(
+                "unknown setting `{key}` is ignored (misspelled, or not used by this version)"
+            ));
+        }
+        for m in &cfg.members {
+            if PublicKey::parse(&m.pubkey).is_err() {
+                w.push(format!(
+                    "member `{}` isn't a valid public key (npub or hex) and is left out",
+                    m.pubkey
+                ));
+            }
+        }
+        // A mistyped owner would quietly hand the relay to the first member.
+        if !cfg.dashboard.owner.trim().is_empty() && PublicKey::parse(&cfg.dashboard.owner).is_err()
+        {
+            anyhow::bail!(
+                "[dashboard] owner `{}` isn't a valid public key (npub or hex); fix it, or remove it to make the first member the owner",
+                cfg.dashboard.owner
+            );
+        }
+        if !cfg.dashboard.listen_addr.is_empty() && cfg.dashboard.listen_addr == cfg.listen_addr {
+            anyhow::bail!(
+                "[dashboard] listen_addr is the relay's own listen_addr ({}); leave it empty to serve the dashboard on the relay's port, or pick another",
+                cfg.listen_addr
+            );
+        }
+        cfg.trusted_proxies.retain(|p| {
+            let ok = crate::net::parse_prefix(p).is_some();
+            if !ok {
+                w.push(format!(
+                    "trusted_proxies entry `{p}` isn't an address or CIDR and is left out"
+                ));
+            }
+            ok
+        });
+        cfg.proxies = crate::net::Proxies::parse(&cfg.trusted_proxies);
+        if cfg.max_conns_per_ip > 100_000 {
+            w.push(format!(
+                "max_conns_per_ip {} is above the most allowed, 100000, and is capped there",
+                cfg.max_conns_per_ip
+            ));
+        }
         if cfg.max_query_limit == 0 {
             cfg.max_query_limit = default_limit();
         }
@@ -273,7 +338,7 @@ impl Config {
         };
         let i = &mut cfg.ingest;
         if i.kinds.is_empty() {
-            i.kinds = DEFAULT_INGEST_KINDS.to_vec();
+            i.kinds = DEFAULT_INGEST.to_vec();
         }
         fix(&mut i.refresh_minutes, 15, 1440);
         fix(&mut i.initial_lookback_hours, 6, 8760);
@@ -284,7 +349,7 @@ impl Config {
         let r = &mut cfg.retention;
         fix(&mut r.default_days, 90, 36500);
         fix(&mut r.gc_interval_minutes, 60, 10080);
-        // As in Go torii: no tiers means the default tiers, and a tier without
+        // No tiers means the default tiers, and a tier without
         // days uses default_days.
         if r.tiers.as_ref().is_none_or(Vec::is_empty) {
             r.tiers = Some(default_tiers());
@@ -321,8 +386,7 @@ impl Config {
         )
     }
 
-    /// Regular kinds that age out, with their windows in days, as Go torii
-    /// has it: every kind in a tier, and every ingested kind at the default
+    /// Regular kinds that age out, with their windows in days: every kind in a tier, and every ingested kind at the default
     /// window, except pinned ones. Other kinds (DMs among them) are never
     /// age-pruned.
     pub fn retention_windows(&self) -> std::collections::HashMap<u16, u64> {
@@ -344,6 +408,31 @@ impl Config {
     /// Bytes `[retention] global_max_gb` allows; 0 means no cap.
     pub fn global_max_bytes(&self) -> u64 {
         self.retention.global_max_gb << 30
+    }
+
+    /// Where retention starts pruning by size: `global_max_gb`, but never
+    /// past 90% of the store's map. Used pages can't exceed the map, and once
+    /// they reach it every write fails, deletes included, so the cap has to
+    /// act with room to spare.
+    /// `map` is the size the store was opened with (a changed map_size_gb
+    /// takes a restart).
+    pub fn prune_above_bytes(&self, map: u64) -> u64 {
+        let room = map / 10 * 9;
+        match self.global_max_bytes() {
+            0 => room,
+            cap => cap.min(room),
+        }
+    }
+
+    /// A note when `global_max_gb` reaches the map, so the map decides.
+    pub fn cap_warning(&self) -> Option<String> {
+        let cap = self.retention.global_max_gb;
+        (cap > 0 && cap as u128 >= self.map_size_gb as u128).then(|| {
+            format!(
+                "[retention] global_max_gb ({cap}) isn't smaller than map_size_gb ({}), so the store would fill before the cap; torii prunes at 90% of the map instead. Raise map_size_gb above the cap to use all of it.",
+                self.map_size_gb
+            )
+        })
     }
 
     /// The longest retention window: backfill goes no deeper.
@@ -374,7 +463,7 @@ impl Config {
             .collect()
     }
 
-    /// The owner: `[dashboard] owner`, else the first member (as in Go torii).
+    /// The owner: `[dashboard] owner`, else the first member.
     pub fn owner(&self) -> Option<PublicKey> {
         PublicKey::parse(&self.dashboard.owner)
             .ok()
@@ -394,71 +483,210 @@ fn fix<T: PartialEq + PartialOrd + Default + Copy>(v: &mut T, default: T, max: T
 
 /// Rewrite the `[[members]]` list in the config file, keeping everything else,
 /// including each kept member's own settings.
-pub fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
-    edit(path, |doc| {
-        set_members(doc, members);
-        Ok(())
-    })
+/// The running config: loaded once, shared, and loaded again only when the
+/// file changes (a dashboard or NIP-86 save, or a hand edit). Reading it is a
+/// pointer copy; at most once a second it also checks the file's modification
+/// time and size.
+pub struct Live {
+    path: std::path::PathBuf,
+    cur: std::sync::RwLock<std::sync::Arc<Config>>,
+    seen: std::sync::Mutex<Seen>,
 }
 
-/// Edit the config file as a TOML table, keeping every key the edit doesn't
-/// touch, then check the result still loads before it replaces the file.
-pub fn edit(path: &Path, f: impl FnOnce(&mut toml::Table) -> Result<()>) -> Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    let mut doc: toml::Table = toml::from_str(&text)?;
-    f(&mut doc)?;
-    let out = toml::to_string(&doc)?;
-    let _: Config = toml::from_str(&out).context("the edited config doesn't parse")?;
-    // Prefer a temp file and a rename. Under Docker the config is a bind-mounted
-    // file in a directory torii can't write, so fall back to writing in place,
-    // as Go torii does.
-    let tmp = path.with_extension("toml.tmp");
-    if std::fs::write(&tmp, &out).is_ok() {
-        if std::fs::rename(&tmp, path).is_ok() {
-            return Ok(());
+#[derive(Default)]
+struct Seen {
+    /// The file's modification time and size at the last load attempt.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    checked: Option<std::time::Instant>,
+}
+
+/// How often [`Live::changed`] looks at the file, unless asked to now.
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Live {
+    pub fn new(path: &Path, cfg: Config) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            cur: std::sync::RwLock::new(std::sync::Arc::new(cfg)),
+            seen: std::sync::Mutex::new(Seen {
+                stamp: stamp(path),
+                checked: Some(std::time::Instant::now()),
+            }),
         }
-        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::write(path, out)?;
+
+    /// The config in effect.
+    pub fn get(&self) -> std::sync::Arc<Config> {
+        self.cur.reading().clone()
+    }
+
+    /// If the file changed since it was last read, load it and return the
+    /// new config, which is then in effect. A file that no longer loads is
+    /// logged (once per error) and the settings in effect are kept, with a
+    /// warning for the owner's Overview. `now` skips the once-a-second limit.
+    pub fn changed(&self, now: bool) -> Option<std::sync::Arc<Config>> {
+        // Readers on the hot path don't queue up: if another is checking,
+        // the config in effect is current enough.
+        let mut seen = match self.seen.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if !now => return None,
+            Err(std::sync::TryLockError::WouldBlock) => self.seen.locked(),
+        };
+        if !now && seen.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
+            return None;
+        }
+        seen.checked = Some(std::time::Instant::now());
+        let st = stamp(&self.path);
+        if st == seen.stamp {
+            return None;
+        }
+        seen.stamp = st;
+        match Config::load(&self.path) {
+            Ok(cfg) => Some(self.set(cfg)),
+            Err(e) => {
+                eprintln!(
+                    "config: WARNING {} doesn't load ({e:#}); keeping the settings torii had",
+                    self.path.display()
+                );
+                let mut cfg = (*self.get()).clone();
+                cfg.warnings.retain(|w| !w.starts_with(NO_LOAD));
+                cfg.warnings.push(format!(
+                    "{NO_LOAD} ({e:#}); torii is using the settings it had"
+                ));
+                self.set(cfg);
+                None
+            }
+        }
+    }
+
+    /// Load the file now, as after torii saved it: an error is returned, and
+    /// the settings in effect are kept.
+    pub fn reload(&self) -> Result<std::sync::Arc<Config>> {
+        let mut seen = self.seen.locked();
+        let st = stamp(&self.path);
+        let cfg = Config::load(&self.path)?;
+        seen.stamp = st;
+        seen.checked = Some(std::time::Instant::now());
+        Ok(self.set(cfg))
+    }
+
+    fn set(&self, cfg: Config) -> std::sync::Arc<Config> {
+        let cfg = std::sync::Arc::new(cfg);
+        *self.cur.writing() = cfg.clone();
+        cfg
+    }
+}
+
+const NO_LOAD: &str = "the config file doesn't load";
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+#[cfg(test)]
+fn save_members(path: &Path, members: &[PublicKey]) -> Result<()> {
+    change_members(path, |m| *m = members.to_vec()).map(|_| ())
+}
+
+/// Change the member list as it is in the file, under the edit lock, so
+/// two changes at once both land. Returns the new list.
+pub fn change_members(path: &Path, f: impl FnOnce(&mut Vec<PublicKey>)) -> Result<Vec<PublicKey>> {
+    let mut out = Vec::new();
+    edit(path, |doc| {
+        let mut keys: Vec<PublicKey> = doc
+            .get("members")
+            .and_then(|i| i.as_array_of_tables())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.get("pubkey").and_then(|v| v.as_str()))
+                    .filter_map(|s| PublicKey::parse(s).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        f(&mut keys);
+        let list: Vec<(PublicKey, Option<bool>)> = keys.iter().map(|pk| (*pk, None)).collect();
+        set_members(doc, &list);
+        out = keys;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Edit the config file in place of its text, keeping its comments, key
+/// order and every key the edit doesn't touch; check the result still loads;
+/// then replace the file. Edits are serialized, so a dashboard save and a
+/// NIP-86 change at the same moment can't drop one another.
+pub fn edit(path: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+    static EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = EDITS.locked();
+    let text = std::fs::read_to_string(path)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing config")?;
+    f(&mut doc)?;
+    let out = doc.to_string();
+    let _: Config = toml::from_str(&out).context("the edited config doesn't parse")?;
+    write_file(path, out.as_bytes())
+}
+
+/// Replace a file's contents durably. Prefer a uniquely named temp file,
+/// synced, then a rename. Under Docker the config is a bind-mounted file in a
+/// directory torii can't write, where neither works: then keep a `.bak` and
+/// write in place, synced.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if crate::util::write_atomic(path, bytes).is_ok() {
+        return Ok(());
+    }
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    let _ = std::fs::copy(path, &bak);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     Ok(())
 }
 
-/// Replace `[[members]]` with `members`, keeping each kept member's settings.
-fn set_members(doc: &mut toml::Table, members: &[PublicKey]) {
-    let existing: Vec<toml::Table> = match doc.get("members") {
-        Some(toml::Value::Array(a)) => a.iter().filter_map(|v| v.as_table().cloned()).collect(),
-        _ => Vec::new(),
-    };
-    let list: Vec<toml::Value> = members
-        .iter()
-        .map(|pk| {
-            let kept = existing.iter().find(|t| {
-                t.get("pubkey")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| PublicKey::parse(s).ok())
-                    == Some(*pk)
-            });
-            let t = kept.cloned().unwrap_or_else(|| {
-                let mut t = toml::Table::new();
-                t.insert("pubkey".into(), toml::Value::String(pk.to_hex()));
-                t.insert("ingest".into(), toml::Value::Boolean(true));
-                t
-            });
-            toml::Value::Table(t)
-        })
-        .collect();
-    doc.insert("members".into(), toml::Value::Array(list));
+/// Replace `[[members]]` with `members`, keeping each kept member's entry as
+/// it was written (settings and comments).
+pub fn set_members(doc: &mut toml_edit::DocumentMut, members: &[(PublicKey, Option<bool>)]) {
+    let existing: Vec<toml_edit::Table> = doc
+        .get("members")
+        .and_then(|i| i.as_array_of_tables())
+        .map(|a| a.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut list = toml_edit::ArrayOfTables::new();
+    for (pk, ingest) in members {
+        let kept = existing.iter().find(|t| {
+            t.get("pubkey")
+                .and_then(|v| v.as_str())
+                .and_then(|s| PublicKey::parse(s).ok())
+                == Some(*pk)
+        });
+        let mut t = kept.cloned().unwrap_or_else(|| {
+            let mut t = toml_edit::Table::new();
+            t["pubkey"] = toml_edit::value(pk.to_hex());
+            t["ingest"] = toml_edit::value(true);
+            t
+        });
+        if let Some(on) = ingest {
+            t["ingest"] = toml_edit::value(*on);
+        }
+        list.push(t);
+    }
+    doc.insert("members", toml_edit::Item::ArrayOfTables(list));
 }
 
-/// The table at `key` in `doc`, created if missing.
-pub fn table<'a>(doc: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
-    let v = doc
-        .entry(key)
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if !v.is_table() {
-        *v = toml::Value::Table(toml::Table::new());
+/// The table at `key` in `doc`, created if missing or not a table.
+pub fn table<'a>(doc: &'a mut toml_edit::DocumentMut, key: &str) -> &'a mut toml_edit::Table {
+    if !doc.get(key).is_some_and(toml_edit::Item::is_table) {
+        doc.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
     }
-    v.as_table_mut().unwrap()
+    doc[key].as_table_mut().expect("just made a table")
 }
 
 #[cfg(test)]
@@ -519,5 +747,215 @@ mod tests {
         assert_eq!(w.get(&1337), Some(&365));
         assert_eq!(w.get(&1059), None, "DMs never age out");
         assert_eq!(w.get(&0), None, "profiles are replaceable");
+    }
+
+    /// Under Docker the config is a bind-mounted file in a directory torii
+    /// can't write: the temp-and-rename fails, so the file is written in
+    /// place, with a `.bak` of what was there.
+    #[test]
+    fn a_config_in_a_read_only_directory_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("torii-cfg-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.toml");
+        std::fs::write(&p, "old = 1\n").unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root (as in a build container) writes anyway, so there is no
+        // fallback to see.
+        if std::fs::File::create(d.join("probe")).is_ok() {
+            eprintln!("skipped: running with the privilege to write a read-only directory");
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let r = write_file(&p, b"new = 2\n");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        r.unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new = 2\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn edits_keep_comments_and_order() {
+        let dir = std::env::temp_dir().join(format!("torii-config-c-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let a = nostr::prelude::Keys::generate().public_key();
+        std::fs::write(
+            &path,
+            "# torii's config\nlisten_addr = \"127.0.0.1:1\"  # where it listens\n\n# the people\n[[members]]\npubkey = \"PK\"\n\n[retention]\n# keep notes a month\ndefault_days = 30\n"
+                .replace("PK", &a.to_hex()),
+        )
+        .unwrap();
+        let b = nostr::prelude::Keys::generate().public_key();
+        save_members(&path, &[a, b]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for kept in [
+            "# torii's config",
+            "# where it listens",
+            "# the people",
+            "# keep notes a month",
+        ] {
+            assert!(text.contains(kept), "lost {kept:?}:\n{text}");
+        }
+        assert!(
+            text.find("listen_addr").unwrap() < text.find("[retention]").unwrap(),
+            "{text}"
+        );
+        assert!(text.contains(&b.to_hex()));
+    }
+
+    #[test]
+    fn member_changes_at_the_same_time_all_land() {
+        let dir = std::env::temp_dir().join(format!("torii-config-m-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "listen_addr = \"127.0.0.1:1\"\n").unwrap();
+        let keys: Vec<PublicKey> = (0..16)
+            .map(|_| nostr::prelude::Keys::generate().public_key())
+            .collect();
+        std::thread::scope(|s| {
+            for k in &keys {
+                let path = &path;
+                s.spawn(move || change_members(path, |m| m.push(*k)).unwrap());
+            }
+        });
+        let cfg = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let got = cfg.member_keys();
+        assert_eq!(got.len(), keys.len(), "a concurrent change was lost");
+        assert!(keys.iter().all(|k| got.contains(k)));
+    }
+
+    fn load_text(name: &str, text: &str) -> Result<Config> {
+        let dir = std::env::temp_dir().join(format!("torii-config-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let cfg = Config::load(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn the_example_configs_load_without_warnings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Both match the defaults, and neither sets the default lists, so a
+        // change to those reaches everyone who started from them.
+        let bare = load_text("bare", "").unwrap();
+        let settled = |c: &Config| {
+            let i = &c.ingest;
+            let mut w: Vec<_> = c.retention_windows().into_iter().collect();
+            w.sort_unstable();
+            format!(
+                "{:?} {} {} {} {} {} {} {} {} {} {} {w:?} {:?}",
+                i.kinds,
+                i.refresh_minutes,
+                i.initial_lookback_hours,
+                i.backfill_page_size,
+                i.backfill_max_pages,
+                i.max_authors_per_req,
+                i.negentropy_sync,
+                i.reconcile_hours,
+                i.avoid_dead_relays,
+                c.retention.default_days,
+                c.retention.global_max_gb,
+                c.discovery.relays,
+            )
+        };
+        for name in ["config.example.toml", "config.docker.toml.example"] {
+            let cfg = Config::load(&root.join(name)).unwrap();
+            assert!(cfg.warnings.is_empty(), "{name}: {:?}", cfg.warnings);
+            assert_eq!(
+                settled(&cfg),
+                settled(&bare),
+                "{name} differs from the defaults"
+            );
+            let doc: toml_edit::DocumentMut = std::fs::read_to_string(root.join(name))
+                .unwrap()
+                .parse()
+                .unwrap();
+            for (table, key) in [
+                ("ingest", "kinds"),
+                ("retention", "tiers"),
+                ("discovery", "relays"),
+            ] {
+                assert!(
+                    doc.get(table).and_then(|t| t.get(key)).is_none(),
+                    "{name} pins {table}.{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn config_mistakes_are_named() {
+        let pk = nostr::prelude::Keys::generate().public_key().to_hex();
+        let cfg = load_text(
+            "warn",
+            &format!(
+                "max_conns_per_ip = 200000\ntrusted_proxies = [\"10.0.0.0/8\", \"10.0.0.0/33\", \"proxy.lan\"]\n\n[ingest]\nwot_inbx = false\n\n[retenton]\ndefault_days = 3\n\n[[members]]\npubkey = \"{pk}\"\n\n[[members]]\npubkey = \"npub1nope\"\n"
+            ),
+        )
+        .unwrap();
+        let all = cfg.warnings.join("\n");
+        for want in [
+            "ingest.wot_inbx",
+            "retenton",
+            "npub1nope",
+            "10.0.0.0/33",
+            "proxy.lan",
+            "200000",
+        ] {
+            assert!(all.contains(want), "no warning about {want}:\n{all}");
+        }
+        assert_eq!(cfg.warnings.len(), 6, "{all}");
+        assert_eq!(cfg.trusted_proxies, vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(cfg.max_conns_per_ip, 100_000);
+    }
+
+    #[test]
+    fn a_bad_owner_or_a_shared_dashboard_address_refuses_to_load() {
+        let e = load_text("owner", "[dashboard]\nowner = \"npub1typo\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("owner"), "{e:#}");
+        let e = load_text(
+            "listen",
+            "listen_addr = \"127.0.0.1:4000\"\n[dashboard]\nlisten_addr = \"127.0.0.1:4000\"\n",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("listen_addr"), "{e:#}");
+    }
+
+    #[test]
+    fn a_config_that_stops_loading_keeps_the_old_settings_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("torii-config-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "max_query_limit = 77\n").unwrap();
+        let live = Live::new(&path, Config::load(&path).unwrap());
+        assert!(
+            live.changed(true).is_none(),
+            "an unchanged file was loaded again"
+        );
+
+        std::fs::write(&path, "max_query_limit = [\n").unwrap();
+        assert!(live.changed(true).is_none());
+        let cfg = live.get();
+        assert_eq!(cfg.max_query_limit, 77);
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("doesn't load")),
+            "{:?}",
+            cfg.warnings
+        );
+        assert!(live.reload().is_err());
+
+        std::fs::write(&path, "max_query_limit = 88\n").unwrap();
+        let cfg = live.changed(true).expect("the fixed file wasn't loaded");
+        assert_eq!(cfg.max_query_limit, 88);
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        assert_eq!(live.get().max_query_limit, 88);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

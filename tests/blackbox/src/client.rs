@@ -74,6 +74,18 @@ impl Client {
         Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
     }
 
+    /// Connect to `addr` as Tor's hidden service does with
+    /// `HiddenServiceExportCircuitID haproxy`: a PROXY header naming the
+    /// circuit's address `client` first, then the websocket for `url`.
+    pub async fn connect_proxied(addr: &str, url: &str, client: &str) -> Result<Self> {
+        use tokio::io::AsyncWriteExt;
+        let mut tcp = TcpStream::connect(addr).await.with_context(|| format!("connect {addr}"))?;
+        tcp.write_all(format!("PROXY TCP6 {client} ::1 1 80\r\n").as_bytes()).await?;
+        let (ws, _) =
+            tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(tcp)).await.context("websocket over the PROXY header")?;
+        Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
+    }
+
     /// The URL this client connected to (what a NIP-42 `relay` tag should carry).
     pub fn url(&self) -> &str {
         &self.url
@@ -109,6 +121,8 @@ impl Client {
 
     /// Wait for a message matching `pred`, keeping everything else in the backlog
     /// so later waits can still see it.
+    /// Errors with [`TIMED_OUT`] when nothing matched in time; any other
+    /// error is the connection failing.
     pub async fn wait_for<F>(&mut self, timeout: Duration, pred: F) -> Result<Value>
     where
         F: Fn(&Value) -> bool,
@@ -120,10 +134,10 @@ impl Client {
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                bail!("timed out waiting for a matching message");
+                bail!(TIMED_OUT);
             }
             match self.read(left).await? {
-                None => bail!("timed out waiting for a matching message"),
+                None => bail!(TIMED_OUT),
                 Some(v) if pred(&v) => return Ok(v),
                 Some(v) => self.backlog.push_back(v),
             }
@@ -248,13 +262,16 @@ impl Client {
     }
 
     /// Wait for the next live event on `sub`, or None after `timeout`.
+    /// None only on a timeout: a dropped connection panics, so it can't pass
+    /// for "nothing arrived".
     pub async fn next_live(&mut self, sub: &str, timeout: Duration) -> Option<Value> {
-        self.wait_for(timeout, |v| v[0] == "EVENT" && v[1] == sub).await.ok().map(|v| v[2].clone())
+        timed_out(self.wait_for(timeout, |v| v[0] == "EVENT" && v[1] == sub).await).map(|v| v[2].clone())
     }
 
     /// Wait for the live event with `id` on `sub`.
+    /// False only on a timeout, as for [`Self::next_live`].
     pub async fn live_has(&mut self, sub: &str, id: &str, timeout: Duration) -> bool {
-        self.wait_for(timeout, |v| v[0] == "EVENT" && v[1] == sub && v[2]["id"] == id).await.is_ok()
+        timed_out(self.wait_for(timeout, |v| v[0] == "EVENT" && v[1] == sub && v[2]["id"] == id).await).is_some()
     }
 
     /// NIP-45 COUNT.
@@ -327,5 +344,17 @@ impl Client {
             }
         }
         bail!("negentropy did not converge")
+    }
+}
+
+/// What [`Client::wait_for`] says when nothing matched in time.
+pub const TIMED_OUT: &str = "timed out waiting for a matching message";
+
+/// The value, None on a timeout, and a panic on any other error.
+fn timed_out(r: Result<Value>) -> Option<Value> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) if e.to_string() == TIMED_OUT => None,
+        Err(e) => panic!("the connection failed while waiting for a live event: {e:#}"),
     }
 }

@@ -1,5 +1,4 @@
-//! Conversations a member is part of, as Go torii's thread.go and
-//! comments.go handle them.
+//! Conversations a member is part of.
 //!
 //! Thread completion: fetching a reply's parent and root (hydrate.rs) isn't
 //! the whole conversation. Replies that don't tag the member never reach the
@@ -25,6 +24,7 @@ use std::time::Duration;
 use nostr::prelude::*;
 use tokio::sync::mpsc;
 
+use crate::util::Locked as _;
 use crate::{AppState, net, pool};
 
 const MAX_EVENTS: usize = 300;
@@ -34,7 +34,11 @@ const MAX_RELAYS: usize = 8;
 const E_CHUNK: usize = 50;
 const WORKERS: usize = 2;
 const QUEUE: usize = 256;
+/// One fetch from the member's relays.
 const TIMEOUT: Duration = Duration::from_secs(25);
+/// One whole job: the relay lookup and every round's fetches. What a job
+/// finds is granted as it goes, so running out of time loses nothing found.
+const JOB_TIMEOUT: Duration = Duration::from_secs(180);
 const FLUSH: Duration = Duration::from_secs(10);
 /// Addressable kinds that carry comment threads: articles, wiki pages,
 /// classifieds, videos.
@@ -79,7 +83,9 @@ impl Threads {
     /// followed; otherwise the thread is rooted at `ev` itself.
     pub fn enqueue(&self, state: &AppState, member: PublicKey, ev: &Event, trust_root: bool) {
         let k = ev.kind.as_u16();
-        if (k != 1 && k != 1111) || !state.config().ingest.thread_completion.unwrap_or(true) {
+        if !crate::kinds::is_threadable(k)
+            || !state.config().ingest.thread_completion.unwrap_or(true)
+        {
             return;
         }
         let mut root = ev.id;
@@ -91,10 +97,7 @@ impl Threads {
             }
             ancestors.extend(parent(ev));
         }
-        if !state
-            .hydrator
-            .first_time(&format!("thread:{member}:{root}"))
-        {
+        if !state.hydrator.first_time(&thread_key(member, root)) {
             return;
         }
         let _ = self.tx.try_send(Job::Thread {
@@ -116,6 +119,11 @@ impl Threads {
             }
         }
     }
+}
+
+/// The key that marks a thread as fetched for a member.
+fn thread_key(member: PublicKey, root: EventId) -> String {
+    format!("thread:{member}:{root}")
 }
 
 /// Event-id tags named `name`, as slices.
@@ -155,7 +163,7 @@ fn parent(ev: &Event) -> Option<EventId> {
 
 /// Start the workers, the comment sweep and the writer.
 pub fn start(state: Arc<AppState>) {
-    let Some(rx) = state.threads.rx.lock().unwrap().take() else {
+    let Some(rx) = state.threads.rx.locked().take() else {
         return;
     };
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -166,7 +174,22 @@ pub fn start(state: Arc<AppState>) {
                 let Some(job) = rx.lock().await.recv().await else {
                     return;
                 };
-                let _ = tokio::time::timeout(TIMEOUT, run(&state, job)).await;
+                let retry = match &job {
+                    Job::Thread { member, root, .. } => Some(thread_key(*member, *root)),
+                    Job::Comments { .. } => None,
+                };
+                // Paused: skip it, as unfinished, so the next note in the
+                // thread asks again.
+                let skipped = state.paused();
+                if (skipped
+                    || tokio::time::timeout(JOB_TIMEOUT, run(&state, job))
+                        .await
+                        .is_err())
+                    && let Some(key) = retry
+                {
+                    // Unfinished: the next note in this thread tries again.
+                    state.hydrator.forget(&key);
+                }
             }
         });
     }
@@ -190,7 +213,7 @@ pub fn start(state: Arc<AppState>) {
 /// Save thread context and kept comments if they changed.
 pub fn flush(state: &AppState) {
     if let Some(b) = state.view.threads_json_if_changed() {
-        crate::personal::save_atomic(&state.personal.threads_path(), &b);
+        let _ = crate::personal::save_atomic(&state.personal.threads_path(), &b);
     }
     state.personal.flush_comments();
 }
@@ -223,8 +246,8 @@ async fn fetch_thread(
 ) {
     let mut known: HashSet<EventId> = HashSet::from([root]);
     let mut frontier = vec![root];
-    let mut allow = ancestors;
     let view = state.view.clone();
+    view.allow_thread(member, &ancestors);
     for _ in 0..MAX_ROUNDS {
         if frontier.is_empty() || known.len() >= MAX_EVENTS {
             break;
@@ -234,21 +257,26 @@ async fn fetch_thread(
             let f = Filter::new()
                 .kinds([Kind::TextNote, Kind::Comment])
                 .events(chunk.to_vec());
+            let mut found = Vec::new();
             for ev in pool::fetch_many(relays, &f, TIMEOUT).await {
                 if !known.insert(ev.id) {
                     continue;
                 }
                 tokio::task::block_in_place(|| view.ingest(&ev));
-                allow.push(ev.id);
-                next.push(ev.id);
+                found.push(ev.id);
                 if known.len() >= MAX_EVENTS {
-                    break 'chunks;
+                    break;
                 }
+            }
+            // Granted chunk by chunk, so a job cut short keeps what it found.
+            view.allow_thread(member, &found);
+            next.extend(found);
+            if known.len() >= MAX_EVENTS {
+                break 'chunks;
             }
         }
         frontier = next;
     }
-    view.allow_thread(member, &allow);
 }
 
 /// The comments on one of a member's articles, under either tag spelling.
@@ -281,9 +309,11 @@ async fn fetch_comments(state: &AppState, member: PublicKey, coord: &str, relays
             tokio::task::block_in_place(|| view.ingest(&ev));
             ids.push(ev.id);
         }
+        // Granted after each query, so a job cut short keeps what it found.
+        view.allow_thread(member, &ids);
+        state.personal.protect_comments(coord, &ids);
+        ids.clear();
     }
-    view.allow_thread(member, &ids);
-    state.personal.protect_comments(coord, &ids);
 }
 
 fn cites(ev: &Event, coord: &str) -> bool {
@@ -297,7 +327,7 @@ fn cites(ev: &Event, coord: &str) -> bool {
 /// comments on articles that are gone.
 fn sweep_comments(state: &AppState) {
     let cfg = state.config();
-    if !cfg.ingest.comment_backfill.unwrap_or(true) {
+    if !cfg.ingest.comment_backfill.unwrap_or(true) || cfg.ingest.paused {
         return;
     }
     for member in cfg.member_keys() {
@@ -337,17 +367,7 @@ async fn relays_for(state: &AppState, member: PublicKey) -> Vec<String> {
     if urls.is_empty() {
         urls = state.config().discovery_relays();
     }
-    let self_host = state.outbox.self_host();
-    let mut out: Vec<String> = Vec::new();
-    for u in urls {
-        if let Some(n) = net::normalize(&u)
-            && net::plausible(&n)
-            && (self_host.is_empty() || !n.contains(self_host))
-            && !out.contains(&n)
-        {
-            out.push(n);
-        }
-    }
+    let mut out = net::relay_targets(&state.own, urls);
     out.truncate(MAX_RELAYS);
     out
 }

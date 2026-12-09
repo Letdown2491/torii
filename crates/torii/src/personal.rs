@@ -1,14 +1,13 @@
 //! Per-member state the dashboard keeps beside the store: dismissed inbox
 //! items, references decrypted from private lists, and where recent posts
-//! were delivered. Each lives in a JSON file in the data dir, with Go torii's
-//! file names and formats, so state carries over when a data dir moves from
-//! the Go build to this one.
+//! were delivered. Each lives in a JSON file in the data dir, with the
+//! file names and formats 0.38 used, so state carried over on the upgrade.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::util::Locked as _;
 use nostr::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,13 +44,16 @@ struct PrivateRefs {
 pub struct Personal {
     dir: PathBuf,
     /// Comments kept as long as the article they're on: coordinate ->
-    /// comment id hex -> true (Go torii's protectedcomments.json).
+    /// comment id hex -> true (protectedcomments.json).
     comments: Mutex<HashMap<String, HashMap<String, bool>>>,
     comments_dirty: std::sync::atomic::AtomicBool,
     /// member hex -> event id hex -> true
     dismissed: Mutex<HashMap<String, HashMap<String, bool>>>,
     private: Mutex<HashMap<String, PrivateRefs>>,
     blasts: Mutex<HashMap<String, Vec<BlastRecord>>>,
+    /// Deliveries are recorded for every post, so they're saved on a timer
+    /// ([`Self::save_blasts`]), not each time.
+    blasts_dirty: std::sync::atomic::AtomicBool,
 }
 
 const DISMISSED: &str = "dismissed.json";
@@ -62,6 +64,9 @@ const COMMENTS: &str = "protectedcomments.json";
 pub const THREADS: &str = "threads.json";
 /// Articles whose comments are kept, in all.
 const MAX_PROTECTED_COORDS: usize = 2000;
+/// Comments kept per article. A sweep fetches at most 300 at a time, and
+/// merges them in, so this bounds what years of sweeps can add up to.
+const MAX_COMMENTS_PER_COORD: usize = 5000;
 
 impl Personal {
     pub fn load(dir: &Path) -> Self {
@@ -72,6 +77,7 @@ impl Personal {
             dismissed: Mutex::new(load_json(&dir.join(DISMISSED))),
             private: Mutex::new(load_json(&dir.join(PRIVATE))),
             blasts: Mutex::new(load_json(&dir.join(BLASTS))),
+            blasts_dirty: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -82,27 +88,24 @@ impl Personal {
 
     /// Hide an inbox item from one member's inbox page. The event stays: it
     /// may be in someone else's view. Ignored past the cap.
-    pub fn dismiss(&self, member: &PublicKey, id: &EventId) {
+    pub fn dismiss(&self, member: &PublicKey, id: &EventId) -> std::io::Result<()> {
         let snapshot = {
-            let mut d = self.dismissed.lock().unwrap();
+            let mut d = self.dismissed.locked();
             let mine = d.entry(member.to_hex()).or_default();
             let id = id.to_hex();
             if !mine.contains_key(&id) && mine.len() >= MAX_DISMISSED_PER_MEMBER {
-                return;
+                return Ok(());
             }
             mine.insert(id, true);
-            serde_json::to_vec(&*d)
+            serde_json::to_vec(&*d)?
         };
-        if let Ok(b) = snapshot {
-            save_atomic(&self.dir.join(DISMISSED), &b);
-        }
+        save_atomic(&self.dir.join(DISMISSED), &snapshot)
     }
 
     /// The ids a member has dismissed.
     pub fn dismissed(&self, member: &PublicKey) -> HashSet<EventId> {
         self.dismissed
-            .lock()
-            .unwrap()
+            .locked()
             .get(&member.to_hex())
             .into_iter()
             .flat_map(|m| m.keys())
@@ -113,7 +116,11 @@ impl Personal {
     /// Replace a member's private-list references with the e and a tags the
     /// dashboard decrypted. Replacing, not merging, lets a removed bookmark
     /// lose its protection on the next sync.
-    pub fn set_private_refs(&self, member: &PublicKey, tags: Vec<Vec<String>>) {
+    pub fn set_private_refs(
+        &self,
+        member: &PublicKey,
+        tags: Vec<Vec<String>>,
+    ) -> std::io::Result<()> {
         let mut seen = HashSet::new();
         let kept: Vec<Vec<String>> = tags
             .into_iter()
@@ -122,32 +129,39 @@ impl Personal {
             .take(MAX_PRIVATE_REFS_PER_MEMBER)
             .collect();
         let snapshot = {
-            let mut p = self.private.lock().unwrap();
+            let mut p = self.private.locked();
             p.insert(member.to_hex(), PrivateRefs { tags: kept });
-            serde_json::to_vec(&*p)
+            serde_json::to_vec(&*p)?
         };
-        if let Ok(b) = snapshot {
-            save_atomic(&self.dir.join(PRIVATE), &b);
-        }
+        save_atomic(&self.dir.join(PRIVATE), &snapshot)
     }
 
     /// Keep `ids`, the current comments on the article at `coord`, from
     /// retention. Replaces the article's set, so removed comments drop out.
     pub fn protect_comments(&self, coord: &str, ids: &[EventId]) {
-        let mut c = self.comments.lock().unwrap();
+        let mut c = self.comments.locked();
         if !c.contains_key(coord) && c.len() >= MAX_PROTECTED_COORDS {
             eprintln!(
                 "comments: at the {MAX_PROTECTED_COORDS}-coordinate protection cap; {coord} not kept past pruning"
             );
             return;
         }
+        // Merged, never replaced: a sweep that reaches no relay, or only
+        // some, finds less than is kept, and that mustn't unprotect the rest.
+        // Coordinates go only when their article does (`forget_articles`).
         if ids.is_empty() {
-            c.remove(coord);
-        } else {
-            c.insert(
-                coord.to_string(),
-                ids.iter().map(|i| (i.to_hex(), true)).collect(),
-            );
+            return;
+        }
+        let kept = c.entry(coord.to_string()).or_default();
+        let before = kept.len();
+        for id in ids {
+            if kept.len() >= MAX_COMMENTS_PER_COORD {
+                break;
+            }
+            kept.insert(id.to_hex(), true);
+        }
+        if kept.len() == before {
+            return;
         }
         self.comments_dirty
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -156,7 +170,7 @@ impl Personal {
     /// Stop keeping comments on a member's articles that are gone.
     pub fn forget_articles(&self, member: &PublicKey, live: &HashSet<String>) {
         let hex = member.to_hex();
-        let mut c = self.comments.lock().unwrap();
+        let mut c = self.comments.locked();
         let before = c.len();
         c.retain(|coord, _| coord.split(':').nth(1) != Some(hex.as_str()) || live.contains(coord));
         if c.len() != before {
@@ -173,9 +187,9 @@ impl Personal {
         {
             return;
         }
-        let bytes = serde_json::to_vec(&*self.comments.lock().unwrap());
+        let bytes = serde_json::to_vec(&*self.comments.locked());
         if let Ok(b) = bytes {
-            save_atomic(&self.dir.join(COMMENTS), &b);
+            let _ = save_atomic(&self.dir.join(COMMENTS), &b);
         }
     }
 
@@ -186,8 +200,7 @@ impl Personal {
     /// Every member's private-list references, to fetch at startup.
     pub fn all_private_refs(&self) -> Vec<Vec<String>> {
         self.private
-            .lock()
-            .unwrap()
+            .locked()
             .values()
             .flat_map(|r| r.tags.iter().cloned())
             .collect()
@@ -199,8 +212,7 @@ impl Personal {
     pub fn protected_ids(&self) -> HashSet<EventId> {
         let mut out: HashSet<EventId> = self
             .private
-            .lock()
-            .unwrap()
+            .locked()
             .values()
             .flat_map(|r| r.tags.iter())
             .filter(|t| t[0] == "e")
@@ -208,8 +220,7 @@ impl Personal {
             .collect();
         out.extend(
             self.comments
-                .lock()
-                .unwrap()
+                .locked()
                 .values()
                 .flat_map(|ids| ids.keys())
                 .filter_map(|h| EventId::from_hex(h).ok()),
@@ -239,26 +250,39 @@ impl Personal {
             failed: failed.len(),
             relays: (!relays.is_empty()).then_some(relays),
         };
-        let snapshot = {
-            let mut b = self.blasts.lock().unwrap();
-            let ring = b.entry(rec.pubkey.clone()).or_default();
-            ring.push(rec);
-            if ring.len() > BLAST_HISTORY {
-                let extra = ring.len() - BLAST_HISTORY;
-                ring.drain(..extra);
-            }
-            serde_json::to_vec(&*b)
-        };
-        if let Ok(b) = snapshot {
-            save_atomic(&self.dir.join(BLASTS), &b);
+        let mut b = self.blasts.locked();
+        let ring = b.entry(rec.pubkey.clone()).or_default();
+        ring.push(rec);
+        if ring.len() > BLAST_HISTORY {
+            let extra = ring.len() - BLAST_HISTORY;
+            ring.drain(..extra);
+        }
+        self.blasts_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Save the delivery records if they changed since the last save.
+    pub fn save_blasts(&self) {
+        if !self
+            .blasts_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let snapshot = serde_json::to_vec(&*self.blasts.locked());
+        if let Ok(b) = snapshot
+            && save_atomic(&self.dir.join(BLASTS), &b).is_err()
+        {
+            // Try again next time.
+            self.blasts_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// A member's recent deliveries, by event id.
     pub fn blasts(&self, member: &PublicKey) -> HashMap<String, BlastRecord> {
         self.blasts
-            .lock()
-            .unwrap()
+            .locked()
             .get(&member.to_hex())
             .into_iter()
             .flatten()
@@ -274,31 +298,125 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
         return T::default();
     };
     serde_json::from_slice(&b).unwrap_or_else(|e| {
-        eprintln!(
-            "state: {} is corrupt and is being ignored ({e}); it will be overwritten on the next save",
-            path.display()
-        );
+        set_aside(path, &e.to_string());
         T::default()
     })
 }
 
-/// Write through a unique temp file, synced, then renamed into place.
-pub fn save_atomic(path: &Path, bytes: &[u8]) {
-    let tmp = path.with_extension(format!("{}.tmp", crate::dashboard::random_hex::<6>()));
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        if let Some(dir) = path.parent()
-            && let Ok(d) = std::fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        eprintln!("state: cannot write {}: {e}", path.display());
+/// Move a state file that doesn't parse out of the way, so the next save
+/// doesn't overwrite what might still be recovered by hand.
+pub fn set_aside(path: &Path, why: &str) {
+    let mut to = path.as_os_str().to_os_string();
+    to.push(format!(
+        ".corrupt-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    ));
+    let to = PathBuf::from(to);
+    match std::fs::rename(path, &to) {
+        Ok(()) => eprintln!(
+            "state: WARNING {} doesn't parse ({why}); moved it to {} and starting empty",
+            path.display(),
+            to.display()
+        ),
+        Err(e) => eprintln!(
+            "state: WARNING {} doesn't parse ({why}) and couldn't be moved aside ({e}); the next save will overwrite it",
+            path.display()
+        ),
+    }
+}
+
+/// Write a state file durably (see [`crate::util::write_atomic`]), logging
+/// a failure.
+pub fn save_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::util::write_atomic(path, bytes)
+        .inspect_err(|e| eprintln!("state: cannot write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+
+    #[test]
+    fn a_sweep_that_finds_nothing_keeps_the_protection() {
+        let dir = std::env::temp_dir().join(format!("torii-personal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Personal::load(&dir);
+        let coord = "30023:aa:article";
+        let (a, b) = (
+            EventId::from_byte_array([0; 32]),
+            EventId::from_byte_array([1; 32]),
+        );
+        p.protect_comments(coord, &[a]);
+        // Relays down: nothing found.
+        p.protect_comments(coord, &[]);
+        // One relay only: part of what is kept.
+        p.protect_comments(coord, &[b]);
+        let kept = p.protected_ids();
+        assert!(kept.contains(&a) && kept.contains(&b), "{kept:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod state_file_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("torii-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_set_aside_not_overwritten() {
+        let d = dir("corrupt");
+        let p = d.join("state.json");
+        std::fs::write(&p, b"{ not json").unwrap();
+        let got: BTreeMap<String, u32> = load_json(&p);
+        assert!(got.is_empty());
+        assert!(
+            !p.exists(),
+            "the corrupt file was left where the next save would overwrite it"
+        );
+        let aside: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            aside.iter().any(|n| n.starts_with("state.json.corrupt-")),
+            "{aside:?}"
+        );
+        let kept = std::fs::read(d.join(&aside[0])).unwrap();
+        assert_eq!(kept, b"{ not json");
+        // A missing file is normal, and leaves nothing behind.
+        let none: BTreeMap<String, u32> = load_json(&d.join("missing.json"));
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_save_is_an_error_and_leaves_no_temp_file() {
+        let d = dir("unwritable");
+        let p = d.join("no-such-dir").join("state.json");
+        assert!(
+            save_atomic(&p, b"{}").is_err(),
+            "a save into a missing directory reported success"
+        );
+        let ok = d.join("state.json");
+        save_atomic(&ok, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read(&ok).unwrap(), b"{\"a\":1}");
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "temp files left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

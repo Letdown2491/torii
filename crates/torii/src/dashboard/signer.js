@@ -14,6 +14,9 @@ const NIP46_KIND = 24133;
 // deletions, follows, and decrypting private lists.
 const PERMS = 'sign_event:27235,sign_event:10002,sign_event:10050,sign_event:5,sign_event:3,nip44_decrypt,nip04_decrypt';
 const STORE_KEY = 'torii.nip46';
+// A remembered session (localStorage) ends after this long; otherwise the
+// session lives in sessionStorage and ends with the tab.
+const REMEMBER_MS = 30 * 24 * 3600 * 1000;
 const CONNECT_TIMEOUT = 5 * 60 * 1000; // time to approve on a phone
 const REQUEST_TIMEOUT = 2 * 60 * 1000;
 const SWITCH_TIMEOUT = 15 * 1000; // a signer that predates switch_relays may never answer
@@ -221,8 +224,9 @@ class Relays {
 // ---- the session with one remote signer ----
 class Session {
   // remote: the signer's pubkey, or null until a nostrconnect:// reply names it.
-  constructor({ sk, relays, remote, user, secret, onAuthUrl }) {
+  constructor({ sk, relays, remote, user, secret, onAuthUrl, remember, expires }) {
     this.sk = sk; this.pub = hex(schnorr.getPublicKey(sk));
+    this.remember = !!remember; this.expires = expires || null;
     this.relayUrls = relays; this.remote = remote || null; this.user = user || null;
     this.secret = secret || null; this.onAuthUrl = onAuthUrl || (() => {});
     this.pending = new Map(); this.keys = new Map();
@@ -237,9 +241,13 @@ class Session {
   async receive(ev) {
     if (!ev || ev.kind !== NIP46_KIND || !(await verified(ev))) return;
     if (this.remote && ev.pubkey !== this.remote) return;
+    // Before the signer is known, only a handshake in progress listens, and
+    // a stranger's key isn't cached: a flood of events can't grow memory.
+    if (!this.remote && !this.waiting) return;
+    const key = this.remote ? await this.convKey(ev.pubkey) : null;
     let msg;
     try {
-      const text = ev.content.includes('?iv=') ? await nip04Decrypt(this.sk, ev.pubkey, ev.content) : await nip44.decrypt(await this.convKey(ev.pubkey), ev.content);
+      const text = ev.content.includes('?iv=') ? await nip04Decrypt(this.sk, ev.pubkey, ev.content) : await nip44.decrypt(key || await nip44.conversationKey(this.sk, ev.pubkey), ev.content);
       msg = JSON.parse(text);
     } catch (e) { return; }
     if (!msg || typeof msg.id !== 'string') return;
@@ -335,8 +343,37 @@ function relayList(list) {
   return out;
 }
 
+// The session key can ask the signer to decrypt the member's DMs, so it is
+// kept only as long as asked: for this tab, or (remembered) 30 days.
 function save(s) {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ sk: hex(s.sk), relays: s.relayUrls, remote: s.remote, user: s.user })); } catch (e) {}
+  const rec = { sk: hex(s.sk), relays: s.relayUrls, remote: s.remote, user: s.user };
+  try {
+    if (s.remember) {
+      if (!s.expires) s.expires = Date.now() + REMEMBER_MS;
+      localStorage.setItem(STORE_KEY, JSON.stringify({ ...rec, expires: s.expires }));
+      sessionStorage.removeItem(STORE_KEY);
+    } else {
+      sessionStorage.setItem(STORE_KEY, JSON.stringify(rec));
+      localStorage.removeItem(STORE_KEY);
+    }
+  } catch (e) {}
+}
+
+// The saved session, if any and not expired; an expired one is deleted.
+function saved() {
+  let rec = null, remember = false;
+  try {
+    rec = JSON.parse(sessionStorage.getItem(STORE_KEY) || 'null');
+    if (!rec) { rec = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); remember = !!rec; }
+  } catch (e) { return null; }
+  if (!rec) return null;
+  if (remember && !(rec.expires > Date.now())) { forget(); return null; }
+  return { ...rec, remember };
+}
+
+function forget() {
+  try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+  try { sessionStorage.removeItem(STORE_KEY); } catch (e) {}
 }
 
 // After the signer is known: learn which account it signs for.
@@ -362,12 +399,14 @@ window.toriiNip46 = {
   // A bunker:// URI from the signer: bunker://<signer pubkey>?relay=…&secret=…
   // `meta` ({name, url, image}) tells the signer who is connecting: a
   // bunker URI carries nothing about the client, unlike nostrconnect://.
-  async fromBunker(uri, { onAuthUrl, meta } = {}) {
+  // `remember` keeps the session in this browser for 30 days; otherwise it
+  // ends with the tab.
+  async fromBunker(uri, { onAuthUrl, meta, remember } = {}) {
     let u;
     try { u = new URL(String(uri).trim()); } catch (e) { throw new Error('not a bunker:// URI'); }
     const remote = (u.host || u.pathname.replace(/^\/+/, '')).toLowerCase();
     if (u.protocol !== 'bunker:' || !isHex64(remote)) throw new Error('not a bunker:// URI');
-    const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(u.searchParams.getAll('relay')), remote, onAuthUrl });
+    const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(u.searchParams.getAll('relay')), remote, onAuthUrl, remember });
     try {
       const params = [remote, u.searchParams.get('secret') || '', PERMS, JSON.stringify(clientMeta(meta))];
       const ack = await s.request('connect', params, CONNECT_TIMEOUT);
@@ -377,9 +416,9 @@ window.toriiNip46 = {
   },
   // Make a nostrconnect:// URI for a signer to scan or open. `ready` settles
   // once the signer answers it and says which account it signs for.
-  nostrConnect({ relays, name = 'torii', url = '', image = '', onAuthUrl } = {}) {
+  nostrConnect({ relays, name = 'torii', url = '', image = '', onAuthUrl, remember } = {}) {
     const secret = hex(rand(16));
-    const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(relays), secret, onAuthUrl });
+    const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(relays), secret, onAuthUrl, remember });
     const q = new URLSearchParams();
     for (const r of s.relayUrls) q.append('relay', r);
     q.set('secret', secret); q.set('perms', PERMS); q.set('name', name);
@@ -396,20 +435,20 @@ window.toriiNip46 = {
   },
   // The signer this browser connected earlier, if any.
   restore() {
-    let saved;
-    try { saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); } catch (e) { return null; }
-    if (!saved || !isHex64(saved.sk) || !isHex64(saved.remote) || !isHex64(saved.user)) return null;
+    const rec = saved();
+    if (!rec || !isHex64(rec.sk) || !isHex64(rec.remote) || !isHex64(rec.user)) return null;
     let s;
     try {
-      s = new Session({ sk: unhex(saved.sk), relays: relayList(saved.relays || []), remote: saved.remote, user: saved.user });
+      s = new Session({ sk: unhex(rec.sk), relays: relayList(rec.relays || []), remote: rec.remote, user: rec.user, remember: rec.remember, expires: rec.expires });
     } catch (e) { return null; }
     s.switched = s.switchRelays();
     return signerFor(s);
   },
   savedUser() {
-    try { const s = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); return s && s.user; } catch (e) { return null; }
+    const rec = saved();
+    return rec && rec.user;
   },
-  forget() { try { localStorage.removeItem(STORE_KEY); } catch (e) {} },
+  forget,
   // For tests.
   _nip44: nip44,
   _chacha20: chacha20,

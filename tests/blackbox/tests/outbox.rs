@@ -108,12 +108,32 @@ async fn gift_wraps_go_to_the_recipients_dm_relays_and_nowhere_else() {
     a.publish_ok(&wrap).await;
     let id = wrap.id.to_hex();
     arrives(&x_dm, &id, "the gift wrap on X's DM relay").await;
-    // A DM is not a public note: not on A's outbox, not on X's public inbox.
+    // A DM is not a public note: not on A's outbox, not on X's public inbox
+    // (checked after a settle, since a wrongful blast would come later).
+    // Mail for a non-member is routed, not kept: no member can ever read it.
+    // Asking as a member proves nothing (a wrap is only served to its
+    // recipient), so make X a member and ask as X.
+    tokio::time::sleep(SETTLE).await;
     assert!(!w.a_write.got(&id), "a gift wrap was blasted to the sender's write relay");
     assert!(!w.x_read.got(&id), "a gift wrap was sent to the recipient's NIP-65 read relay");
-    // Mail for a non-member is routed, not kept: no member can ever read it.
-    let got = a.query(json!({"ids": [id]})).await;
+    let r = torii_blackbox::http::nip86(&w.t, Some(&w.a), "allowpubkey", json!([pk(&w.x)])).await;
+    assert!(!torii_blackbox::http::is_error(&r), "{r}");
+    let mut x = w.t.authed(&w.x).await;
+    let got = x.query(json!({"ids": [id]})).await;
     assert!(got.is_empty(), "a gift wrap for a non-member was stored");
+}
+
+/// DM-relay lists are looked up on the configured discovery relays, not on a
+/// fixed set of public ones.
+#[tokio::test]
+async fn dm_relay_lists_come_from_the_configured_discovery_relays() {
+    let w = world().await;
+    let x_dm = FakeRelay::start().await;
+    w._disc.seed(&dm_relay_list(&w.x, &[&x_dm.url]));
+    let mut a = w.t.authed(&w.a).await;
+    let wrap = gift_wrap(&w.x);
+    a.publish_ok(&wrap).await;
+    arrives(&x_dm, &wrap.id.to_hex(), "the gift wrap, routed by a list from the discovery relay").await;
 }
 
 #[tokio::test]
@@ -131,4 +151,103 @@ async fn gift_wraps_for_members_are_kept_for_them() {
     // must not include it.
     let got = ca.query(json!({"kinds": [1059]})).await;
     assert!(!has_id(&got, &wrap.id.to_hex()), "A sees B's DMs");
+}
+
+/// Drafts, app data and the private-relay list are served to their author
+/// alone, and a NIP-70 protected event is the author's to publish elsewhere:
+/// none of them leave torii.
+#[tokio::test]
+async fn private_kinds_and_protected_events_stay_home() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let kept = [
+        event(&w.a, 31234, "draft", &[&["d", "d1"], &["k", "1"]]),
+        event(&w.a, 30078, "app data", &[&["d", "app"]]),
+        event(&w.a, 78, "app data", &[]),
+        event(&w.a, 10013, "private relays", &[]),
+        event(&w.a, 1, "protected", &[&["-"]]),
+    ];
+    for ev in &kept {
+        a.publish_ok(ev).await;
+    }
+    let note = event(&w.a, 1, "control", &[]);
+    a.publish_ok(&note).await;
+    arrives(&w.a_write, &note.id.to_hex(), "the control note").await;
+    never(SETTLE, "a private or protected event on the write relay", || async {
+        kept.iter().any(|ev| w.a_write.got(&ev.id.to_hex()))
+    })
+    .await;
+}
+
+/// torii's private addresses are never announced: a relay list naming one is
+/// stored, not forwarded.
+#[tokio::test]
+async fn relay_lists_naming_torii_privately_are_not_forwarded() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let note = event(&w.a, 1, "control", &[]);
+    a.publish_ok(&note).await;
+    arrives(&w.a_write, &note.id.to_hex(), "the control note").await;
+    let list = relay_list(&w.a, &[&w.a_write.url, &w.t.ws_url()], &[]);
+    a.publish_ok(&list).await;
+    let dm = event(&w.a, 10050, "", &[&["relay", &w.t.ws_url()]]);
+    a.publish_ok(&dm).await;
+    never(SETTLE, "a relay list naming torii's address forwarded", || async {
+        w.a_write.got(&list.id.to_hex()) || w.a_write.got(&dm.id.to_hex())
+    })
+    .await;
+}
+
+/// One member re-sending another's stored post doesn't blast it again (it
+/// would spend the author's budget and could push stale versions).
+#[tokio::test]
+async fn a_members_resend_of_someone_elses_post_isnt_blasted() {
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let (disc, a_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&relay_list(&a, &[&a_write.url], &[]));
+    let t = Torii::start(ToriiConfig::members(&[&a, &b]).discovery(&[&disc.url])).await;
+    let mut ca = t.authed(&a).await;
+    let note = event(&a, 1, "mine", &[]);
+    ca.publish_ok(&note).await;
+    let id = note.id.to_hex();
+    arrives(&a_write, &id, "A's note on A's write relay").await;
+    let mut cb = t.authed(&b).await;
+    for _ in 0..3 {
+        cb.publish_ok(&note).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+    let copies = a_write.received().iter().filter(|e| id_of(e) == id).count();
+    assert_eq!(copies, 1, "B's re-sends of A's note were blasted");
+}
+
+/// NIP-59 wraps have one recipient; one naming several isn't routed.
+#[tokio::test]
+async fn a_gift_wrap_naming_several_recipients_isnt_routed() {
+    let w = world().await;
+    let (y, x_dm, y_dm) = (Keys::generate(), FakeRelay::start().await, FakeRelay::start().await);
+    let mut a = w.t.authed(&w.a).await;
+    a.publish_ok(&dm_relay_list(&w.x, &[&x_dm.url])).await;
+    a.publish_ok(&dm_relay_list(&y, &[&y_dm.url])).await;
+    let wrap = event(&Keys::generate(), 1059, "opaque", &[&["p", &pk(&w.x)], &["p", &pk(&y)]]);
+    a.publish_ok(&wrap).await;
+    tokio::time::sleep(SETTLE).await;
+    let id = wrap.id.to_hex();
+    assert!(!x_dm.got(&id) && !y_dm.got(&id), "a wrap with two recipients was routed");
+}
+
+/// Past the blast rate, posts wait their turn instead of being dropped.
+#[tokio::test]
+async fn posts_over_the_blast_rate_are_sent_late_not_dropped() {
+    let w = world().await;
+    let mut a = w.t.authed(&w.a).await;
+    let notes: Vec<_> = (0..65).map(|i| event(&w.a, 1, &format!("burst {i}"), &[])).collect();
+    for n in &notes {
+        a.publish_ok(n).await;
+    }
+    // The budget is 60 a minute, so the last five go out a minute later.
+    let wait = std::time::Duration::from_secs(100);
+    for n in &notes {
+        let id = n.id.to_hex();
+        eventually(wait, "every note of the burst", || async { w.a_write.got(&id).then_some(()) }).await;
+    }
 }

@@ -1,16 +1,14 @@
-//! The dashboard: its web page (`index.html`, with `app.css`, `app.js` and `circle.js`,
-//! carried over from Go torii)
-//! and the JSON API behind it, with Go torii's routes, roles and response
-//! shapes. The page shell is open to everyone and carries no data;
+//! The dashboard: its web page (`index.html`, with `app.css`, `app.js`,
+//! `circle.js` and `signer.js`) and the JSON API behind it. The page shell is open to everyone and carries no data;
 //! every `/api/` route but sign-in is gated by role. Members see their own
 //! numbers; only the owner sees the relay's and changes its settings.
 
 pub mod auth;
 mod import;
 mod member;
+mod settings;
 
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,52 +17,71 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{get, post};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::config::{self, Config, TIER_LONG, TIER_MEDIA, TIER_NOTES};
+use crate::config::{self, Config};
+use crate::kinds::GIFT_WRAP;
+use crate::util::Locked as _;
 use auth::{Role, Sessions, session_token};
 
 const INDEX_HTML: &str = include_str!("index.html");
 const KIND_COUNT_TTL: Duration = Duration::from_secs(120);
-const GIFT_WRAP: u16 = 1059;
 
 pub struct Dash {
     app: Arc<AppState>,
     sessions: Sessions,
     /// Per-kind counts walk whole kind indexes, so they're kept a while.
     kind_counts: Mutex<Option<(Instant, Vec<KindCount>, usize)>>,
-    avatars: reqwest::Client,
+    /// None when it can't be built, such as on a system with no CA
+    /// certificates: the dashboard then shows initials instead of pictures.
+    avatars: Option<reqwest::Client>,
     /// Members with a file import running.
     file_imports: Mutex<HashSet<PublicKey>>,
     imports: import::Jobs,
+    /// When each member last published a relay list from the dashboard.
+    relay_posts: Mutex<HashMap<PublicKey, Instant>>,
+    /// Each member's private-list fetch; a new sync replaces the old one.
+    private_fetches: Mutex<HashMap<PublicKey, tokio::task::JoinHandle<()>>>,
+    /// The avatar client through the Tor proxy, and which proxy it uses.
+    tor_avatars: Mutex<Option<(String, reqwest::Client)>>,
 }
 
 impl Dash {
-    /// The config as it is on disk now, as everywhere else in the port.
-    fn config(&self) -> Config {
-        Config::load(&self.app.config_path).unwrap_or_else(|_| self.app.cfg.clone())
+    /// The config in effect (see [`crate::AppState::config`]).
+    fn config(&self) -> Arc<Config> {
+        self.app.config()
     }
 }
 
 /// The dashboard's routes. They sit on the relay port, or on their own
 /// listener when `[dashboard] listen_addr` is set.
 pub fn router(app: Arc<AppState>) -> Router {
+    // no_proxy: an HTTP(S)_PROXY in the environment would otherwise resolve
+    // names itself, past the PublicOnly check.
     let avatars = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(12))
         .dns_resolver(Arc::new(PublicOnly))
         .build()
-        .expect("avatar client");
+        .inspect_err(|e| {
+            eprintln!(
+                "dashboard: WARNING profile pictures are off: can't set up HTTPS ({e}). Install the system's CA certificates (ca-certificates) to turn them on."
+            )
+        })
+        .ok();
     let d = Arc::new(Dash {
         app,
         sessions: Sessions::default(),
         kind_counts: Mutex::new(None),
         avatars,
         file_imports: Mutex::default(),
+        relay_posts: Mutex::default(),
+        private_fetches: Mutex::default(),
+        tor_avatars: Mutex::default(),
         imports: Mutex::default(),
     });
     Router::new()
@@ -73,38 +90,154 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/assets/app.css", get(app_css))
         .route("/assets/circle.js", get(circle_js))
         .route("/assets/icon.svg", get(icon_svg))
-        .route("/api/qr", any(qr))
-        .route("/api/login", any(auth::login))
-        .route("/api/logout", any(auth::logout))
-        .route("/api/session", any(session))
-        .route("/api/profile", any(profile))
-        .route("/api/avatar", any(avatar))
-        .route("/api/stats", any(stats))
-        .route("/api/control", any(control))
-        .route("/api/config", any(settings))
-        .route("/api/network", any(network))
-        .route("/api/relays", any(member::relays))
-        .route("/api/dmrelays", any(member::dm_relays))
-        .route("/api/follows", any(member::follows))
-        .route("/api/delete", any(member::delete))
-        .route("/api/lists", any(member::lists))
+        .route("/licenses", get(licenses))
+        // Each route takes only its own methods: a GET can't change
+        // anything, and anything else gets a 405.
+        .route("/api/qr", post(qr))
+        .route("/api/login", post(auth::login))
+        .route("/api/logout", post(auth::logout))
+        .route("/api/session", get(session))
+        .route("/api/profile", get(profile))
+        .route("/api/avatar", get(avatar))
+        .route("/api/stats", get(stats))
+        .route("/api/control", post(control))
+        .route("/api/config", get(settings).post(settings))
+        .route("/api/quick", post(quick))
+        .route("/api/network", get(network).post(network))
+        .route("/api/relays", get(member::relays).post(member::relays))
+        .route(
+            "/api/dmrelays",
+            get(member::dm_relays).post(member::dm_relays),
+        )
+        .route("/api/follows", get(member::follows).post(member::follows))
+        .route("/api/delete", post(member::delete))
+        .route("/api/lists", get(member::lists))
         .route(
             "/api/privatelists",
-            any(member::private_lists).layer(DefaultBodyLimit::max(4 << 20)),
+            post(member::private_lists).layer(DefaultBodyLimit::max(4 << 20)),
         )
-        .route("/api/events", any(member::events))
-        .route("/api/inbox/dismiss", any(member::dismiss))
-        .route("/api/export", any(member::export))
-        .route("/api/import", any(import::import))
-        .route("/api/trust", any(member::trust))
-        .route("/api/wot/suggest", any(member::suggest))
-        .route("/api/wot/graph", any(member::graph))
+        .route("/api/events", get(member::events))
+        .route("/api/inbox/dismiss", post(member::dismiss))
+        .route("/api/export", get(member::export))
+        .route("/api/import", get(import::import).post(import::import))
+        .route("/api/trust", get(member::trust).post(member::trust))
+        .route("/api/wot/suggest", get(member::suggest))
+        .route("/api/wot/graph", get(member::graph))
         .route(
             "/api/import/file",
-            any(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
+            post(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            same_origin_writes,
+        ))
         .with_state(d)
 }
+
+/// Refuse requests that change something unless they come from the
+/// dashboard's own page. `SameSite=Strict` alone lets any page on the same
+/// site through: another service on localhost (cookies ignore the port), or a
+/// sibling subdomain of a public instance, could post a form to /api/config
+/// and replace the members.
+///
+/// A browser always sends `Origin` on a POST, and a page can't forge it. It
+/// must match the `Host` the request came in on, or `service_url` for a
+/// proxy that rewrites `Host`. Without `Origin`, the request is from no
+/// browser, and is let through only without a session cookie (signing in
+/// still needs a signed event).
+///
+/// A write must also be sent as JSON (a file import as JSON lines). A form
+/// on another site can only send form data or plain text, and a script on
+/// one can't send JSON there without asking first.
+async fn same_origin_writes(
+    State(d): State<Arc<Dash>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let h = req.headers();
+    let refuse = |why: &str| text_error(StatusCode::FORBIDDEN, why);
+    // The QR code changes nothing, and is drawn before sign-in.
+    if req.uri().path() != "/api/qr" && !is_json(h) {
+        return text_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send changes as JSON (Content-Type: application/json)",
+        );
+    }
+    match h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        Some(origin) => {
+            let host = h.get(header::HOST).and_then(|v| v.to_str().ok());
+            if !same_origin(origin, host, &d.app.cfg.service_url) {
+                return refuse("cross-origin request refused");
+            }
+        }
+        None => {
+            let cross = h
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v != "same-origin" && v != "none");
+            if cross || session_token(h).is_some() {
+                return refuse("cross-origin request refused");
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// Is the body JSON, by its Content-Type?
+fn is_json(h: &HeaderMap) -> bool {
+    h.get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|t| {
+            let t = t.trim();
+            t.eq_ignore_ascii_case("application/json")
+                || t.eq_ignore_ascii_case("application/x-ndjson")
+        })
+}
+
+/// Is `origin` the page torii serves on `host` (the request's Host header),
+/// or at `public` (service_url, by host and port)? Default ports are
+/// ignored.
+fn same_origin(origin: &str, host: Option<&str>, public: &str) -> bool {
+    let Ok(o) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(oh) = o.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let authority = match o.port() {
+        Some(p) => format!("{oh}:{p}"),
+        None => oh.clone(),
+    };
+    let strip = |h: &str| {
+        let h = h.to_ascii_lowercase();
+        h.strip_suffix(":80")
+            .or_else(|| h.strip_suffix(":443"))
+            .map(str::to_string)
+            .unwrap_or(h)
+    };
+    // service_url says wss:// where the page is https://; ports compare
+    // the same either way.
+    let at = |u: &url::Url| {
+        let h = u.host_str()?.to_ascii_lowercase();
+        Some((h, u.port_or_known_default()?))
+    };
+    host.is_some_and(|h| strip(h) == authority)
+        || url::Url::parse(public)
+            .ok()
+            .is_some_and(|p| at(&p).is_some() && at(&p) == at(&o))
+}
+
+/// The kinds' names and groups, for the page (see kinds.rs). `<` is escaped
+/// so nothing in it can end the script element.
+static KINDS_JSON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    crate::kinds::for_dashboard()
+        .to_string()
+        .replace('<', "\\u003c")
+});
 
 /// The page shell. A fresh nonce per response lets its inline script run
 /// under a strict Content-Security-Policy.
@@ -115,7 +248,8 @@ pub fn index() -> Response {
     );
     let html = INDEX_HTML
         .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
-        .replace("{{NONCE}}", &nonce);
+        .replace("{{NONCE}}", &nonce)
+        .replace("{{KINDS}}", &KINDS_JSON);
     (
         [
             (header::CONTENT_SECURITY_POLICY, csp),
@@ -130,17 +264,21 @@ pub fn index() -> Response {
 /// The NIP-46 signer client: noble-secp256k1, then torii's signer.js, in
 /// one function so the library's names stay out of the page's globals. The
 /// library is an ES module; its two export statements are the only change.
+/// Its MIT licence goes first, in full, as the licence asks.
 static SIGNER_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let noble = include_str!("vendor/noble-secp256k1.js")
         .replace("export const __TEST", "const __TEST")
         .replace("export { etc,", "void { etc,");
     format!(
-        "(function () {{
+        "/*! noble-secp256k1 3.2.0, https://github.com/paulmillr/noble-secp256k1
+{}*/
+(function () {{
 'use strict';
 {noble}
 {}
 }})();
 ",
+        include_str!("vendor/noble-secp256k1.LICENSE").replace("*/", "* /"),
         include_str!("signer.js")
     )
 });
@@ -155,6 +293,15 @@ async fn app_js() -> Response {
 
 async fn circle_js() -> Response {
     asset("text/javascript; charset=utf-8", include_str!("circle.js"))
+}
+
+/// The licences of the code torii is built from, which they ask to travel
+/// with every copy (scripts/notices.sh writes the file).
+async fn licenses() -> Response {
+    asset(
+        "text/plain; charset=utf-8",
+        include_str!("../../../../THIRD-PARTY-NOTICES"),
+    )
 }
 
 /// torii's mark, for remote signers to show beside the session (NIP-46
@@ -209,14 +356,9 @@ async fn qr(method: Method, body: Bytes) -> Response {
         .into_response()
 }
 
-pub fn random_hex<const N: usize>() -> String {
-    let mut b = [0u8; N];
-    // rand's thread generator: a CSPRNG seeded from the operating system.
-    rand::fill(&mut b);
-    hex::encode(b)
-}
+pub use crate::util::random_hex;
 
-/// Go's http.Error: plain text and a newline.
+/// A plain-text error, ending in a newline.
 fn text_error(status: StatusCode, msg: &str) -> Response {
     (
         status,
@@ -237,7 +379,7 @@ fn json_ok(v: impl Serialize) -> Response {
 
 /// Who is calling: the config now, the session's key and its role.
 struct Caller {
-    cfg: Config,
+    cfg: Arc<Config>,
     pk: Option<PublicKey>,
     role: Role,
 }
@@ -252,7 +394,11 @@ impl Dash {
         Caller { cfg, pk, role }
     }
 
-    fn require(&self, headers: &HeaderMap, min: Role) -> Result<(Config, PublicKey), Response> {
+    fn require(
+        &self,
+        headers: &HeaderMap,
+        min: Role,
+    ) -> Result<(Arc<Config>, PublicKey), Response> {
         let c = self.caller(headers);
         match (c.role, c.pk) {
             (have, Some(pk)) if have >= min => Ok((c.cfg, pk)),
@@ -269,8 +415,17 @@ impl Dash {
 }
 
 /// `/healthz`: up or not, and nothing else.
-pub async fn health() -> Response {
-    json_ok(json!({"status": "ok"}))
+/// 200 while torii serves. A move from 0.38 that stopped partway is named
+/// in `warnings`: torii serves, but without the events it didn't move.
+pub async fn health(State(app): State<Arc<AppState>>) -> Response {
+    let mut out = json!({"status": "ok"});
+    if let Some(p) = crate::upgrade::progress(&app.cfg.data_dir)
+        && !p.done
+        && let Some(why) = p.short_of_disk.or(p.last_error)
+    {
+        out["warnings"] = json!([format!("the move from 0.38 is incomplete: {why}")]);
+    }
+    json_ok(out)
 }
 
 /// Who am I: what the page uses to decide what to show. No network.
@@ -329,11 +484,7 @@ async fn profile(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     let md = metadata(&d, &cfg, pk, Duration::from_secs(6))
         .await
         .unwrap_or_default();
-    let name = [md.name, md.display_name]
-        .into_iter()
-        .flatten()
-        .find(|n| !n.is_empty())
-        .unwrap_or_else(|| npub_short(&pk));
+    let name = crate::util::profile_name(&md).unwrap_or_else(|| npub_short(&pk));
     json_ok(json!({
         "pubkey": pk.to_hex(),
         "picture": md.picture.unwrap_or_default(),
@@ -355,6 +506,24 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
+/// A picture URL torii may fetch: http(s), and not a literal private
+/// address. Names are checked by [`PublicOnly`] as they resolve.
+fn avatar_url(picture: &str) -> Option<url::Url> {
+    let url = url::Url::parse(picture).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let ip: Option<std::net::IpAddr> = match url.host()? {
+        url::Host::Ipv4(v4) => Some(v4.into()),
+        url::Host::Ipv6(v6) => Some(v6.into()),
+        url::Host::Domain(_) => None,
+    };
+    if ip.is_some_and(crate::net::is_private_ip) {
+        return None;
+    }
+    Some(url)
+}
+
 /// The signed-in member's picture, fetched by torii, so the browser never
 /// contacts the picture's host and the strict img-src CSP holds.
 async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
@@ -367,71 +536,103 @@ async fn avatar(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
             .await
             .and_then(|m| m.picture)
             .unwrap_or_default();
-        let Ok(url) = url::Url::parse(&picture) else {
+        let Some(url) = avatar_url(&picture) else {
             return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
         };
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
-        }
-        // Names go through PublicOnly; literal addresses are checked here.
-        if let Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) = url.host() {
-            let ip = url
-                .host_str()
-                .unwrap_or_default()
-                .trim_matches(['[', ']'])
-                .parse()
-                .ok();
-            if ip.is_none_or(crate::net::is_private_ip) {
-                return Err(text_error(StatusCode::NOT_FOUND, "no avatar"));
-            }
-        }
         // Under Tor the picture is fetched through the proxy, which resolves
         // the name, so the picture's host never sees torii's address.
         let client = match crate::net::tor_proxy() {
-            Some(proxy) => reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(12))
-                .proxy(
-                    reqwest::Proxy::all(format!("socks5h://{proxy}"))
-                        .map_err(|_| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
-                )
-                .build()
-                .map_err(|_| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
-            None => d.avatars.clone(),
+            Some(proxy) => d
+                .tor_avatars(&proxy)
+                .ok_or_else(|| text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"))?,
+            None => d
+                .avatars
+                .clone()
+                .ok_or_else(|| text_error(StatusCode::SERVICE_UNAVAILABLE, "avatars are off"))?,
         };
         let Ok(mut resp) = client.get(url).send().await else {
             return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"));
         };
-        let ct = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        if resp.status() != StatusCode::OK || !ct.starts_with("image/") {
+        let ct = avatar_type(resp.headers().get(header::CONTENT_TYPE));
+        let (true, Some(ct)) = (resp.status() == StatusCode::OK, ct) else {
             return Err(text_error(StatusCode::BAD_GATEWAY, "not an image"));
-        }
+        };
         let mut body = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            body.extend_from_slice(&chunk);
-            if body.len() >= 4 << 20 {
-                body.truncate(4 << 20);
-                break;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > AVATAR_MAX {
+                        return Err(text_error(StatusCode::BAD_GATEWAY, "avatar too large"));
+                    }
+                }
+                Ok(None) => break,
+                // A cut-off image isn't served as if it were whole.
+                Err(_) => return Err(text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed")),
             }
         }
         Ok((ct, body))
     };
-    match tokio::time::timeout(Duration::from_secs(8), fetch).await {
+    match tokio::time::timeout(AVATAR_TIMEOUT, fetch).await {
         Ok(Ok((ct, body))) => (
             [
                 (header::CONTENT_TYPE, ct),
                 (header::CACHE_CONTROL, "private, max-age=300".into()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox; default-src 'none'".into(),
+                ),
             ],
             body,
         )
             .into_response(),
         Ok(Err(r)) => r,
         Err(_) => text_error(StatusCode::BAD_GATEWAY, "avatar fetch failed"),
+    }
+}
+
+/// Avatar formats served: raster images, which can't run script.
+const AVATAR_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+];
+const AVATAR_MAX: usize = 4 << 20;
+
+/// The content type to serve an avatar with, if it is a raster format (an
+/// SVG can carry script, so it isn't served).
+fn avatar_type(ct: Option<&axum::http::HeaderValue>) -> Option<String> {
+    let ct = ct?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    AVATAR_TYPES.contains(&ct.as_str()).then_some(ct)
+}
+/// The whole avatar request, profile lookup included.
+const AVATAR_TIMEOUT: Duration = Duration::from_secs(8);
+
+impl Dash {
+    /// The avatar client for the Tor proxy at `proxy`, built once.
+    fn tor_avatars(&self, proxy: &str) -> Option<reqwest::Client> {
+        let mut g = self.tor_avatars.locked();
+        if let Some((p, c)) = g.as_ref()
+            && p == proxy
+        {
+            return Some(c.clone());
+        }
+        let c = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}")).ok()?)
+            .build()
+            .ok()?;
+        *g = Some((proxy.to_string(), c.clone()));
+        Some(c)
     }
 }
 
@@ -449,6 +650,10 @@ struct StatsResponse {
     service_url: String,
     onion: String,
     tor: bool,
+    /// `[ingest] wot_inbox`, for the Overview's quick toggles.
+    wot_inbox: bool,
+    /// `[ingest] paused`, likewise.
+    paused: bool,
     members: usize,
     ingested: u64,
     authors: usize,
@@ -460,6 +665,13 @@ struct StatsResponse {
     stored: usize,
     #[serde(rename = "dbBytes")]
     db_bytes: u64,
+    /// Pages in use, and where retention starts pruning by size.
+    #[serde(rename = "usedBytes")]
+    used_bytes: u64,
+    #[serde(rename = "capBytes")]
+    cap_bytes: u64,
+    #[serde(rename = "mapBytes")]
+    map_bytes: u64,
     neg_capable: usize,
     neg_checked: usize,
     neg_gained: u64,
@@ -469,6 +681,9 @@ struct StatsResponse {
     /// The move from 0.38's store, while there's something to tell the owner.
     #[serde(skip_serializing_if = "Option::is_none")]
     upgrade: Option<Value>,
+    /// Config mistakes torii worked around, for the owner to fix.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    config_warnings: Vec<String>,
     // A member's own numbers; never the relay's.
     #[serde(skip_serializing_if = "is_false")]
     scoped: bool,
@@ -512,6 +727,8 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         service_url: cfg.service_url.clone(),
         onion: onion(&cfg),
         tor: cfg.tor.enabled,
+        wot_inbox: cfg.ingest.wot_inbox != Some(false),
+        paused: cfg.ingest.paused,
         members: cfg.member_keys().len(),
         ..Default::default()
     };
@@ -536,6 +753,11 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.authors = st.authors();
     out.stored = stored;
     out.db_bytes = view.file_bytes();
+    out.used_bytes = tokio::task::block_in_place(|| view.used_bytes())
+        .inspect_err(|e| eprintln!("stats: cannot measure the store: {e}"))
+        .unwrap_or(0);
+    out.map_bytes = view.map_bytes();
+    out.cap_bytes = cfg.prune_above_bytes(out.map_bytes);
     out.series = Some(st.series());
     out.kinds = Some(kinds);
     let t = d.app.profiler.totals();
@@ -551,6 +773,8 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         out.neg_gained += st.neg_gained;
     }
     out.upgrade = crate::upgrade::status(&cfg.data_dir);
+    out.config_warnings = cfg.warnings.clone();
+    out.config_warnings.extend(cfg.cap_warning());
     out.relay_rows = Some(
         rows.into_iter()
             .map(|st| {
@@ -581,7 +805,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
 impl Dash {
     /// Stored events per ingested kind, plus gift wraps (shown as DMs).
     fn kind_counts(&self, cfg: &Config) -> (Vec<KindCount>, usize) {
-        let mut cache = self.kind_counts.lock().unwrap();
+        let mut cache = self.kind_counts.locked();
         if let Some((at, kinds, total)) = &*cache
             && at.elapsed() < KIND_COUNT_TTL
         {
@@ -628,7 +852,8 @@ async fn control(
     }
     let wake = &d.app.wake;
     match q.action.as_str() {
-        // A resolve restarts the feed with a backfill, which covers both.
+        // A resolve restarts the feed with a backfill: one action. "backfill"
+        // is still accepted for scripts written against older pages.
         "backfill" | "resolve" => wake.resolve.notify_one(),
         "reconcile" => wake.reconcile.notify_one(),
         "prune" => wake.gc.notify_one(),
@@ -646,85 +871,6 @@ async fn control(
     json_ok(json!({"status": "started"}))
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct SettingsMember {
-    #[serde(default)]
-    pubkey: String,
-    #[serde(default)]
-    ingest: bool,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct SettingsRetention {
-    notes: i64,
-    media: i64,
-    #[serde(rename = "longform")]
-    long_form: i64,
-    #[serde(rename = "defaultDays")]
-    default_days: i64,
-    #[serde(rename = "gcMinutes")]
-    gc_minutes: i64,
-    #[serde(rename = "globalGB")]
-    global_gb: i64,
-    #[serde(rename = "notesForever")]
-    notes_forever: bool,
-    #[serde(rename = "mediaForever")]
-    media_forever: bool,
-    #[serde(rename = "longForever")]
-    long_forever: bool,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct SettingsTor {
-    enabled: bool,
-    socks5: String,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct SettingsAdvanced {
-    refresh_minutes: i64,
-    initial_lookback_hours: i64,
-    backfill_page_size: i64,
-    backfill_max_pages: i64,
-    reconcile_hours: i64,
-    max_authors_per_req: i64,
-    negentropy_sync: bool,
-    avoid_dead_relays: bool,
-    wot_inbox: bool,
-    thread_completion: bool,
-    comment_backfill: bool,
-}
-
-/// The settings page's form, as Go torii's settingsPayload.
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Settings {
-    members: Option<Vec<SettingsMember>>,
-    kinds: Option<Vec<i64>>,
-    retention: SettingsRetention,
-    tor: SettingsTor,
-    discovery: Option<Vec<String>>,
-    owner: String,
-    advanced: SettingsAdvanced,
-    wot_size: usize,
-}
-
-fn tier_days(cfg: &Config, kind: u16) -> u64 {
-    cfg.retention
-        .tiers
-        .iter()
-        .flatten()
-        .find(|t| t.kinds.contains(&kind))
-        .map_or(cfg.retention.default_days, |t| t.days)
-}
-
-fn all_kept(cfg: &Config, group: &[u16]) -> bool {
-    !group.is_empty() && group.iter().all(|k| cfg.retention.keep_forever.contains(k))
-}
-
 /// The owner's settings: GET to read, POST to save and apply.
 async fn settings(
     State(d): State<Arc<Dash>>,
@@ -736,190 +882,67 @@ async fn settings(
         Ok(x) => x,
         Err(r) => return r,
     };
-    if method == Method::POST {
-        return save_settings(&d, &cfg, &body);
+    if method != Method::POST {
+        return json_ok(settings::Settings::of(&cfg, d.app.view.wot_size(&pk)));
     }
-    let i = &cfg.ingest;
-    let r = &cfg.retention;
-    let as_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    let p = Settings {
-        members: (!cfg.members.is_empty()).then(|| {
-            cfg.members
-                .iter()
-                .map(|m| SettingsMember {
-                    pubkey: m.pubkey.clone(),
-                    ingest: m.ingest != Some(false),
-                })
-                .collect()
-        }),
-        kinds: Some(i.kinds.iter().map(|k| i64::from(*k)).collect()),
-        retention: SettingsRetention {
-            notes: as_i64(tier_days(&cfg, TIER_NOTES[0])),
-            media: as_i64(tier_days(&cfg, TIER_MEDIA[0])),
-            long_form: as_i64(tier_days(&cfg, TIER_LONG[0])),
-            default_days: as_i64(r.default_days),
-            gc_minutes: as_i64(r.gc_interval_minutes),
-            global_gb: as_i64(r.global_max_gb),
-            notes_forever: all_kept(&cfg, &TIER_NOTES),
-            media_forever: all_kept(&cfg, &TIER_MEDIA),
-            long_forever: all_kept(&cfg, &TIER_LONG),
-        },
-        tor: SettingsTor {
-            enabled: cfg.tor.enabled,
-            socks5: cfg.tor.socks5.clone(),
-        },
-        discovery: Some(cfg.discovery.relays.clone()),
-        owner: cfg.owner().map(|o| o.to_hex()).unwrap_or_default(),
-        advanced: SettingsAdvanced {
-            refresh_minutes: as_i64(i.refresh_minutes),
-            initial_lookback_hours: as_i64(i.initial_lookback_hours),
-            backfill_page_size: i.backfill_page_size as i64,
-            backfill_max_pages: i.backfill_max_pages as i64,
-            reconcile_hours: as_i64(i.reconcile_hours),
-            max_authors_per_req: i.max_authors_per_req as i64,
-            negentropy_sync: i.negentropy_sync,
-            avoid_dead_relays: i.avoid_dead_relays,
-            wot_inbox: i.wot_inbox != Some(false),
-            thread_completion: i.thread_completion != Some(false),
-            comment_backfill: i.comment_backfill != Some(false),
-        },
-        wot_size: d.app.view.wot_size(&pk),
-    };
-    json_ok(p)
-}
-
-fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
     if body.len() > 256 << 10 {
         return text_error(StatusCode::BAD_REQUEST, "bad request: body too large");
     }
-    let p: Settings = match serde_json::from_slice(body) {
+    let form: settings::Settings = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
     };
-    // A malformed key would write a config that fails to load on restart.
-    let members = p.members.unwrap_or_default();
-    for m in &members {
-        if let Err(e) = PublicKey::parse(&m.pubkey) {
-            return text_error(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid member pubkey {}: {e}", m.pubkey),
-            );
-        }
+    if let Err(e) = form.check() {
+        return text_error(StatusCode::BAD_REQUEST, &e);
     }
-    // Zero or negative falls back to the default on load, as in Go torii; the
-    // file stores 0 for both, since the port reads counts as unsigned.
-    let n = |v: i64| toml::Value::Integer(v.max(0));
-    let kinds = |ks: &[u16]| toml::Value::Array(ks.iter().map(|k| n(i64::from(*k))).collect());
-    let ret = &p.retention;
-    let adv = &p.advanced;
-    let edited = config::edit(&cfg.path, |doc| {
-        use toml::Value as V;
-        doc.insert(
-            "members".into(),
-            V::Array(
-                members
-                    .iter()
-                    .map(|m| {
-                        let mut t = toml::Table::new();
-                        t.insert("pubkey".into(), V::String(m.pubkey.clone()));
-                        t.insert("ingest".into(), V::Boolean(m.ingest));
-                        V::Table(t)
-                    })
-                    .collect(),
-            ),
-        );
-        let ing = config::table(doc, "ingest");
-        let ingest_kinds: Vec<u16> = p
-            .kinds
-            .iter()
-            .flatten()
-            .filter_map(|k| u16::try_from(*k).ok())
-            .collect();
-        ing.insert("kinds".into(), kinds(&ingest_kinds));
-        ing.insert("refresh_minutes".into(), n(adv.refresh_minutes));
-        ing.insert(
-            "initial_lookback_hours".into(),
-            n(adv.initial_lookback_hours),
-        );
-        ing.insert("backfill_page_size".into(), n(adv.backfill_page_size));
-        ing.insert("backfill_max_pages".into(), n(adv.backfill_max_pages));
-        ing.insert("reconcile_hours".into(), n(adv.reconcile_hours));
-        ing.insert("max_authors_per_req".into(), n(adv.max_authors_per_req));
-        ing.insert("negentropy_sync".into(), V::Boolean(adv.negentropy_sync));
-        ing.insert(
-            "avoid_dead_relays".into(),
-            V::Boolean(adv.avoid_dead_relays),
-        );
-        ing.insert("wot_inbox".into(), V::Boolean(adv.wot_inbox));
-        ing.insert(
-            "thread_completion".into(),
-            V::Boolean(adv.thread_completion),
-        );
-        ing.insert("comment_backfill".into(), V::Boolean(adv.comment_backfill));
+    save(&d, &cfg, |doc| form.apply(doc, &cfg))
+}
 
-        let r = config::table(doc, "retention");
-        let tier = |days: i64, ks: &[u16]| {
-            let mut t = toml::Table::new();
-            t.insert("days".into(), n(days));
-            t.insert("kinds".into(), kinds(ks));
-            V::Table(t)
-        };
-        r.insert(
-            "tiers".into(),
-            V::Array(vec![
-                tier(ret.notes, &TIER_NOTES),
-                tier(ret.media, &TIER_MEDIA),
-                tier(ret.long_form, &TIER_LONG),
-            ]),
-        );
-        r.insert("global_max_gb".into(), n(ret.global_gb));
-        r.insert("default_days".into(), n(ret.default_days));
-        r.insert("gc_interval_minutes".into(), n(ret.gc_minutes));
-        let mut keep = Vec::new();
-        for (on, group) in [
-            (ret.notes_forever, &TIER_NOTES[..]),
-            (ret.media_forever, &TIER_MEDIA[..]),
-            (ret.long_forever, &TIER_LONG[..]),
-        ] {
-            if on {
-                keep.extend_from_slice(group);
-            }
-        }
-        r.insert("keep_forever".into(), kinds(&keep));
-
-        let tor = config::table(doc, "tor");
-        tor.insert("enabled".into(), V::Boolean(p.tor.enabled));
-        if !p.tor.socks5.is_empty() {
-            tor.insert("socks5".into(), V::String(p.tor.socks5.clone()));
-        }
-        config::table(doc, "discovery").insert(
-            "relays".into(),
-            V::Array(
-                p.discovery
-                    .iter()
-                    .flatten()
-                    .map(|s| V::String(s.clone()))
-                    .collect(),
-            ),
-        );
+/// Write a change to the config file and put it into effect, as Settings
+/// and the quick toggles do.
+fn save(d: &Dash, cfg: &Config, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Response {
+    if let Err(e) = config::edit(&cfg.path, |doc| {
+        change(doc);
         Ok(())
-    });
-    if let Err(e) = edited {
+    }) {
         return text_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("could not write config: {e}"),
         );
     }
     match d.app.apply_config() {
-        Ok(()) => json_ok(json!({
-            "status": "applied",
-            "note": "applied live · disabling Tor, changing the bind address, or changing discovery relays still needs a restart",
-        })),
+        Ok(()) => json_ok(json!({"status": "applied", "note": "applied live"})),
         Err(e) => json_ok(json!({
             "status": "saved",
             "note": format!("saved, but live-apply failed ({e}); restart to apply"),
         })),
     }
+}
+
+/// The Overview's quick toggles, for the owner: one setting each, written to
+/// the config and applied live like a settings save.
+async fn quick(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (cfg, _) = match d.require(&headers, Role::Owner) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        key: settings::Toggle,
+        on: bool,
+    }
+    let Ok(b) = serde_json::from_slice::<Body>(&body[..body.len().min(1 << 10)]) else {
+        return text_error(StatusCode::BAD_REQUEST, "bad request: unknown toggle");
+    };
+    save(&d, &cfg, |doc| b.key.set(doc, b.on))
 }
 
 /// The Network Access panel: which host interface the port is published on.
@@ -992,22 +1015,76 @@ fn set_env_var(path: &str, key: &str, value: &str) -> std::io::Result<()> {
         Some(l) => *l = format!("{key}={value}"),
         None => lines.push(format!("{key}={value}")),
     }
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, lines.join("\n"))?;
-    std::fs::rename(tmp, path)
+    // A bind-mounted file can't be renamed over: write_file falls back to
+    // writing it in place.
+    crate::config::write_file(std::path::Path::new(path), lines.join("\n").as_bytes())
+        .map_err(std::io::Error::other)
 }
 
 /// Serve the dashboard on its own address (`[dashboard] listen_addr`).
 pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()> {
+    let gate = app.gate.clone();
     let router = router(app).route("/", axum::routing::get(|| async { index() }));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!(
         "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
     );
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    crate::serve::serve(listener, router, gate, false, std::future::pending()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::{PublicOnly, avatar_type, avatar_url};
+    use axum::http::HeaderValue;
+    use reqwest::dns::Resolve as _;
+
+    #[test]
+    fn avatar_urls_must_be_public_http() {
+        for ok in [
+            "https://example.com/a.png",
+            "http://8.8.8.8/a.png",
+            "https://[2606:4700::1111]/a.png",
+        ] {
+            assert!(avatar_url(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "data:image/png;base64,AAAA",
+            "ftp://example.com/a.png",
+            "http://127.0.0.1/a.png",
+            "http://10.0.0.1/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/a.png",
+            "http://[::ffff:192.168.1.1]/a.png",
+            "http://[fd00::1]/a.png",
+            "http://100.100.100.100/a.png",
+            // The URL parser reads these as 127.0.0.1.
+            "http://0x7f000001/a.png",
+            "http://2130706433/a.png",
+        ] {
+            assert!(avatar_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_avatar_resolver_refuses_private_names() {
+        let r = PublicOnly.resolve("localhost".parse().unwrap()).await;
+        assert!(r.is_err(), "localhost resolved for an avatar");
+    }
+
+    #[test]
+    fn only_raster_images_are_served() {
+        let t = |v: &str| avatar_type(Some(&HeaderValue::from_str(v).unwrap()));
+        assert_eq!(t("image/png").as_deref(), Some("image/png"));
+        assert_eq!(
+            t("Image/JPEG; charset=binary").as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(t("image/svg+xml"), None);
+        assert_eq!(t("text/html"), None);
+        assert_eq!(t("image/x-icon"), None);
+        assert_eq!(avatar_type(None), None);
+    }
 }

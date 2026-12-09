@@ -1,11 +1,11 @@
-//! Dashboard sign-in, as in Go torii's dashboard/auth.go. The browser signs a
-//! NIP-98 event (kind 27235) for `POST /api/login` with its NIP-07 extension;
+//! Dashboard sign-in. The browser signs a NIP-98 event (kind 27235) for
+//! `POST /api/login`, with a NIP-07 extension or a NIP-46 remote signer;
 //! torii checks it, maps the key to a role and sets a session cookie, so the
-//! extension isn't asked again on every poll. Sessions live in memory: a
+//! signer isn't asked again on every poll. Sessions live in memory: a
 //! restart signs everyone out.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -18,14 +18,15 @@ use serde_json::json;
 
 use super::{Dash, json_ok, text_error};
 use crate::config::Config;
+use crate::util::Locked as _;
 
+/// The session cookie's name over plain http (localhost, an onion address,
+/// a LAN), where a browser won't keep a Secure cookie.
 pub const SESSION_COOKIE: &str = "torii_session";
+/// Its name over https: Secure, and with the `__Host-` prefix, so no other
+/// host on the same site can set or overwrite it.
+pub const SECURE_SESSION_COOKIE: &str = "__Host-torii_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
-const NIP98_KIND: u16 = 27235;
-/// How old (or how far ahead) a sign-in event may be.
-const AUTH_WINDOW: u64 = 60;
-const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
-const LOGIN_RATE_MAX: u32 = 20;
 const LOGIN_BODY_MAX: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,31 +60,15 @@ impl Role {
 #[derive(Default)]
 struct Inner {
     sessions: HashMap<String, (PublicKey, Instant)>,
-    /// Sign-in event ids seen lately, so one can't be replayed.
-    seen: HashMap<EventId, Instant>,
-    /// Sign-in attempts per client IP: window start and count.
-    login: HashMap<IpAddr, (Instant, u32)>,
 }
 
 #[derive(Default)]
 pub struct Sessions(Mutex<Inner>);
 
 impl Sessions {
-    /// Rate-limit sign-in attempts per client IP, so an unauthenticated caller
-    /// can't make torii verify signatures without end.
-    fn allow_login(&self, ip: IpAddr) -> bool {
-        let mut s = self.0.lock().unwrap();
-        let now = Instant::now();
-        s.login
-            .retain(|_, (start, _)| now.duration_since(*start) <= LOGIN_RATE_WINDOW);
-        let w = s.login.entry(ip).or_insert((now, 0));
-        w.1 += 1;
-        w.1 <= LOGIN_RATE_MAX
-    }
-
     fn create(&self, pk: PublicKey) -> String {
         let tok = super::random_hex::<32>();
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.locked();
         let now = Instant::now();
         s.sessions.retain(|_, (_, exp)| *exp > now);
         s.sessions.insert(tok.clone(), (pk, now + SESSION_TTL));
@@ -91,7 +76,7 @@ impl Sessions {
     }
 
     pub fn lookup(&self, tok: &str) -> Option<PublicKey> {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.locked();
         let (pk, exp) = *s.sessions.get(tok)?;
         if Instant::now() > exp {
             s.sessions.remove(tok);
@@ -101,20 +86,7 @@ impl Sessions {
     }
 
     fn drop_session(&self, tok: &str) {
-        self.0.lock().unwrap().sessions.remove(tok);
-    }
-
-    /// Record a sign-in event id; false if it was already used.
-    fn mark_fresh(&self, id: EventId) -> bool {
-        let mut s = self.0.lock().unwrap();
-        let now = Instant::now();
-        s.seen
-            .retain(|_, t| now.duration_since(*t) <= Duration::from_secs(2 * AUTH_WINDOW));
-        if s.seen.contains_key(&id) {
-            return false;
-        }
-        s.seen.insert(id, now);
-        true
+        self.0.locked().sessions.remove(tok);
     }
 }
 
@@ -127,111 +99,32 @@ pub fn session_token(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|v| v.split(';'))
         .find_map(|c| {
             let (k, v) = c.trim().split_once('=')?;
-            (k == SESSION_COOKIE).then_some(v)
+            (k == SECURE_SESSION_COOKIE || k == SESSION_COOKIE).then_some(v)
         })
 }
 
-/// The client's IP for rate limiting. X-Forwarded-For counts only when the
-/// direct peer is a trusted proxy, and then the right-most address that isn't
-/// one, so a client can't spoof it.
-pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[String]) -> IpAddr {
-    let peer = peer.to_canonical();
-    let is_trusted = |ip: IpAddr| trusted.iter().any(|p| in_prefix(ip, p));
-    if trusted.is_empty() || !is_trusted(peer) {
-        return peer;
-    }
-    let xff = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    xff.split(',')
-        .rev()
-        .filter_map(|p| p.trim().parse::<IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-        .find(|ip| !is_trusted(*ip))
-        .unwrap_or(peer)
-}
-
-/// Whether `ip` is in `prefix`, a CIDR or a bare address.
-pub fn in_prefix(ip: IpAddr, prefix: &str) -> bool {
-    let (addr, bits) = match prefix.trim().split_once('/') {
-        Some((a, b)) => (a, b.parse::<u32>().ok()),
-        None => (prefix.trim(), None),
-    };
-    let Ok(net) = addr.parse::<IpAddr>() else {
-        return false;
-    };
-    match (net, ip) {
-        (IpAddr::V4(n), IpAddr::V4(i)) => {
-            let bits = bits.unwrap_or(32).min(32);
-            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-            u32::from(n) & mask == u32::from(i) & mask
-        }
-        (IpAddr::V6(n), IpAddr::V6(i)) => {
-            let bits = bits.unwrap_or(128).min(128);
-            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
-            u128::from(n) & mask == u128::from(i) & mask
-        }
-        _ => false,
-    }
-}
-
-/// The `u` tag's host and path. Host keeps any port, as Go's url.Parse does.
-fn host_and_path(u: &str) -> Option<(String, String)> {
-    let parsed = url::Url::parse(u).ok()?;
-    let rest = u.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    Some((host.to_string(), parsed.path().to_string()))
-}
-
-/// Check a NIP-98 sign-in event for this request: its kind, signature, age,
-/// method, and a `u` tag naming this host and path, used once.
+/// Check a sign-in event (see [`crate::nip98`]). With `members_only`, an
+/// event from a key that isn't a member is refused before its signature is
+/// checked.
 fn verify(
     d: &Dash,
-    headers: &HeaderMap,
     uri: &Uri,
     body: &[u8],
+    members_only: bool,
 ) -> std::result::Result<PublicKey, &'static str> {
     if body.len() > LOGIN_BODY_MAX {
         return Err("malformed auth event");
     }
     let ev: Event = serde_json::from_slice(body).map_err(|_| "malformed auth event")?;
-    if ev.kind != Kind::from(NIP98_KIND) {
-        return Err("not a NIP-98 auth event");
-    }
-    if ev.verify().is_err() {
-        return Err("invalid signature");
-    }
-    let now = Timestamp::now().as_secs();
-    if ev.created_at.as_secs().abs_diff(now) > AUTH_WINDOW {
-        return Err("auth event is stale, check your clock and retry");
-    }
-    let tag = |name: &str| {
-        ev.tags
-            .iter()
-            .find(|t| t.as_slice().first().is_some_and(|k| k == name))
-            .and_then(|t| t.content())
-            .map(str::to_string)
+    let want = crate::nip98::Expect {
+        path: uri.path(),
+        method: "POST",
+        payload: None,
     };
-    if !tag("method").is_some_and(|m| m.eq_ignore_ascii_case("POST")) {
-        return Err("auth event method mismatch");
-    }
-    let Some(u) = tag("u") else {
-        return Err("auth event missing u tag");
-    };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    match host_and_path(&u) {
-        Some((h, p)) if h == host && p == uri.path() => {}
-        _ => return Err("auth event was signed for a different endpoint"),
-    }
-    if !d.sessions.mark_fresh(ev.id) {
-        return Err("auth event already used");
-    }
-    Ok(ev.pubkey)
+    let cfg = d.config();
+    d.app.nip98.verify(&d.app.own, &ev, &want, |pk| {
+        !members_only || Role::of(&cfg, pk) != Role::None
+    })
 }
 
 pub async fn login(
@@ -246,19 +139,22 @@ pub async fn login(
         return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let cfg = d.config();
-    let ip = client_ip(peer.ip(), &headers, &cfg.trusted_proxies);
-    if !d.sessions.allow_login(ip) {
-        return text_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many sign-in attempts, wait a minute",
-        );
-    }
-    let pk = match verify(&d, &headers, &uri, &body) {
+    let ip = cfg.proxies.client_ip(peer.ip(), &headers);
+    let throttled = d.app.nip98.throttled(ip);
+    let pk = match verify(&d, &uri, &body, throttled) {
         Ok(pk) => pk,
+        Err(e) if throttled => {
+            d.app.nip98.failed(ip);
+            return text_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("sign-in failed: {e}"),
+            );
+        }
         Err(e) => {
-            // One line per refusal, with the address, for fail2ban. Sign-ins
-            // are capped per address above, so this can't flood the log.
+            // One line per refusal, with the address, for fail2ban. Until
+            // the address is throttled; then this would flood the log.
             eprintln!("dashboard: sign-in refused from {ip}: {e}");
+            d.app.nip98.failed(ip);
             return text_error(StatusCode::UNAUTHORIZED, &format!("sign-in failed: {e}"));
         }
     };
@@ -268,20 +164,31 @@ pub async fn login(
             "dashboard: sign-in refused from {ip}: {} is not a member",
             pk.to_hex()
         );
+        d.app.nip98.failed(ip);
         return text_error(
             StatusCode::FORBIDDEN,
             "your key is not a member of this relay",
         );
     }
     let tok = d.sessions.create(pk);
-    // Secure only behind TLS: a Secure cookie is dropped over plain http on
-    // localhost or the onion.
-    let secure = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
-    let cookie = format!(
-        "{SESSION_COOKIE}={tok}; Path=/; Max-Age={}; HttpOnly;{} SameSite=Strict",
-        SESSION_TTL.as_secs(),
-        if secure { " Secure;" } else { "" }
-    );
+    // Secure only for a page served over https (the Origin a browser sends
+    // says which): over plain http, on localhost or the onion, a browser
+    // drops a Secure cookie.
+    let secure = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.to_ascii_lowercase().starts_with("https://"));
+    let cookie = if secure {
+        format!(
+            "{SECURE_SESSION_COOKIE}={tok}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Strict",
+            SESSION_TTL.as_secs()
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE}={tok}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict",
+            SESSION_TTL.as_secs()
+        )
+    };
     let mut resp = json_ok(json!({
         "role": role.name(),
         "pubkey": pk.to_hex(),
@@ -296,58 +203,13 @@ pub async fn logout(State(d): State<std::sync::Arc<Dash>>, headers: HeaderMap) -
     if let Some(tok) = session_token(&headers) {
         d.sessions.drop_session(tok);
     }
-    (
-        StatusCode::NO_CONTENT,
-        [(
-            header::SET_COOKIE,
-            format!("{SESSION_COOKIE}=; Path=/; Max-Age=0"),
-        )],
-    )
-        .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prefixes() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert!(in_prefix(ip("10.1.2.3"), "10.0.0.0/8"));
-        assert!(!in_prefix(ip("11.1.2.3"), "10.0.0.0/8"));
-        assert!(in_prefix(ip("192.0.2.5"), "192.0.2.5"));
-        assert!(in_prefix(ip("2001:db8::1"), "2001:db8::/32"));
-        assert!(in_prefix(ip("1.2.3.4"), "0.0.0.0/0"));
-        assert!(!in_prefix(ip("::1"), "127.0.0.1"));
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    for clear in [
+        format!("{SESSION_COOKIE}=; Path=/; Max-Age=0"),
+        format!("{SECURE_SESSION_COOKIE}=; Path=/; Max-Age=0; Secure"),
+    ] {
+        resp.headers_mut()
+            .append(header::SET_COOKIE, clear.parse().unwrap());
     }
-
-    #[test]
-    fn forwarded_for_counts_only_from_a_trusted_proxy() {
-        let mut h = HeaderMap::new();
-        h.insert(
-            "x-forwarded-for",
-            "1.1.1.1, 2.2.2.2, 10.0.0.9".parse().unwrap(),
-        );
-        let trusted = vec!["10.0.0.0/8".to_string()];
-        let proxy: IpAddr = "10.0.0.1".parse().unwrap();
-        let direct: IpAddr = "8.8.8.8".parse().unwrap();
-        assert_eq!(
-            client_ip(proxy, &h, &trusted),
-            "2.2.2.2".parse::<IpAddr>().unwrap()
-        );
-        assert_eq!(client_ip(direct, &h, &trusted), direct);
-        assert_eq!(client_ip(proxy, &h, &[]), proxy);
-    }
-
-    #[test]
-    fn u_tag_host_keeps_the_port() {
-        assert_eq!(
-            host_and_path("http://127.0.0.1:3334/api/login"),
-            Some(("127.0.0.1:3334".into(), "/api/login".into()))
-        );
-        assert_eq!(
-            host_and_path("https://u:p@relay.example/api/login?x").map(|x| x.0),
-            Some("relay.example".into())
-        );
-    }
+    resp
 }

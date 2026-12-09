@@ -1,5 +1,4 @@
-//! Fetching what events point at ("hydration"), as Go torii's resolver.go
-//! does, so a client that reads only from torii is self-contained. torii
+//! Fetching what events point at ("hydration"), so a client that reads only from torii is self-contained. torii
 //! ingests follows' events and members' inboxes, but a follow's reply points
 //! at a parent by someone else, a quote or repost at a stranger's note, and a
 //! member's bookmarks at notes torii never ingested. For those, torii fetches
@@ -19,7 +18,8 @@ use nostr::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::AppState;
-use crate::{net, pool, retention};
+use crate::util::Locked as _;
+use crate::{net, pool};
 
 const WORKERS: usize = 4;
 const QUEUE: usize = 512;
@@ -99,12 +99,12 @@ impl Hydrator {
 
     /// Forget `key`, so a later reference tries again.
     pub fn forget(&self, key: &str) {
-        self.seen.lock().unwrap().remove(key);
+        self.seen.locked().remove(key);
     }
 
     /// True the first time `key` is seen (until the set starts over).
     pub fn first_time(&self, key: &str) -> bool {
-        let mut s = self.seen.lock().unwrap();
+        let mut s = self.seen.locked();
         if s.contains(key) {
             return false;
         }
@@ -119,7 +119,7 @@ impl Hydrator {
 /// Start the workers, and after a warm-up fetch what members' stored lists
 /// and saved private bookmarks point at.
 pub fn start(state: Arc<AppState>) {
-    let Some(rx) = state.hydrator.rx.lock().unwrap().take() else {
+    let Some(rx) = state.hydrator.rx.locked().take() else {
         return;
     };
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -136,6 +136,9 @@ pub fn start(state: Arc<AppState>) {
     }
     tokio::spawn(async move {
         tokio::time::sleep(STARTUP_WARMUP).await;
+        if state.paused() {
+            return;
+        }
         let cfg = state.config();
         for m in cfg.member_keys() {
             hydrate_member_lists(&state, m);
@@ -155,7 +158,7 @@ pub fn start(state: Arc<AppState>) {
 pub fn hydrate_member_lists(state: &AppState, member: PublicKey) {
     let view = state.view.clone();
     let lists = tokio::task::block_in_place(|| {
-        view.own_events(member, &retention::CONTENT_LIST_KINDS, STARTUP_LISTS)
+        view.own_events(member, &crate::kinds::CONTENT_LISTS, STARTUP_LISTS)
     });
     for ev in lists {
         state.hydrator.enqueue(&ev);
@@ -193,7 +196,8 @@ async fn resolve_refs(state: &AppState, ev: &Event) {
 /// Fetch one pointer into the store, unless it's there or was tried already,
 /// then the profile of whoever wrote it.
 pub async fn resolve(state: &AppState, p: Pointer) {
-    if !state.hydrator.first_time(&p.key()) {
+    // Paused: before `first_time`, so the pointer is fetched once resumed.
+    if state.paused() || !state.hydrator.first_time(&p.key()) {
         return;
     }
     let view = state.view.clone();
@@ -281,23 +285,13 @@ async fn relays_for(
         all.extend(state.outbox.write_relays(a).await.into_iter().take(2));
     }
     all.extend(state.config().discovery_relays());
-    let self_host = state.outbox.self_host();
-    let mut out: Vec<String> = Vec::new();
-    for u in all {
-        if let Some(n) = net::normalize(&u)
-            && net::plausible(&n)
-            && (self_host.is_empty() || !n.contains(self_host))
-            && !out.contains(&n)
-        {
-            out.push(n);
-        }
-    }
+    let mut out = net::relay_targets(&state.own, all);
     out.truncate(MAX_RELAYS);
     out
 }
 
 pub fn is_content_list(k: Kind) -> bool {
-    retention::CONTENT_LIST_KINDS.contains(&k.as_u16())
+    crate::kinds::CONTENT_LISTS.contains(&k.as_u16())
 }
 
 /// An `e` or `a` tag as a pointer.
@@ -348,7 +342,7 @@ pub fn reference_pointers(ev: &Event) -> Vec<Pointer> {
     let mut events: Vec<Pointer> = Vec::new();
     let mut profiles: Vec<Pointer> = Vec::new();
     let k = ev.kind.as_u16();
-    if k == 1 || k == 1111 {
+    if crate::kinds::is_threadable(k) {
         let e_tags: Vec<&Vec<String>> = named("e").collect();
         let marked = |m: &str| {
             e_tags

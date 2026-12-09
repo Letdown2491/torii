@@ -3,11 +3,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["tests/blackbox"]
+exclude = ["tests/blackbox", "bench/relaybench"]
 
 [workspace.package]
-version = "0.39.0"
+version = "0.40.0"
 edition = "2024"
+# Checked in CI. Edition 2024 and let-chains need 1.88.
+rust-version = "1.88"
 license = "MIT"
 publish = false
 
@@ -17,6 +19,14 @@ publish = false
 # LMDB (lmdb-master-sys 0.2.6), so it stays until that work is worth doing.
 heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
 nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
-sha2 = "0.11"
+# 0.10, as axum's sha1 uses: one digest stack instead of two.
+sha2 = "0.10"
 rand = "0.10"
 tempfile = "3"
+
+# One codegen unit and whole-program LTO: a slower release build for a
+# faster, smaller binary. panic stays "unwind": a panicking task is caught
+# and logged, not the end of the relay.
+[profile.release]
+lto = "fat"
+codegen-units = 1
