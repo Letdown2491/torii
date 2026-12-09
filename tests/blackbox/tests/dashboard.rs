@@ -403,5 +403,8 @@ async fn third_party_licences_are_served() {
     let page = d.get("/").await;
     assert!(page.text.contains("href=\"/licenses\""), "the page doesn't link the licences");
     let js = d.get("/assets/signer.js").await;
-    assert!(js.text.starts_with("/*! noble-secp256k1") && js.text.contains("Permission is hereby granted"), "signer.js lacks noble's licence");
+    assert!(
+        js.text.starts_with("/*! noble-secp256k1") && js.text.contains("Permission is hereby granted"),
+        "signer.js lacks noble's licence"
+    );
 }

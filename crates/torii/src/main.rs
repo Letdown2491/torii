@@ -296,7 +296,11 @@ async fn root(
                 "auth_required": true,
                 "restricted_writes": true,
                 "max_limit": state.cfg.max_query_limit,
+                "default_limit": state.cfg.max_query_limit,
                 "max_message_length": MAX_MESSAGE_BYTES,
+                "max_subscriptions": conn::limits::SUBSCRIPTIONS,
+                "max_filters": conn::limits::FILTERS,
+                "max_subid_length": conn::limits::SUBID_LENGTH,
             },
         });
         // Unset fields are left out, not sent empty: "" isn't a URL.

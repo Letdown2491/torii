@@ -43,6 +43,47 @@ fn sign_in_deadline() -> Duration {
 /// waiting for each OK gets its events stored in a few commits, not one each.
 const MAX_SAVING: usize = 32;
 
+/// What one connection may ask for, set well above what any client needs so
+/// that only a buggy or hostile one hits them. Published in NIP-11.
+pub mod limits {
+    /// Live subscriptions open at once.
+    pub const SUBSCRIPTIONS: usize = 128;
+    /// Filters in one REQ.
+    pub const FILTERS: usize = 64;
+    /// Values in one filter: ids, authors, kinds and tag values together.
+    /// Each is an index range to walk.
+    pub const FILTER_VALUES: usize = 5_000;
+    /// A subscription id's length, as NIP-01 sets it.
+    pub const SUBID_LENGTH: usize = 64;
+    /// Negentropy sessions open at once.
+    pub const NEGENTROPY: usize = 8;
+}
+
+/// Why a subscription id or filter is refused, if it is.
+fn check_query(sub: &str, filters: &[&Filter]) -> Result<(), String> {
+    use limits::*;
+    if sub.is_empty() || sub.chars().count() > SUBID_LENGTH {
+        return Err(format!(
+            "invalid: a subscription id is 1 to {SUBID_LENGTH} characters"
+        ));
+    }
+    if filters.len() > FILTERS {
+        return Err(format!("invalid: at most {FILTERS} filters per REQ"));
+    }
+    for f in filters {
+        let values = f.ids.as_ref().map_or(0, |v| v.len())
+            + f.authors.as_ref().map_or(0, |v| v.len())
+            + f.kinds.as_ref().map_or(0, |v| v.len())
+            + f.generic_tags.values().map(|v| v.len()).sum::<usize>();
+        if values > FILTER_VALUES {
+            return Err(format!(
+                "invalid: at most {FILTER_VALUES} ids, authors, kinds and tag values per filter"
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct Session {
     challenge: String,
     /// Every key this connection authenticated as, in order.
@@ -336,6 +377,10 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
     // NIP-01: a REQ replaces any subscription with the same id, whatever
     // becomes of the new one.
     s.subs.remove(&sub);
+    let refs: Vec<&Filter> = filters.iter().map(|f| f.as_ref()).collect();
+    if let Err(e) = check_query(&sub, &refs) {
+        return vec![json!(["CLOSED", sub, e])];
+    }
     let ms = match s.members(view) {
         Ok(ms) => ms,
         Err(g) => return closed(s, &sub, &g, "read from"),
@@ -366,13 +411,28 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
         .filter(|f| f.ids.is_none() && !matches_nothing(f))
         .collect();
     if !live.is_empty() {
-        s.subs.insert(sub, live);
+        if s.subs.len() >= limits::SUBSCRIPTIONS {
+            // The stored events went out; there's no room to keep listening.
+            out.push(json!([
+                "CLOSED",
+                sub,
+                format!(
+                    "blocked: at most {} open subscriptions per connection; close one first",
+                    limits::SUBSCRIPTIONS
+                )
+            ]));
+        } else {
+            s.subs.insert(sub, live);
+        }
     }
     out
 }
 
 /// NIP-45 COUNT.
 fn count(s: &Session, view: &View, sub: String, filter: &Filter) -> Vec<Value> {
+    if let Err(e) = check_query(&sub, &[filter]) {
+        return vec![json!(["CLOSED", sub, e])];
+    }
     match s.members(view) {
         Ok(ms) => match view.count(&ms, filter) {
             Ok(n) => vec![json!(["COUNT", sub, {"count": n}])],
@@ -390,6 +450,21 @@ fn neg_open_msg(
     filter: &Filter,
     init_hex: &str,
 ) -> Vec<Value> {
+    // A NEG-OPEN replaces a session with the same id.
+    s.neg.remove(&sub);
+    if let Err(e) = check_query(&sub, &[filter]) {
+        return vec![json!(["NEG-ERR", sub, e])];
+    }
+    if s.neg.len() >= limits::NEGENTROPY {
+        return vec![json!([
+            "NEG-ERR",
+            sub,
+            format!(
+                "blocked: at most {} negentropy sessions per connection; close one first",
+                limits::NEGENTROPY
+            )
+        ])];
+    }
     let ms = match s.members(view) {
         Ok(ms) => ms,
         Err(g) => return closed(s, &sub, &g, "sync with"),
