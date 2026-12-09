@@ -107,6 +107,11 @@ impl AppState {
         self.settings.get()
     }
 
+    /// Whether fetching from other relays is paused (`[ingest] paused`).
+    pub fn paused(&self) -> bool {
+        self.config().ingest.paused
+    }
+
     /// The config as the file has it this moment, for decisions that must
     /// not use a settings change older than a second (who the owner is).
     pub fn config_now(&self) -> Arc<Config> {

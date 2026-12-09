@@ -178,9 +178,13 @@ pub fn start(state: Arc<AppState>) {
                     Job::Thread { member, root, .. } => Some(thread_key(*member, *root)),
                     Job::Comments { .. } => None,
                 };
-                if tokio::time::timeout(JOB_TIMEOUT, run(&state, job))
-                    .await
-                    .is_err()
+                // Paused: skip it, as unfinished, so the next note in the
+                // thread asks again.
+                let skipped = state.paused();
+                if (skipped
+                    || tokio::time::timeout(JOB_TIMEOUT, run(&state, job))
+                        .await
+                        .is_err())
                     && let Some(key) = retry
                 {
                     // Unfinished: the next note in this thread tries again.
@@ -323,7 +327,7 @@ fn cites(ev: &Event, coord: &str) -> bool {
 /// comments on articles that are gone.
 fn sweep_comments(state: &AppState) {
     let cfg = state.config();
-    if !cfg.ingest.comment_backfill.unwrap_or(true) {
+    if !cfg.ingest.comment_backfill.unwrap_or(true) || cfg.ingest.paused {
         return;
     }
     for member in cfg.member_keys() {

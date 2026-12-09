@@ -100,6 +100,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/stats", any(stats))
         .route("/api/control", any(control))
         .route("/api/config", any(settings))
+        .route("/api/quick", any(quick))
         .route("/api/network", any(network))
         .route("/api/relays", any(member::relays))
         .route("/api/dmrelays", any(member::dm_relays))
@@ -618,6 +619,8 @@ struct StatsResponse {
     tor: bool,
     /// `[ingest] wot_inbox`, for the Overview's quick toggles.
     wot_inbox: bool,
+    /// `[ingest] paused`, likewise.
+    paused: bool,
     members: usize,
     ingested: u64,
     authors: usize,
@@ -692,6 +695,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         onion: onion(&cfg),
         tor: cfg.tor.enabled,
         wot_inbox: cfg.ingest.wot_inbox != Some(false),
+        paused: cfg.ingest.paused,
         members: cfg.member_keys().len(),
         ..Default::default()
     };
@@ -877,6 +881,58 @@ async fn settings(
             "note": format!("saved, but live-apply failed ({e}); restart to apply"),
         })),
     }
+}
+
+/// The Overview's quick toggles, for the owner: one setting each, written to
+/// the config and applied live like a settings save.
+async fn quick(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (cfg, _) = match d.require(&headers, Role::Owner) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        key: String,
+        on: bool,
+    }
+    let Ok(b) = serde_json::from_slice::<Body>(&body[..body.len().min(1 << 10)]) else {
+        return text_error(StatusCode::BAD_REQUEST, "bad request");
+    };
+    let (table, key) = match b.key.as_str() {
+        "tor" => ("tor", "enabled"),
+        "wot" => ("ingest", "wot_inbox"),
+        "pause" => ("ingest", "paused"),
+        _ => return text_error(StatusCode::BAD_REQUEST, "unknown toggle"),
+    };
+    if let Err(e) = config::edit(&cfg.path, |doc| {
+        config::table(doc, table)[key] = toml_edit::value(b.on);
+        Ok(())
+    }) {
+        return text_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not write config: {e}"),
+        );
+    }
+    if let Err(e) = d.app.apply_config() {
+        return json_ok(json!({
+            "status": "saved",
+            "note": format!("saved, but live-apply failed ({e}); restart to apply"),
+        }));
+    }
+    let note = if b.key == "tor" && !b.on && crate::net::tor_proxy().is_some() {
+        "saved · switching Tor off takes effect after a restart"
+    } else {
+        "applied"
+    };
+    json_ok(json!({"status": "applied", "note": note}))
 }
 
 /// The Network Access panel: which host interface the port is published on.

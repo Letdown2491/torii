@@ -124,24 +124,52 @@ impl Ingest {
         }
         tokio::spawn(sample_reputation(self.state.clone()));
         tokio::spawn(self.clone().reconcile_loop());
-        let authors = self.resolve_authors().await;
-        self.clone().start(authors, false).await;
-        tokio::spawn(self.clone().wot_loop());
+        // Whether subscriptions are running, so a pause stops them once and
+        // a resume restarts them.
+        let (mut first, mut running, mut wot) = (true, false, false);
+        let mut forced = false;
         loop {
+            if self.state.paused() {
+                if running {
+                    self.stop();
+                    running = false;
+                }
+            } else {
+                let authors = self.resolve_authors().await;
+                if first {
+                    self.clone().start(authors, false).await;
+                    (first, running) = (false, true);
+                } else if authors.is_empty() {
+                    eprintln!("ingest: no authors resolved yet (follow lists not found)");
+                } else if forced || !running || *self.current.locked() != authors {
+                    // After a pause, backfill covers what the pause missed,
+                    // and the webs of trust catch up on follow lists.
+                    if !running {
+                        self.state.wake.wot.notify_one();
+                    }
+                    self.clone().start(authors, true).await;
+                    running = true;
+                }
+            }
+            // The webs of trust read the follow lists the first pass
+            // stored, so they start after it (or at once, if paused).
+            if !wot {
+                tokio::spawn(self.clone().wot_loop());
+                wot = true;
+            }
             let every = Duration::from_secs(self.conf().ingest.refresh_minutes * 60);
-            let forced = tokio::select! {
+            forced = tokio::select! {
                 _ = tokio::time::sleep(every) => false,
                 _ = self.state.wake.resolve.notified() => true,
             };
-            let authors = self.resolve_authors().await;
-            if authors.is_empty() {
-                eprintln!("ingest: no authors resolved yet (follow lists not found)");
-                continue;
-            }
-            if forced || *self.current.locked() != authors {
-                self.clone().start(authors, true).await;
-            }
         }
+    }
+
+    /// End every subscription and backfill, for a pause.
+    fn stop(&self) {
+        *self.generation.locked() = JoinSet::new();
+        self.current.locked().clear();
+        eprintln!("ingest: paused; not fetching from other relays until it's turned back on");
     }
 
     /// Members' follow lists (from the discovery relays and the store), and
@@ -188,7 +216,7 @@ impl Ingest {
     /// Load members' webs of trust now, then hourly: they change slowly.
     async fn wot_loop(self: Arc<Self>) {
         loop {
-            if self.conf().ingest.wot_inbox != Some(false) {
+            if self.conf().ingest.wot_inbox != Some(false) && !self.state.paused() {
                 self.load_wot().await;
             }
             tokio::select! {
@@ -542,7 +570,10 @@ impl Ingest {
     /// lands older than its kind is kept. Single-flight.
     async fn reconcile_all(self: Arc<Self>) {
         let cfg = self.conf();
-        if !cfg.ingest.negentropy_sync || self.reconciling.swap(true, Ordering::SeqCst) {
+        if !cfg.ingest.negentropy_sync
+            || cfg.ingest.paused
+            || self.reconciling.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let _reconciling = crate::ClearOnDrop(&self.reconciling);

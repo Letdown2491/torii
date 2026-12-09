@@ -59,6 +59,7 @@ pub struct Advanced {
     wot_inbox: bool,
     thread_completion: bool,
     comment_backfill: bool,
+    paused: bool,
 }
 
 /// The settings page's form. A part missing
@@ -152,6 +153,7 @@ impl Settings {
                 wot_inbox: i.wot_inbox != Some(false),
                 thread_completion: i.thread_completion != Some(false),
                 comment_backfill: i.comment_backfill != Some(false),
+                paused: i.paused,
             }),
             wot_size,
             default_kinds: DEFAULT_INGEST.to_vec(),
@@ -227,6 +229,7 @@ impl Advanced {
         ing["wot_inbox"] = value(self.wot_inbox);
         ing["thread_completion"] = value(self.thread_completion);
         ing["comment_backfill"] = value(self.comment_backfill);
+        ing["paused"] = value(self.paused);
     }
 }
 

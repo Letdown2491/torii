@@ -263,7 +263,8 @@
       <section class="setpane" data-pane="advanced" hidden>
         <h3 class="paneh">Advanced <span class="sub">ingestion tuning</span></h3>
         <p class="cap">These apply live; a new interval takes effect after the current wait. Leave a field blank to reset it to the default.</p>
-        <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
+        <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_pause" role="switch" tabindex="0" aria-checked="false" title="stop fetching from other relays: the live feed, backfill, reconcile, hydration and threads. Clients, members' own posts and the outbox carry on"></span> pause fetching</div>
+        <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_wot" role="switch" tabindex="0" aria-checked="false" title="filter your notifications to your web of trust (people you follow + their follows) to cut mention/reaction/zap spam"></span> web-of-trust inbox filter <span id="wotsize" class="sub" style="margin-left:.35rem"></span></div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_thread" role="switch" tabindex="0" aria-checked="false" title="backfill the full reply subtree of conversations you're in, so a torii-only client renders whole threads"></span> thread completion</div>

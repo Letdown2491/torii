@@ -176,6 +176,7 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .qtoggles:empty{display:none}
 .qt{display:flex;align-items:center;gap:.5rem}
 .qt .tgl[aria-disabled="true"]{cursor:default}
+.qnote{color:var(--dim);font-size:11px;align-self:center}
 .qlink{all:unset;cursor:pointer;color:var(--dim);font-size:11px;text-decoration:underline;text-underline-offset:2px}
 .qlink:hover{color:var(--ink-2)}
 .qlink:focus-visible{outline:2px solid var(--shu);outline-offset:2px;border-radius:2px}

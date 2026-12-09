@@ -169,6 +169,12 @@ max_authors_per_req = 50
 # NIP-65 list isn't re-dialed every cycle. On by default; toggleable in Settings >
 # Advanced.
 # avoid_dead_relays = false
+# Stop fetching from other relays: the live feed, inbox and DM subscriptions,
+# backfill, reconcile, web-of-trust lists, hydration and thread completion. For a
+# metered connection or a quiet spell. Clients, members' own posts and the outbox
+# carry on, and turning it off again catches up with a backfill. Off by default;
+# toggleable live on the Overview or in Settings > Advanced.
+# paused = true
 
 [dashboard]
 # The dashboard is served at http://<listen_addr>/ in a browser (nostr clients

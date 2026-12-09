@@ -139,19 +139,37 @@ function renderOverview(d){
   const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
 }
 // Quick toggles: what torii is doing right now, each linking to its section
-// in Settings. Members see the states; only the owner may change them. The
-// switches apply once #81's wiring lands; until then they show state only.
+// in Settings. Members see the states; only the owner may change them, and
+// a change applies live, as a settings save does.
 const QUICK=[
   ['tor','Route over Tor','aggregator',d=>d.tor,'Connect to other relays only through Tor.'],
   ['wot','Web-of-trust inbox','advanced',d=>d.wotInbox,"Hold back inbox events from outside each member's web of trust."],
-  ['pause','Pause fetching','aggregator',d=>!!d.paused,"Stop fetching from other relays. Members' own events, the outbox and clients carry on."],
+  ['pause','Pause fetching','advanced',d=>!!d.paused,"Stop fetching from other relays. Members' own events, the outbox and clients carry on."],
 ];
+let quickNote='',quickBusy=false;
 function renderQuick(d){
   const owner=!d.scoped;
   $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,tip])=>{ const v=!!on(d);
-    return `<div class="qt"><span class="tgl${v?' on':''}" role="switch" tabindex="-1" aria-checked="${v}" aria-disabled="true" aria-label="${esc(label)}" data-quick="${k}" title="${esc(tip)}"></span><span class="ql">${esc(label)}</span>${owner?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:''}</div>`; }).join('');
+    return `<div class="qt"><span class="tgl${v?' on':''}" role="switch" tabindex="${owner?0:-1}" aria-checked="${v}"${owner?'':' aria-disabled="true"'} aria-label="${esc(label)}" data-quick="${k}" title="${esc(tip)}"></span><span class="ql">${esc(label)}</span>${owner?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:''}</div>`; }).join('')
+    +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
 }
-$('qtoggles').addEventListener('click',e=>{ const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab); });
+async function flipQuick(t){
+  if(quickBusy) return;
+  quickBusy=true; const key=t.dataset.quick, on=!t.classList.contains('on');
+  flip(t);
+  try{
+    const r=await fetch('/api/quick',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key,on})});
+    quickNote=r.ok?((await r.json()).note||''):'Error: '+await errText(r);
+    if(r.ok&&key==='wot') applyWotVisibility(on);
+  }catch(e){ quickNote='Error saving'; }
+  quickNote=quickNote==='applied'?'':quickNote;
+  quickBusy=false; await tick();
+}
+$('qtoggles').addEventListener('click',e=>{
+  const t=e.target.closest('.tgl[data-quick]');
+  if(t){ if(t.getAttribute('aria-disabled')!=='true') flipQuick(t); return; }
+  const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab);
+});
 async function fetchNip11(){
   let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
   const lim=n.limitation||{};
@@ -458,6 +476,7 @@ TABLOADERS.aggregator=async function(){
   $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
   $('adv_thread').classList.toggle('on',a.threadCompletion);$('adv_thread').setAttribute('aria-checked',!!a.threadCompletion);
   $('adv_comments').classList.toggle('on',a.commentBackfill);$('adv_comments').setAttribute('aria-checked',!!a.commentBackfill);
+  $('adv_pause').classList.toggle('on',a.paused);$('adv_pause').setAttribute('aria-checked',!!a.paused);
   $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
   $('savenote2').textContent='';
@@ -474,6 +493,7 @@ $('adv_dead').onclick=()=>flip($('adv_dead'));
 $('adv_wot').onclick=()=>flip($('adv_wot'));
 $('adv_thread').onclick=()=>flip($('adv_thread'));
 $('adv_comments').onclick=()=>flip($('adv_comments'));
+$('adv_pause').onclick=()=>flip($('adv_pause'));
 
 // ---- relays tab (NIP-65 editor) ----
 function relayRow(url,read,write){return `<div class="relayrow" data-url="${esc(url)}"><span class="rurl" title="${esc(url)}">${esc(url)}</span><label class="rtog" title="outbox: torii publishes your notes here"><input type="checkbox" class="rwrite"${write?' checked':''}></label><label class="rtog" title="inbox: people reach you here"><input type="checkbox" class="rread"${read?' checked':''}></label><button class="rrm" title="remove">✕</button></div>`;}
@@ -782,7 +802,8 @@ async function saveSettings(){
       backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,
       reconcileHours:+$('adv_reconcile').value,maxAuthorsPerReq:+$('adv_authors').value,
       negentropySync:$('adv_neg').classList.contains('on'),avoidDeadRelays:$('adv_dead').classList.contains('on'),wotInbox:$('adv_wot').classList.contains('on'),
-      threadCompletion:$('adv_thread').classList.contains('on'),commentBackfill:$('adv_comments').classList.contains('on')
+      threadCompletion:$('adv_thread').classList.contains('on'),commentBackfill:$('adv_comments').classList.contains('on'),
+      paused:$('adv_pause').classList.contains('on')
     }
   };
   const notes=[$('savenote'),$('savenote2'),$('retnote')];

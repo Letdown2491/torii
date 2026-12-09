@@ -106,6 +106,12 @@ pub struct Ingest {
     pub thread_completion: Option<bool>,
     #[serde(default)]
     pub comment_backfill: Option<bool>,
+    /// Stop fetching from other relays: the live feed, inbox and DM
+    /// subscriptions, backfill, reconcile, the web-of-trust lists,
+    /// hydration and thread completion. Clients, members' own posts and the
+    /// outbox carry on.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Default for Ingest {
@@ -123,6 +129,7 @@ impl Default for Ingest {
             avoid_dead_relays: true,
             thread_completion: None,
             comment_backfill: None,
+            paused: false,
         }
     }
 }

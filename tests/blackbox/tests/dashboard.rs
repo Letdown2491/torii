@@ -184,6 +184,8 @@ async fn the_api_is_gated_by_role() {
     assert_eq!(r.status, 403, "a member ran a control action");
     let r = m.post("/api/config", &json!({"members": []})).await;
     assert_eq!(r.status, 403, "a member saved settings");
+    let r = m.post("/api/quick", &json!({"key": "pause", "on": true})).await;
+    assert_eq!(r.status, 403, "a member flipped a quick toggle");
 
     // A member removed from the config loses their session's access at once.
     let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&member)])).await;
@@ -407,4 +409,32 @@ async fn third_party_licences_are_served() {
         js.text.starts_with("/*! noble-secp256k1") && js.text.contains("Permission is hereby granted"),
         "signer.js lacks noble's licence"
     );
+}
+
+#[tokio::test]
+async fn quick_toggles_change_their_setting_live() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let stats = o.get("/api/stats").await.json();
+    assert_eq!((stats["paused"].as_bool(), stats["wotInbox"].as_bool()), (Some(false), Some(false)));
+
+    for (key, field, on) in [("pause", "paused", true), ("wot", "wotInbox", true)] {
+        let r = o.post("/api/quick", &json!({"key": key, "on": on})).await;
+        assert_eq!(r.status, 200, "{key}: {}", r.text);
+        assert_eq!(o.get("/api/stats").await.json()[field].as_bool(), Some(on), "{key} didn't apply");
+    }
+    // The settings page shows the same, and the file keeps it.
+    let adv = &o.get("/api/config").await.json()["advanced"];
+    assert_eq!((adv["paused"].as_bool(), adv["wotInbox"].as_bool()), (Some(true), Some(true)));
+    let file = std::fs::read_to_string(t.config_path()).unwrap();
+    assert!(file.contains("paused = true"), "the pause isn't in the config file:\n{file}");
+
+    // And back.
+    let r = o.post("/api/quick", &json!({"key": "pause", "on": false})).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(o.get("/api/stats").await.json()["paused"].as_bool(), Some(false));
+
+    let r = o.post("/api/quick", &json!({"key": "members", "on": true})).await;
+    assert_eq!(r.status, 400, "an unknown toggle was accepted");
 }

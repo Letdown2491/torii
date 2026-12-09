@@ -136,6 +136,9 @@ pub fn start(state: Arc<AppState>) {
     }
     tokio::spawn(async move {
         tokio::time::sleep(STARTUP_WARMUP).await;
+        if state.paused() {
+            return;
+        }
         let cfg = state.config();
         for m in cfg.member_keys() {
             hydrate_member_lists(&state, m);
@@ -193,7 +196,8 @@ async fn resolve_refs(state: &AppState, ev: &Event) {
 /// Fetch one pointer into the store, unless it's there or was tried already,
 /// then the profile of whoever wrote it.
 pub async fn resolve(state: &AppState, p: Pointer) {
-    if !state.hydrator.first_time(&p.key()) {
+    // Paused: before `first_time`, so the pointer is fetched once resumed.
+    if state.paused() || !state.hydrator.first_time(&p.key()) {
         return;
     }
     let view = state.view.clone();
