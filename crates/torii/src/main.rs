@@ -8,6 +8,7 @@ mod connlimit;
 mod dashboard;
 mod hydrate;
 mod ingest;
+mod kinds;
 mod net;
 mod nip86;
 mod nip98;

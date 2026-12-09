@@ -83,7 +83,9 @@ impl Threads {
     /// followed; otherwise the thread is rooted at `ev` itself.
     pub fn enqueue(&self, state: &AppState, member: PublicKey, ev: &Event, trust_root: bool) {
         let k = ev.kind.as_u16();
-        if (k != 1 && k != 1111) || !state.config().ingest.thread_completion.unwrap_or(true) {
+        if !crate::kinds::is_threadable(k)
+            || !state.config().ingest.thread_completion.unwrap_or(true)
+        {
             return;
         }
         let mut root = ev.id;

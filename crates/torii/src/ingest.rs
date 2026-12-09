@@ -32,11 +32,7 @@ use tokio::task::JoinSet;
 
 use crate::AppState;
 use crate::config::Config;
-use crate::{net, pool, scope};
-
-/// Kinds where a p-tag means "addressed to you", collected for the inbox.
-pub const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
-const GIFT_WRAP: u16 = 1059;
+use crate::{kinds, net, pool, scope};
 
 /// The SOCKS username that keeps a member's subscriptions on a Tor circuit
 /// of their own. It only goes to the local proxy.
@@ -351,7 +347,7 @@ impl Ingest {
             for m in mems {
                 let f = Filter::new()
                     .pubkey(*m)
-                    .kinds(INBOX_KINDS.map(Kind::from))
+                    .kinds(kinds::INBOX.map(Kind::from))
                     .since(since);
                 self.spawn_sub(&mut tasks, url, f, &gate, Source::Inbox, Some(isolation(m)));
             }
@@ -360,7 +356,7 @@ impl Ingest {
             for m in mems {
                 let f = Filter::new()
                     .pubkey(*m)
-                    .kind(Kind::from(GIFT_WRAP))
+                    .kind(Kind::from(kinds::GIFT_WRAP))
                     .since(dm_since);
                 self.spawn_sub(&mut tasks, url, f, &gate, Source::Dms, Some(isolation(m)));
             }
@@ -645,7 +641,7 @@ impl Ingest {
             by_depth.entry(days).or_default().push(Kind::from(*k));
         }
         let mut inbox_depth: HashMap<u64, Vec<Kind>> = HashMap::new();
-        for k in INBOX_KINDS {
+        for k in kinds::INBOX {
             let days = cfg
                 .retention_days(k)
                 .unwrap_or_else(|| cfg.max_retention_days());

@@ -19,7 +19,7 @@ use nostr::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::AppState;
-use crate::{net, pool, retention};
+use crate::{net, pool};
 
 const WORKERS: usize = 4;
 const QUEUE: usize = 512;
@@ -155,7 +155,7 @@ pub fn start(state: Arc<AppState>) {
 pub fn hydrate_member_lists(state: &AppState, member: PublicKey) {
     let view = state.view.clone();
     let lists = tokio::task::block_in_place(|| {
-        view.own_events(member, &retention::CONTENT_LIST_KINDS, STARTUP_LISTS)
+        view.own_events(member, &crate::kinds::CONTENT_LISTS, STARTUP_LISTS)
     });
     for ev in lists {
         state.hydrator.enqueue(&ev);
@@ -296,7 +296,7 @@ async fn relays_for(
 }
 
 pub fn is_content_list(k: Kind) -> bool {
-    retention::CONTENT_LIST_KINDS.contains(&k.as_u16())
+    crate::kinds::CONTENT_LISTS.contains(&k.as_u16())
 }
 
 /// An `e` or `a` tag as a pointer.
@@ -347,7 +347,7 @@ pub fn reference_pointers(ev: &Event) -> Vec<Pointer> {
     let mut events: Vec<Pointer> = Vec::new();
     let mut profiles: Vec<Pointer> = Vec::new();
     let k = ev.kind.as_u16();
-    if k == 1 || k == 1111 {
+    if crate::kinds::is_threadable(k) {
         let e_tags: Vec<&Vec<String>> = named("e").collect();
         let marked = |m: &str| {
             e_tags

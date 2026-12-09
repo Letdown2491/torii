@@ -147,10 +147,11 @@ function renderTable(d){
   $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
-const KNAME={0:'profiles',1:'notes',3:'follows',4:'legacy DMs',6:'reposts',7:'reactions',16:'reposts',20:'pictures',21:'videos',22:'videos',34235:'videos',34236:'videos',1063:'files',1111:'comments',1337:'code',1984:'reports',9802:'highlights',9735:'zaps',1059:'DMs',10000:'mute list',10001:'pinned notes',10002:'relay lists',10003:'bookmarks',10004:'communities',10005:'public chats',10006:'blocked relays',10007:'search relays',10015:'interests',10030:'emojis',10050:'DM relays',30000:'follow sets',30002:'relay sets',30003:'bookmark sets',30015:'interest sets',30023:'articles',30030:'emoji sets',30402:'classifieds',30818:'wiki',1617:'git repo',1621:'git repo',1630:'git repo',1631:'git repo',1632:'git repo',1633:'git repo',30617:'git repo',30618:'git repo',31922:'calendar',31923:'calendar',31924:'calendar',31925:'calendar'};
-// Grouped ingest toggles for multi-kind families (NIP-34 git, NIP-52 calendar):
-// one toggle enables/disables the whole set, so the settings list stays readable.
-const KGROUPS=[{label:'reposts',kinds:[6,16]},{label:'videos',kinds:[21,22,34235,34236]},{label:'git repo',kinds:[1617,1621,1630,1631,1632,1633,30617,30618]},{label:'calendar',kinds:[31922,31923,31924,31925]}];
+// Kind names and the kinds toggled together (git, calendar and the like),
+// from torii's own lists (kinds.rs), embedded in the page.
+const KINFO=JSON.parse($('kinds').textContent);
+const KNAME=KINFO.names;
+const KGROUPS=KINFO.groups;
 function renderKinds(d){
   const ks=d.kinds||[];const tot=ks.reduce((a,k)=>a+k.count,0)||1;
   $('kindtotal').textContent=`${fmt(tot)} events · ${ks.length} kinds`;

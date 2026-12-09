@@ -20,7 +20,6 @@ use super::auth::Role;
 use super::{Dash, json_ok, text_error};
 use crate::config::Config;
 use crate::outbox::parse_relay_list;
-use crate::retention::CONTENT_LIST_KINDS;
 use crate::scope::{InboxVerdict, Member};
 
 const MAX_IMPORT_EVENTS: usize = 100_000;
@@ -270,7 +269,7 @@ pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         Err(r) => return r,
     };
     let view = d.app.view.clone();
-    let lists = tokio::task::block_in_place(|| view.member_lists(&m, &CONTENT_LIST_KINDS))
+    let lists = tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::CONTENT_LISTS))
         .unwrap_or_default();
     // Go answers null for none; the page expects that.
     if lists.is_empty() {

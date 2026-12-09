@@ -33,6 +33,12 @@ async fn the_page_is_served_with_a_fresh_nonce() {
     let scripts = a.text.matches("<script").count();
     assert_eq!(a.text.matches(&format!("<script nonce=\"{n}\"")).count(), scripts, "a script tag without the nonce");
     assert!(!a.text.contains("{{"), "a template placeholder was left in the page");
+    // The kind names and groups the page's script reads, from torii's lists.
+    let kinds = a.text.split(r#"id="kinds">"#).nth(1).and_then(|r| r.split("</script>").next()).expect("no kinds block");
+    let kinds: serde_json::Value = serde_json::from_str(kinds).expect("the kinds block isn't JSON");
+    assert_eq!(kinds["names"]["1"], "notes", "{kinds}");
+    assert_eq!(kinds["names"]["34235"], "videos", "{kinds}");
+    assert!(kinds["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["label"] == "calendar")), "{kinds}");
     // Every script and stylesheet the page loads is served, as what it is.
     let assets: Vec<&str> = a.text.split("\"/assets/").skip(1).filter_map(|r| r.split('"').next()).collect();
     let mut names = assets.clone();

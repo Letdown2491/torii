@@ -9,37 +9,12 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nostr::prelude::*;
+
+use crate::kinds;
 use torii_store::{Cursor, Reader, Store, Stub};
 
-/// Kinds where a p-tag means "addressed to you" (the inbox), as in Go torii.
-const INBOX_KINDS: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
-const GIFT_WRAP: u16 = 1059;
-/// NIP-59's ephemeral gift wrap: a DM for whoever is connected, never stored.
-const EPHEMERAL_GIFT_WRAP: u16 = 21059;
-/// Kinds that are private to their author (NIP-78 app data, NIP-37 drafts,
-/// their checkpoints and the private-relay list): served to no one else.
-const AUTHOR_ONLY: [u16; 5] = [78, 1234, 10013, 30078, 31234];
 /// How far ahead of the clock an event from another relay may be dated.
 const MAX_FUTURE_SECS: u64 = 15 * 60;
-
-/// NIP-04's encrypted direct message. Deprecated, but clients still send
-/// it, and its tags name who talks to whom.
-const NIP04_DM: u16 = 4;
-
-fn is_gift_wrap(k: u16) -> bool {
-    k == GIFT_WRAP || k == EPHEMERAL_GIFT_WRAP
-}
-
-/// Kinds served to their author alone. The outbox never republishes them.
-pub fn is_author_only(k: u16) -> bool {
-    AUTHOR_ONLY.contains(&k)
-}
-
-/// Kinds only their author or their recipient may read, whoever else holds
-/// the id.
-fn is_private(k: u16) -> bool {
-    is_gift_wrap(k) || k == NIP04_DM || AUTHOR_ONLY.contains(&k)
-}
 
 /// NIP-01: an empty list in a filter (`"authors": []`) can't be satisfied,
 /// so the filter matches nothing. The store reads an empty list as no
@@ -124,7 +99,7 @@ fn replies_to_own_note(
     ev: &Event,
     lookup: impl Fn(&EventId) -> Option<Event>,
 ) -> bool {
-    if !matches!(ev.kind.as_u16(), 1 | 1111) {
+    if !kinds::is_threadable(ev.kind.as_u16()) {
         return false;
     }
     ev.tags
@@ -133,7 +108,7 @@ fn replies_to_own_note(
         .filter_map(|t| t.content().and_then(|v| EventId::from_hex(v).ok()))
         .any(|id| {
             lookup(&id).is_some_and(|parent| {
-                parent.pubkey == me && matches!(parent.kind.as_u16(), 1 | 1111)
+                parent.pubkey == me && kinds::is_threadable(parent.kind.as_u16())
             })
         })
 }
@@ -521,7 +496,7 @@ impl View {
         let me = m.pubkey();
         let f = Filter::new()
             .pubkey(me)
-            .kinds(INBOX_KINDS.iter().map(|k| Kind::from(*k)));
+            .kinds(kinds::INBOX.iter().map(|k| Kind::from(*k)));
         let mut by: HashMap<PublicKey, Sender> = HashMap::new();
         let mut scanned = 0;
         // Tally inside the walk; keeping one event past the cap ends it.
@@ -733,7 +708,7 @@ impl View {
         }
         // Context of a conversation the member is in. They asked for this
         // thread, so the WoT filter doesn't apply to it; their blocks do.
-        !is_private(ev.kind.as_u16())
+        !kinds::is_private(ev.kind.as_u16())
             && self.in_thread(m, &ev.id)
             && !(self.wot_inbox() && self.blocked(&m.pubkey(), &ev.pubkey))
     }
@@ -758,7 +733,7 @@ impl View {
         lookup: impl Fn(&EventId) -> Option<Event>,
     ) -> bool {
         let me = m.pubkey();
-        if !self.wot_inbox() || !INBOX_KINDS.contains(&ev.kind.as_u16()) {
+        if !self.wot_inbox() || !kinds::is_inbox(ev.kind.as_u16()) {
             return false;
         }
         // A block is the member's own decision: not even a reply gets past it.
@@ -833,7 +808,7 @@ impl View {
             .count(&Filter::new().author(me), |_, _| true)
             .unwrap_or(0);
         let inbox = Filter::new()
-            .kinds(INBOX_KINDS.iter().map(|k| Kind::from(*k)))
+            .kinds(kinds::INBOX.iter().map(|k| Kind::from(*k)))
             .pubkey(me);
         let inbox_total = self.store.count(&inbox, |_, _| true).unwrap_or(0);
         let shown = if self.wot_inbox() {
@@ -868,14 +843,14 @@ impl View {
     pub fn entitled(&self, m: &Member, ev: &Event) -> bool {
         let me = m.pubkey();
         let k = ev.kind.as_u16();
-        if AUTHOR_ONLY.contains(&k) {
+        if kinds::is_author_only(k) {
             return ev.pubkey == me;
         }
         if ev.pubkey == me {
             return true;
         }
         // A wrap's author is a throwaway key: only the recipient counts.
-        if is_gift_wrap(k) || k == NIP04_DM {
+        if kinds::is_dm(k) {
             return ev.tags.public_keys().any(|p| p == me);
         }
         if self
@@ -887,7 +862,7 @@ impl View {
         {
             return true;
         }
-        if !INBOX_KINDS.contains(&k) {
+        if !kinds::is_inbox(k) {
             return false;
         }
         ev.tags.public_keys().any(|p| p == me)
@@ -915,7 +890,7 @@ impl View {
         let limit = self.page_limit(filter);
         let by_id = filter.ids.is_some();
         self.store.query(filter, limit, |e, r| {
-            (by_id && !is_private(e.kind.as_u16()))
+            (by_id && !kinds::is_private(e.kind.as_u16()))
                 || self.visible_any(ms, e, |id| r.get(id).ok().flatten())
         })
     }
@@ -1037,21 +1012,21 @@ impl View {
         {
             return false;
         }
-        if is_gift_wrap(k) {
+        if kinds::is_gift_wrap(k) {
             return ev
                 .tags
                 .public_keys()
                 .any(|pk| self.access.admit(pk).is_some());
         }
         // A DM no member wrote or receives is of no use to anyone here.
-        if k == NIP04_DM {
+        if k == kinds::NIP04_DM {
             return self.access.admit(ev.pubkey).is_some()
                 || ev
                     .tags
                     .public_keys()
                     .any(|pk| self.access.admit(pk).is_some());
         }
-        !AUTHOR_ONLY.contains(&k) || self.access.admit(ev.pubkey).is_some()
+        !kinds::is_author_only(k) || self.access.admit(ev.pubkey).is_some()
     }
 
     /// Whether some member would see this event: the inbox's web-of-trust
@@ -1074,7 +1049,7 @@ impl View {
     pub fn held_mentions(&self, member: PublicKey, author: PublicKey, limit: usize) -> Vec<Event> {
         let f = Filter::new()
             .author(author)
-            .kinds(INBOX_KINDS.map(Kind::from))
+            .kinds(kinds::INBOX.map(Kind::from))
             .pubkey(member);
         self.store.query(&f, limit, |_, _| true).unwrap_or_default()
     }
@@ -1124,7 +1099,7 @@ impl View {
         let mut f = if inbox {
             Filter::new()
                 .pubkey(me)
-                .kinds(INBOX_KINDS.iter().map(|k| Kind::from(*k)))
+                .kinds(kinds::INBOX.iter().map(|k| Kind::from(*k)))
         } else {
             Filter::new().author(me)
         };
@@ -1225,19 +1200,19 @@ impl View {
         };
         if full {
             walk(Filter::new(), &|e, r| {
-                (dms || e.kind.as_u16() != GIFT_WRAP)
+                (dms || e.kind.as_u16() != kinds::GIFT_WRAP)
                     && self.visible(m, e, |id| r.get(id).ok().flatten())
             })?;
             return Ok(());
         }
         if !walk(Filter::new().author(me), &|e, _| {
-            e.kind.as_u16() != GIFT_WRAP
+            e.kind.as_u16() != kinds::GIFT_WRAP
         })? {
             return Ok(());
         }
         if dms {
             walk(
-                Filter::new().kind(Kind::from(GIFT_WRAP)).pubkey(me),
+                Filter::new().kind(Kind::from(kinds::GIFT_WRAP)).pubkey(me),
                 &|_, _| true,
             )?;
         }

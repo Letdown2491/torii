@@ -30,8 +30,6 @@ use crate::config::Config;
 use crate::scope::View;
 
 const PAGE: usize = 1000;
-/// Bookmark, pin and curation lists: what they point at is kept.
-pub const CONTENT_LIST_KINDS: [u16; 7] = [10001, 10003, 30001, 30003, 30004, 30005, 30006];
 const LIST_SCAN_CAP: usize = 4096;
 const COMPACT_EVERY: Duration = Duration::from_secs(2 * 3600);
 /// Don't compact files smaller than this.
@@ -126,7 +124,8 @@ fn pass_under(
 ) -> torii_store::Result<usize> {
     let members = cfg.member_keys();
     let exempt: HashSet<PublicKey> = members.iter().copied().collect();
-    let (mut listed, capped) = view.listed_ids(&members, &CONTENT_LIST_KINDS, LIST_SCAN_CAP)?;
+    let (mut listed, capped) =
+        view.listed_ids(&members, &crate::kinds::CONTENT_LISTS, LIST_SCAN_CAP)?;
     listed.extend(protected.iter().copied());
     if capped {
         eprintln!(

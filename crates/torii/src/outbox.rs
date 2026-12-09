@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use nostr::prelude::*;
 use tokio::sync::Semaphore;
 
+use crate::kinds;
 use crate::scope::View;
 use crate::{net, pool};
 
@@ -37,15 +38,10 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(1800); // "has no list", reme
 const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// Kinds whose p-tags mean "tell this person": they also go to the tagged
-/// people's read relays. Follow lists, profiles and relay lists carry p-tags
-/// too, but must not.
-fn notify_kind(k: u16) -> bool {
-    matches!(k, 1 | 1111 | 6 | 16 | 7 | 9802)
-}
-
+/// A stored gift wrap, which the outbox routes to its recipient's DM relays.
+/// An ephemeral one (21059) is for whoever is connected now, and isn't sent on.
 fn is_gift_wrap(ev: &Event) -> bool {
-    ev.kind.as_u16() == 1059
+    ev.kind.as_u16() == kinds::GIFT_WRAP
 }
 
 fn tagged(ev: &Event) -> Vec<PublicKey> {
@@ -272,8 +268,8 @@ impl Outbox {
         let k = ev.kind.as_u16();
         self.view.access().admit(ev.pubkey).is_some()
             && !ev.kind.is_ephemeral()
-            && !matches!(k, 4 | 1059 | 1060)
-            && !crate::scope::is_author_only(k)
+            && !kinds::is_dm(k)
+            && !kinds::is_author_only(k)
             && !ev.is_protected()
             && !self.names_private_address(ev)
     }
@@ -325,7 +321,7 @@ impl Outbox {
         };
         let (_, write) = self.relay_list(ev.pubkey).await;
         set.add(write.into_iter().take(MAX_WRITE_RELAYS));
-        if notify_kind(ev.kind.as_u16()) {
+        if kinds::is_notify(ev.kind.as_u16()) {
             for pk in tagged(ev)
                 .into_iter()
                 .filter(|pk| *pk != ev.pubkey)

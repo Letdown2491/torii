@@ -24,12 +24,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::config::{self, Config, TIER_LONG, TIER_MEDIA, TIER_NOTES};
+use crate::config::{self, Config};
+use crate::kinds::{GIFT_WRAP, TIER_LONG, TIER_MEDIA, TIER_NOTES};
 use auth::{Role, Sessions, session_token};
 
 const INDEX_HTML: &str = include_str!("index.html");
 const KIND_COUNT_TTL: Duration = Duration::from_secs(120);
-const GIFT_WRAP: u16 = 1059;
 
 pub struct Dash {
     app: Arc<AppState>,
@@ -190,6 +190,14 @@ fn same_origin(origin: &str, host: Option<&str>, public: Option<&str>) -> bool {
         })
 }
 
+/// The kinds' names and groups, for the page (see kinds.rs). `<` is escaped
+/// so nothing in it can end the script element.
+static KINDS_JSON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    crate::kinds::for_dashboard()
+        .to_string()
+        .replace('<', "\\u003c")
+});
+
 /// The page shell. A fresh nonce per response lets its inline script run
 /// under a strict Content-Security-Policy.
 pub fn index() -> Response {
@@ -199,7 +207,8 @@ pub fn index() -> Response {
     );
     let html = INDEX_HTML
         .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
-        .replace("{{NONCE}}", &nonce);
+        .replace("{{NONCE}}", &nonce)
+        .replace("{{KINDS}}", &KINDS_JSON);
     (
         [
             (header::CONTENT_SECURITY_POLICY, csp),
@@ -960,7 +969,7 @@ async fn settings(
             comment_backfill: i.comment_backfill != Some(false),
         }),
         wot_size: d.app.view.wot_size(&pk),
-        default_kinds: crate::config::DEFAULT_INGEST_KINDS.to_vec(),
+        default_kinds: crate::kinds::DEFAULT_INGEST.to_vec(),
     };
     json_ok(p)
 }

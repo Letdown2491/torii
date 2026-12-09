@@ -194,26 +194,7 @@ pub struct RetentionTier {
     pub kinds: Vec<u16>,
 }
 
-/// What torii ingests when `[ingest] kinds` is empty, as in Go torii.
-pub const DEFAULT_INGEST_KINDS: [u16; 19] = [
-    0, 3, 10002, // profiles, follow lists, relay lists
-    1,     // notes
-    6, 16,   // reposts
-    1111, // comments
-    7, 9735, // reactions, zaps
-    20,   // pictures
-    21, 22, 34235, 34236, // videos
-    9802,  // highlights
-    1337,  // code
-    30023, // articles
-    30818, // wiki
-    30402, // classifieds
-];
-
-/// The dashboard's three retention buckets.
-pub const TIER_NOTES: [u16; 6] = [1, 6, 16, 1111, 7, 9735];
-pub const TIER_MEDIA: [u16; 5] = [20, 21, 22, 34235, 34236];
-pub const TIER_LONG: [u16; 5] = [9802, 1337, 30023, 30818, 30402];
+use crate::kinds::{DEFAULT_INGEST, TIER_LONG, TIER_MEDIA, TIER_NOTES};
 
 /// The default retention tiers: notes 30 days, media 90, long-form 365.
 fn default_tiers() -> Vec<RetentionTier> {
@@ -329,7 +310,7 @@ impl Config {
         };
         let i = &mut cfg.ingest;
         if i.kinds.is_empty() {
-            i.kinds = DEFAULT_INGEST_KINDS.to_vec();
+            i.kinds = DEFAULT_INGEST.to_vec();
         }
         fix(&mut i.refresh_minutes, 15, 1440);
         fix(&mut i.initial_lookback_hours, 6, 8760);
