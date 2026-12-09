@@ -56,18 +56,32 @@ $('upgraded-delete').onclick=async()=>{
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
 $('addresses').addEventListener('click',e=>{ const b=e.target.closest('.cp'); if(b) copyAddr(b,b.dataset.copy); });
 // A header dropdown: toggle on button click, close on any outside click.
+// A menu button: opening moves focus to the first item, arrow keys move
+// between items, and Escape closes it and returns focus to the button.
 function makeDropdown(btnId,menuId){
   const menu=$(menuId),btn=$(btnId);
-  const toggle=force=>{ const open=force===undefined?menu.hidden:force; menu.hidden=!open; btn.setAttribute('aria-expanded',open); };
+  const items=()=>[...menu.querySelectorAll('[role=menuitem]')].filter(b=>!b.hidden);
+  const toggle=(force,focusBtn)=>{
+    const open=force===undefined?menu.hidden:force;
+    menu.hidden=!open; btn.setAttribute('aria-expanded',open);
+    if(open){ const f=items()[0]; if(f) f.focus(); }
+    else if(focusBtn) btn.focus();
+  };
   btn.onclick=e=>{ e.stopPropagation(); toggle(); };
   document.addEventListener('click',()=>{ if(!menu.hidden) toggle(false); });
+  menu.addEventListener('keydown',e=>{
+    const its=items(), i=its.indexOf(document.activeElement);
+    if(e.key==='Escape'){ e.preventDefault(); toggle(false,true); }
+    else if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); const n=its.length; if(n) its[(i+(e.key==='ArrowDown'?1:n-1))%n].focus(); }
+    else if(e.key==='Tab') toggle(false);
+  });
   return toggle;
 }
 // top-level tabs (Overview / Notifications / Archive / Sources / WoT), plus
 // the Settings and Data panes the account menu opens
 function showTop(name){
   document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
-  document.querySelectorAll('.toptab').forEach(t=>t.classList.toggle('active',t.dataset.top===name));
+  document.querySelectorAll('.toptab').forEach(t=>{ const on=t.dataset.top===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',on); });
   if(name==='settings') showTab('relays');
   if(name==='inbox') loadInbox();
   if(name==='outbox') loadOutbox();
@@ -77,7 +91,7 @@ document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.
 $('emptycta').onclick=()=>showTop('settings');
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
-document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{ const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
+document.querySelectorAll('th[data-sort] .sortbtn').forEach(b=>b.onclick=()=>{ const th=b.closest('th'); const k=th.dataset.sort; if(sortKey===k)sortDir=-sortDir; else{sortKey=k;sortDir=k==='url'?1:-1;} if(lastD)renderTable(lastD); });
 function renderSpark(d){
   // Ingestion is bursty (quiet, then a spike when a generation resolves), so bars
   // read more honestly than a line, and one tall bar looks intentional, not broken.
@@ -142,7 +156,7 @@ async function fetchNip11(){
 function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);
   live.sort((a,b)=>{ if(sortKey==='url')return sortDir*host(a.url).localeCompare(host(b.url)); return sortDir*((a[sortKey]||0)-(b[sortKey]||0)); });
-  document.querySelectorAll('th[data-sort]').forEach(th=>{ const ar=th.querySelector('.ar'); if(ar)ar.remove(); if(th.dataset.sort===sortKey)th.insertAdjacentHTML('beforeend',`<span class="ar">${sortDir<0?'▼':'▲'}</span>`); });
+  document.querySelectorAll('th[data-sort]').forEach(th=>{ const b=th.querySelector('.sortbtn'), ar=b.querySelector('.ar'); if(ar)ar.remove(); const on=th.dataset.sort===sortKey; th.setAttribute('aria-sort',on?(sortDir<0?'descending':'ascending'):'none'); if(on)b.insertAdjacentHTML('beforeend',`<span class="ar" aria-hidden="true">${sortDir<0?'▼':'▲'}</span>`); });
   $('relaycount').textContent=d.dead?`${fmt(d.dead)} dead relays hidden`:'';
   const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'-';
   $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
@@ -398,7 +412,7 @@ document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',as
 // settings sub-tabs (Relays / Aggregator / Retention / Network / Advanced)
 const TABLOADERS={};
 function showTab(name){
-  document.querySelectorAll('.settab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
+  document.querySelectorAll('.settab').forEach(t=>{ const on=t.dataset.tab===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',on); });
   document.querySelectorAll('.setpane').forEach(p=>p.hidden=p.dataset.pane!==name);
   (TABLOADERS[name]||(()=>{}))();
 }

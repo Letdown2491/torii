@@ -1,7 +1,8 @@
-/* The dashboard's styles. Served as /assets/app.css. */
+/* The dashboard's styles. Served as /assets/app.css. --dim and --faint are
+   text colours: each stays at 4.5:1 or more on every background. */
 :root{
   --bg:#141210; --panel:#1a1613; --panel-2:#201b17; --line:#2a231e; --hair:#221d19;
-  --ink:#ece5db; --ink-2:#c4baad; --dim:#8b8175; --faint:#564e46;
+  --ink:#ece5db; --ink-2:#c4baad; --dim:#9c9387; --faint:#8c847c;
   --shu:#e0533b; --shu-ink:#ff6a4f; --shu-soft:rgba(224,83,59,.11);
   --jade:#6cbf93; --jade-soft:rgba(108,191,147,.13);
   --radius:12px;
@@ -10,12 +11,12 @@
 }
 @media (prefers-color-scheme:light){:root{
   --bg:#f0ebe2; --panel:#fbf8f2; --panel-2:#f1eae0; --line:#e4dbcd; --hair:#eae3d7;
-  --ink:#221d18; --ink-2:#4b4239; --dim:#7a7064; --faint:#a89d8d;
+  --ink:#221d18; --ink-2:#4b4239; --dim:#635a50; --faint:#70675c;
   --shu:#cf4126; --shu-ink:#bd3a20; --shu-soft:rgba(207,65,38,.08);
   --jade:#2f9d68; --jade-soft:rgba(47,157,104,.1);
 }}
-:root[data-theme="dark"]{--bg:#141210;--panel:#1a1613;--panel-2:#201b17;--line:#2a231e;--hair:#221d19;--ink:#ece5db;--ink-2:#c4baad;--dim:#8b8175;--faint:#564e46;--shu:#e0533b;--shu-ink:#ff6a4f;--shu-soft:rgba(224,83,59,.11);--jade:#6cbf93;--jade-soft:rgba(108,191,147,.13);}
-:root[data-theme="light"]{--bg:#f0ebe2;--panel:#fbf8f2;--panel-2:#f1eae0;--line:#e4dbcd;--hair:#eae3d7;--ink:#221d18;--ink-2:#4b4239;--dim:#7a7064;--faint:#a89d8d;--shu:#cf4126;--shu-ink:#bd3a20;--shu-soft:rgba(207,65,38,.08);--jade:#2f9d68;--jade-soft:rgba(47,157,104,.1);}
+:root[data-theme="dark"]{--bg:#141210;--panel:#1a1613;--panel-2:#201b17;--line:#2a231e;--hair:#221d19;--ink:#ece5db;--ink-2:#c4baad;--dim:#9c9387;--faint:#8c847c;--shu:#e0533b;--shu-ink:#ff6a4f;--shu-soft:rgba(224,83,59,.11);--jade:#6cbf93;--jade-soft:rgba(108,191,147,.13);}
+:root[data-theme="light"]{--bg:#f0ebe2;--panel:#fbf8f2;--panel-2:#f1eae0;--line:#e4dbcd;--hair:#eae3d7;--ink:#221d18;--ink-2:#4b4239;--dim:#635a50;--faint:#70675c;--shu:#cf4126;--shu-ink:#bd3a20;--shu-soft:rgba(207,65,38,.08);--jade:#2f9d68;--jade-soft:rgba(47,157,104,.1);}
 /* Tell the browser which scheme is showing, so native controls (the open
    list of a <select>, scrollbars, date pickers) match the page. */
 :root{color-scheme:dark}
@@ -69,8 +70,10 @@ header{display:flex;align-items:center;gap:.85rem;padding:1.7rem 0 1.4rem}
 .empty{background:var(--panel);border:1px solid var(--shu);border-radius:12px;padding:1rem 1.15rem;margin:0 0 1.6rem;display:flex;align-items:center;gap:.8rem;font-size:13px}
 .empty b{color:var(--shu-ink)}
 .empty .btn{margin-left:auto;flex:none}
-th[data-sort]{cursor:pointer;user-select:none}
-th[data-sort]:hover{color:var(--ink-2)}
+th[data-sort]{user-select:none}
+.sortbtn{all:unset;cursor:pointer;color:inherit}
+.sortbtn:hover{color:var(--ink-2)}
+.sortbtn:focus-visible{outline:2px solid var(--shu);outline-offset:2px;border-radius:2px}
 th .ar{color:var(--shu-ink);margin-left:.2rem}
 .rail{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1.5rem 1.3rem;margin:0 0 2.4rem;padding:0 0 .4rem}
 #orail{grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}

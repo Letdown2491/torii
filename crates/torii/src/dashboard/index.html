@@ -11,20 +11,20 @@
 <div class="wrap">
   <header>
     <svg class="mark" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
-    <nav class="toptabs" id="toptabs" hidden>
-      <button class="toptab active" data-top="overview">Overview</button>
-      <button class="toptab" data-top="inbox" id="toptab-inbox">Notifications</button>
-      <button class="toptab" data-top="outbox" id="toptab-outbox">Archive</button>
-      <button class="toptab" data-top="sources" id="toptab-sources">Sources</button>
-      <button class="toptab" data-top="trust" id="toptab-trust" hidden>WoT</button>
+    <nav class="toptabs" id="toptabs" role="tablist" aria-label="Sections" hidden>
+      <button class="toptab active" role="tab" aria-selected="true" data-top="overview">Overview</button>
+      <button class="toptab" role="tab" aria-selected="false" data-top="inbox" id="toptab-inbox">Notifications</button>
+      <button class="toptab" role="tab" aria-selected="false" data-top="outbox" id="toptab-outbox">Archive</button>
+      <button class="toptab" role="tab" aria-selected="false" data-top="sources" id="toptab-sources">Sources</button>
+      <button class="toptab" role="tab" aria-selected="false" data-top="trust" id="toptab-trust" hidden>WoT</button>
     </nav>
     <div class="ident" id="ident" hidden>
       <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
-      <div class="idmenu" id="idmenu" hidden>
+      <div class="idmenu" id="idmenu" role="menu" aria-label="Account" hidden>
         <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span></div>
-        <button class="idopt" id="opt_settings" hidden>Settings</button>
-        <button class="idopt" id="opt_data">Import / Export</button>
-        <button class="idopt" id="opt_logout">Log out</button>
+        <button class="idopt" role="menuitem" id="opt_settings" hidden>Settings</button>
+        <button class="idopt" role="menuitem" id="opt_data">Import / Export</button>
+        <button class="idopt" role="menuitem" id="opt_logout">Log out</button>
       </div>
     </div>
   </header>
@@ -66,7 +66,7 @@
 
   <h3 class="paneh">Source relays <span class="sub" id="relaycount"></span></h3>
   <div class="tblwrap"><table>
-    <thead><tr><th data-sort="url">relay</th><th data-sort="authors" style="text-align:right">authors</th><th data-sort="events" style="text-align:right">events</th><th data-sort="eoseMs" style="text-align:right">EOSE</th><th style="text-align:right">last</th><th style="text-align:right" title="relays that support negentropy (NIP-77) set-reconciliation">negentropy</th></tr></thead>
+    <thead><tr><th data-sort="url" aria-sort="none"><button class="sortbtn" type="button">relay</button></th><th data-sort="authors" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">authors</button></th><th data-sort="events" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">events</button></th><th data-sort="eoseMs" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">EOSE</button></th><th style="text-align:right">last</th><th style="text-align:right" title="relays that support negentropy (NIP-77) set-reconciliation">negentropy</th></tr></thead>
     <tbody id="rows"></tbody>
   </table></div>
 
@@ -94,7 +94,7 @@
         <label class="n46relay">relay <input class="field" id="n46relay" value="wss://relay.nip46.com" autocomplete="off"></label>
       </div>
       <div class="n46pane" id="n46pastepane" hidden>
-        <div class="addrow"><input class="field" id="n46uri" placeholder="bunker://…" autocomplete="off"><button class="btn p" id="n46go">Connect</button></div>
+        <div class="addrow"><input class="field" id="n46uri" aria-label="Remote signer address" placeholder="bunker://…" autocomplete="off"><button class="btn p" id="n46go">Connect</button></div>
       </div>
       <label class="n46remember"><input type="checkbox" id="n46remember"> Remember this browser for 30 days</label>
       <p class="fine">A remote-signer session can ask your signer to sign and decrypt for this dashboard. It ends when you close the tab, unless you tick the box; you can also revoke it in your signer at any time.</p>
@@ -109,9 +109,9 @@
     <div class="block">
       <h3 class="paneh">Notifications <span class="sub">replies, mentions, reactions &amp; zaps torii collected for you</span></h3>
       <div class="evtools">
-        <input class="field evq" id="inbox-q" placeholder="search…" autocomplete="off">
-        <select class="field evsort" id="inbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
-        <select class="field evsort" id="inbox-wot" hidden title="filter notifications to your web of trust (people you follow + their follows)"><option value="wot">trusted only</option><option value="all">show all</option></select>
+        <input class="field evq" id="inbox-q" aria-label="Search notifications" placeholder="search…" autocomplete="off">
+        <select class="field evsort" id="inbox-sort" aria-label="Sort notifications"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
+        <select class="field evsort" id="inbox-wot" aria-label="Web-of-trust filter" hidden title="filter notifications to your web of trust (people you follow + their follows)"><option value="wot">trusted only</option><option value="all">show all</option></select>
       </div>
       <div class="evlist" id="inbox-list"></div>
       <div class="evfoot"><span class="evcount" id="inbox-count"></span><button class="btn" id="inbox-more" hidden>Load more</button></div>
@@ -146,7 +146,7 @@
         <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.2rem 0 .5rem">Never show</h4>
         <div id="trust-block"></div>
         <div class="addbar" style="display:flex;gap:.5rem;margin-top:.8rem">
-          <input class="field" id="trust-add" placeholder="npub or hex" autocomplete="off" style="flex:1">
+          <input class="field" id="trust-add" aria-label="Account to allow or block" placeholder="npub or hex" autocomplete="off" style="flex:1">
           <button class="btn" id="trust-allow-btn">Allow</button>
           <button class="btn" id="trust-block-btn">Block</button>
         </div>
@@ -163,8 +163,8 @@
     <div class="block">
       <h3 class="paneh">Archive <span class="sub">your events, kept until you delete them</span></h3>
       <div class="evtools">
-        <input class="field evq" id="outbox-q" placeholder="search…" autocomplete="off">
-        <select class="field evsort" id="outbox-sort"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
+        <input class="field evq" id="outbox-q" aria-label="Search the archive" placeholder="search…" autocomplete="off">
+        <select class="field evsort" id="outbox-sort" aria-label="Sort the archive"><option value="new">newest</option><option value="old">oldest</option><option value="kind">by kind</option></select>
       </div>
       <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
       <details class="importbar">
@@ -172,7 +172,7 @@
         <p class="cap">Pull your own past events and encrypted DMs into torii, from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
         <div class="importrow">
           <label class="implab">since <input type="date" class="field" id="import-since"></label>
-          <input class="field" id="import-relays" placeholder="extra relays, optional, comma or space separated">
+          <input class="field" id="import-relays" aria-label="Extra relays to import from" placeholder="extra relays, optional, comma or space separated">
           <button class="btn p" id="import-btn">Start import</button>
         </div>
       </details>
@@ -183,12 +183,12 @@
 
   <section class="toppane" id="pane-settings" hidden>
   <div class="setmain">
-    <nav class="settabs" id="settabs">
-      <button class="settab active" data-tab="relays">Relays</button>
-      <button class="settab" data-tab="aggregator">Aggregator</button>
-      <button class="settab" data-tab="retention">Retention</button>
-      <button class="settab" data-tab="network">Network</button>
-      <button class="settab" data-tab="advanced">Advanced</button>
+    <nav class="settabs" id="settabs" role="tablist" aria-label="Settings">
+      <button class="settab active" role="tab" aria-selected="true" data-tab="relays">Relays</button>
+      <button class="settab" role="tab" aria-selected="false" data-tab="aggregator">Aggregator</button>
+      <button class="settab" role="tab" aria-selected="false" data-tab="retention">Retention</button>
+      <button class="settab" role="tab" aria-selected="false" data-tab="network">Network</button>
+      <button class="settab" role="tab" aria-selected="false" data-tab="advanced">Advanced</button>
     </nav>
     <div class="setpanes">
       <section class="setpane" data-pane="relays">
@@ -196,20 +196,20 @@
         <p class="cap"><b>Outbox</b> (write), where torii publishes your notes and where your followers read you. <b>Inbox</b> (read), where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
         <div class="relayhead"><span class="rurl">relay</span><span class="rcol">outbox</span><span class="rcol">inbox</span><span class="rsp"></span></div>
         <div id="relaylist"></div>
-        <div class="addrow"><input class="field" id="addrelay" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
+        <div class="addrow"><input class="field" id="addrelay" aria-label="Relay to add" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
 
         <h3 class="paneh" style="margin-top:2rem">DM relays <span class="sub">NIP-17 · kind:10050</span></h3>
         <p class="cap">Where you receive encrypted DMs (NIP-17). torii collects them from here and delivers your outgoing DMs to each recipient's list. Separate from your read/write relays above.</p>
         <div id="dmrelaylist"></div>
-        <div class="addrow"><input class="field" id="adddmrelay" placeholder="wss://relay.example.com"><button class="btn" id="adddmrelaybtn">Add</button></div>
+        <div class="addrow"><input class="field" id="adddmrelay" aria-label="DM relay to add" placeholder="wss://relay.example.com"><button class="btn" id="adddmrelaybtn">Add</button></div>
         <div class="panefoot"><span class="savenote" id="dmrelaynote"></span><button class="btn p" id="dmrelaysave">Sign &amp; publish</button></div>
       </section>
       <section class="setpane" data-pane="aggregator" hidden>
         <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
         <div class="sect"><div class="st">members <span class="hint">npubs allowed to read (NIP-42)</span></div>
           <div id="members"></div>
-          <div class="addrow"><input class="field" id="addnpub" placeholder="npub1… or hex"><button class="btn" id="addbtn">Add</button></div>
+          <div class="addrow"><input class="field" id="addnpub" aria-label="Member to add" placeholder="npub1… or hex"><button class="btn" id="addbtn">Add</button></div>
         </div>
         <div class="sect"><div class="st">ingest kinds <span class="hint">what to aggregate</span></div><div class="kk" id="kindtoggles"></div></div>
         <div class="sect"><div class="st">tor</div>
@@ -226,16 +226,16 @@
         <p class="cap">Your own events are never pruned. Everything else ages out on the windows below (replaceable and addressable kinds are one-per-coordinate and always kept; events on your lists and comments on your own articles are also kept). Tick <b>keep forever</b> to pin a whole tier. Windows, the cap and the GC interval apply live.</p>
         <div class="sect"><div class="st">windows <span class="hint">days before pruning</span></div>
           <div class="row2">
-            <div><span class="lab">notes / reposts / comments (days)</span><input class="field" type="number" min="1" id="r_notes" title="days to keep notes, reposts, and comments before pruning"><label class="kf"><input type="checkbox" id="r_notes_f"> keep forever</label></div>
-            <div><span class="lab">media (days)</span><input class="field" type="number" min="1" id="r_media" title="days to keep pictures and videos"><label class="kf"><input type="checkbox" id="r_media_f"> keep forever</label></div>
-            <div><span class="lab">long-form (days)</span><input class="field" type="number" min="1" id="r_long" title="days to keep highlights, articles, wiki, code, classifieds"><label class="kf"><input type="checkbox" id="r_long_f"> keep forever</label></div>
-            <div><span class="lab">other kinds (days)</span><input class="field" type="number" min="1" id="r_default" title="window for regular kinds not in a tier above"></div>
+            <div><label class="lab" for="r_notes">notes / reposts / comments (days)</label><input class="field" type="number" min="1" id="r_notes" title="days to keep notes, reposts, and comments before pruning"><label class="kf"><input type="checkbox" id="r_notes_f"> keep forever</label></div>
+            <div><label class="lab" for="r_media">media (days)</label><input class="field" type="number" min="1" id="r_media" title="days to keep pictures and videos"><label class="kf"><input type="checkbox" id="r_media_f"> keep forever</label></div>
+            <div><label class="lab" for="r_long">long-form (days)</label><input class="field" type="number" min="1" id="r_long" title="days to keep highlights, articles, wiki, code, classifieds"><label class="kf"><input type="checkbox" id="r_long_f"> keep forever</label></div>
+            <div><label class="lab" for="r_default">other kinds (days)</label><input class="field" type="number" min="1" id="r_default" title="window for regular kinds not in a tier above"></div>
           </div>
         </div>
         <div class="sect"><div class="st">limits</div>
           <div class="row2">
-            <div><span class="lab">global cap (GB)</span><input class="field" type="number" min="0" id="r_gb" title="best-effort disk high-water cap; your own events are never pruned"></div>
-            <div><span class="lab">GC interval (min)</span><input class="field" type="number" min="1" id="r_gc" title="how often the prune job runs"></div>
+            <div><label class="lab" for="r_gb">global cap (GB)</label><input class="field" type="number" min="0" id="r_gb" title="best-effort disk high-water cap; your own events are never pruned"></div>
+            <div><label class="lab" for="r_gc">GC interval (min)</label><input class="field" type="number" min="1" id="r_gc" title="how often the prune job runs"></div>
           </div>
         </div>
         <div class="panefoot"><span class="savenote" id="retnote"></span><button class="btn p" id="retsave">Save &amp; apply</button></div>
@@ -248,7 +248,7 @@
             <label class="netmode"><input type="radio" name="bind" value="0.0.0.0"> <b>LAN</b><span>any device on your network (ws://&lt;this-ip&gt;:3334)</span></label>
             <label class="netmode"><input type="radio" name="bind" value="custom"> <b>Specific IP</b><span>e.g. a Tailscale address</span></label>
           </div>
-          <input class="field" id="bind_custom" placeholder="100.x.y.z" hidden style="margin-top:.5rem">
+          <input class="field" id="bind_custom" aria-label="Custom bind address" placeholder="100.x.y.z" hidden style="margin-top:.5rem">
           <p class="hint" id="netnote" style="line-height:1.5;margin-top:.5rem"></p>
           <button class="btn" id="netsave">Apply</button>
         </div>
@@ -268,12 +268,12 @@
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_thread" role="switch" tabindex="0" aria-checked="false" title="backfill the full reply subtree of conversations you're in, so a torii-only client renders whole threads"></span> thread completion</div>
         <div class="toggle-line" style="margin:0 0 1rem"><span class="tgl" id="adv_comments" role="switch" tabindex="0" aria-checked="false" title="backfill and keep comments on your own articles and other addressable content"></span> comment backfill</div>
         <div class="row2">
-          <div><span class="lab">refresh (min)</span><input class="field" id="adv_refresh" title="how often the follow graph is re-resolved"></div>
-          <div><span class="lab">initial lookback (h)</span><input class="field" id="adv_lookback" title="first-paint live window"></div>
-          <div><span class="lab">backfill page size</span><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
-          <div><span class="lab">backfill max pages</span><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
-          <div><span class="lab">reconcile (h)</span><input class="field" id="adv_reconcile" title="how often negentropy reconciles with each relay"></div>
-          <div><span class="lab">authors / request</span><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
+          <div><label class="lab" for="adv_refresh">refresh (min)</label><input class="field" id="adv_refresh" title="how often the follow graph is re-resolved"></div>
+          <div><label class="lab" for="adv_lookback">initial lookback (h)</label><input class="field" id="adv_lookback" title="first-paint live window"></div>
+          <div><label class="lab" for="adv_pagesize">backfill page size</label><input class="field" id="adv_pagesize" title="events per historical page, per relay"></div>
+          <div><label class="lab" for="adv_maxpages">backfill max pages</label><input class="field" id="adv_maxpages" title="how far back backfill walks, per relay"></div>
+          <div><label class="lab" for="adv_reconcile">reconcile (h)</label><input class="field" id="adv_reconcile" title="how often negentropy reconciles with each relay"></div>
+          <div><label class="lab" for="adv_authors">authors / request</label><input class="field" id="adv_authors" title="max authors batched per relay query"></div>
         </div>
         <div class="panefoot"><span class="savenote" id="savenote2"></span><button class="btn p" id="advsave">Save &amp; apply</button></div>
       </section>
@@ -300,7 +300,7 @@
       <div class="sect">
         <p class="cap" style="margin-top:0">Load a JSONL of signed events. Each is verified (id + signature); invalid or duplicate events are skipped. Up to 100k events per file.</p>
         <div class="addbar" style="display:flex;gap:.5rem;align-items:center">
-          <input type="file" id="imp_file" accept=".jsonl,.json,.ndjson,application/x-ndjson,application/json" class="field" style="flex:1">
+          <input type="file" id="imp_file" aria-label="Events file to import" accept=".jsonl,.json,.ndjson,application/x-ndjson,application/json" class="field" style="flex:1">
           <button class="btn" id="imp_btn">Import file</button>
         </div>
         <span class="evcount" id="imp_note"></span>
@@ -311,7 +311,7 @@
         <p class="cap" style="margin-top:0">Pull your own past events and encrypted DMs from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Also available on the Archive tab. Leave the date blank to reach as far back as the relays hold.</p>
         <div class="importrow">
           <label class="implab">since <input type="date" class="field" id="d-import-since"></label>
-          <input class="field" id="d-import-relays" placeholder="extra relays, optional, comma or space separated">
+          <input class="field" id="d-import-relays" aria-label="Extra relays to import from" placeholder="extra relays, optional, comma or space separated">
           <button class="btn p" id="d-import-btn">Start import</button>
         </div>
         <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
