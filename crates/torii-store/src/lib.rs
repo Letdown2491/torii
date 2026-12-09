@@ -205,9 +205,40 @@ struct Inner {
     tags: Database<Bytes, Bytes>,
 }
 
+/// Create a store's folder. On btrfs, also turn off copy-on-write for the
+/// files that will be made in it: LMDB rewrites its pages in place and syncs
+/// after every commit, and copy-on-write made each sync take 100 ms or more,
+/// and now and then seconds. Files already in the folder keep copy-on-write,
+/// so an older store moves over at its next compaction (the copy goes in a
+/// new folder). On other filesystems the flag doesn't exist and nothing
+/// changes.
+fn create_store_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        /// `FS_NOCOW_FL` from linux/fs.h.
+        const NOCOW: libc::c_int = 0x0080_0000;
+        let f = std::fs::File::open(dir)?;
+        let mut flags: libc::c_int = 0;
+        // SAFETY: both ioctls read or write one int through a valid pointer,
+        // on a descriptor this function owns. Failure (another filesystem,
+        // or no permission) leaves the folder as it was.
+        unsafe {
+            if libc::ioctl(f.as_raw_fd(), libc::FS_IOC_GETFLAGS, &raw mut flags) == 0
+                && flags & NOCOW == 0
+            {
+                flags |= NOCOW;
+                libc::ioctl(f.as_raw_fd(), libc::FS_IOC_SETFLAGS, &raw const flags);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Inner {
     fn open(dir: &Path, map_size: usize) -> Result<Inner> {
-        std::fs::create_dir_all(dir)?;
+        create_store_dir(dir)?;
         // SAFETY: torii opens each store directory once per process, and
         // NO_READ_AHEAD only changes how the OS pages the map in.
         let env = unsafe {
@@ -831,7 +862,7 @@ impl Inner {
     /// hold a store already). Readers and writers carry on meanwhile; the copy
     /// is a consistent snapshot.
     fn copy_compact_to(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)?;
+        create_store_dir(dir)?;
         let file = self
             .env
             .copy_to_file(dir.join("data.mdb"), CompactionOption::Enabled)?;
@@ -883,10 +914,17 @@ struct Queue {
     leading: bool,
 }
 
-/// A [`Store::save`] waiting its turn: the event, and where its answer goes.
+/// A save waiting its turn: the event, and where its answer goes.
 struct Pending {
     ev: Event,
-    slot: Arc<Slot>,
+    waiter: Waiter,
+}
+
+/// Who wants a save's answer: a thread waiting for it ([`Store::save`]), or
+/// a callback that takes it without holding a thread ([`Store::save_then`]).
+enum Waiter {
+    Parked(Arc<Slot>),
+    Then(Box<dyn FnOnce(Result<Saved>) + Send>),
 }
 
 /// What a waiting save is told: its result, or to commit the next batch.
@@ -987,66 +1025,109 @@ impl Store {
     ///
     /// Saves from many threads share commits (group commit). Each queues its
     /// event; one at a time leads, saving everything queued in one
-    /// transaction (one disk sync), handing out the results, then passing the
-    /// lead to the oldest save that queued meanwhile. A lone save commits at
-    /// once, as before. If the shared transaction fails, each event is saved
-    /// again on its own, so one bad event (or a full map) only fails its own
-    /// caller.
+    /// transaction (one disk sync) and handing out the results, until the
+    /// queue is empty. A lone save commits at once. If the shared transaction
+    /// fails, each event is saved again on its own, so one bad event (or a
+    /// full map) only fails its own caller.
     pub fn save(&self, ev: &Event) -> Result<Saved> {
         let slot = Arc::new(Slot::default());
-        let lead = {
-            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            q.pending.push(Pending {
-                ev: ev.clone(),
-                slot: slot.clone(),
-            });
-            !std::mem::replace(&mut q.leading, true)
-        };
-        if !lead {
+        if !self.enqueue(ev, Waiter::Parked(slot.clone())) {
             match slot.wait() {
                 Turn::Done(r) => return r,
                 Turn::Lead => {}
             }
         }
-        // Leading: commit everything queued, this save included.
-        let batch = std::mem::take(
-            &mut self
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pending,
-        );
-        let results: Vec<Result<Saved>> = {
-            let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
-            let evs: Vec<&Event> = batch.iter().map(|p| &p.ev).collect();
-            let results: Vec<Result<Saved>> = match self.with(|i| i.save_many(&evs)) {
-                Ok(saved) => saved.into_iter().map(Ok).collect(),
-                Err(_) => evs.iter().map(|ev| self.with(|i| i.save(ev))).collect(),
-            };
-            self.note_saved(
-                evs.iter()
-                    .zip(&results)
-                    .map(|(ev, r)| (*ev, matches!(r, Ok(Saved::Stored { .. })))),
-            );
-            results
-        };
+        self.lead(Some(&slot))
+            .expect("this save was in the batch it committed")
+    }
+
+    /// [`Self::save`] without waiting: `done` gets the answer once the event's
+    /// commit is on disk, on the thread that committed it, so it should only
+    /// hand the answer on. True if nobody is committing: the caller must then
+    /// call [`Self::commit_queued`], on a thread that may block.
+    ///
+    /// A waiting save costs a thread in [`Self::save`]; here it costs nothing,
+    /// so a relay with hundreds of saves in flight doesn't run hundreds of
+    /// threads.
+    pub fn save_then(&self, ev: &Event, done: impl FnOnce(Result<Saved>) + Send + 'static) -> bool {
+        self.enqueue(ev, Waiter::Then(Box::new(done)))
+    }
+
+    /// Commit what is queued, until the queue is empty. Only after
+    /// [`Self::save_then`] returned true.
+    pub fn commit_queued(&self) {
+        self.lead(None);
+    }
+
+    /// Queue a save. True if the caller is to lead.
+    fn enqueue(&self, ev: &Event, waiter: Waiter) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        q.pending.push(Pending {
+            ev: ev.clone(),
+            waiter,
+        });
+        !std::mem::replace(&mut q.leading, true)
+    }
+
+    /// Commit batches while saves are queued. A thread that leads for its own
+    /// [`Self::save`] (`own`) returns once it has its answer and another
+    /// parked save can take the lead; otherwise it carries on, as nobody else
+    /// would commit what callbacks queued.
+    fn lead(&self, own: Option<&Arc<Slot>>) -> Option<Result<Saved>> {
         let mut mine = None;
-        for (p, r) in batch.into_iter().zip(results) {
-            if Arc::ptr_eq(&p.slot, &slot) {
-                mine = Some(r);
-            } else {
-                p.slot.set(Turn::Done(r));
+        loop {
+            let batch = std::mem::take(
+                &mut self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pending,
+            );
+            let results: Vec<Result<Saved>> = {
+                let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+                let evs: Vec<&Event> = batch.iter().map(|p| &p.ev).collect();
+                let results: Vec<Result<Saved>> = match self.with(|i| i.save_many(&evs)) {
+                    Ok(saved) => saved.into_iter().map(Ok).collect(),
+                    Err(_) => evs.iter().map(|ev| self.with(|i| i.save(ev))).collect(),
+                };
+                self.note_saved(
+                    evs.iter()
+                        .zip(&results)
+                        .map(|(ev, r)| (*ev, matches!(r, Ok(Saved::Stored { .. })))),
+                );
+                results
+            };
+            for (p, r) in batch.into_iter().zip(results) {
+                match p.waiter {
+                    Waiter::Parked(slot) if own.is_some_and(|o| Arc::ptr_eq(o, &slot)) => {
+                        mine = Some(r)
+                    }
+                    Waiter::Parked(slot) => slot.set(Turn::Done(r)),
+                    // A panicking callback must not take the leader with
+                    // it: the queue would stay led by nobody.
+                    Waiter::Then(done) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(r)));
+                    }
+                }
             }
-        }
-        // Hand the lead to the oldest save that queued meanwhile, if any.
-        {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            match q.pending.first() {
-                Some(next) => next.slot.set(Turn::Lead),
-                None => q.leading = false,
+            if q.pending.is_empty() {
+                q.leading = false;
+                return mine;
+            }
+            // A caller leading for its own save goes back to it as soon as
+            // a parked save can lead in its place.
+            if mine.is_some() {
+                let parked = q.pending.iter().find_map(|p| match &p.waiter {
+                    Waiter::Parked(slot) => Some(slot.clone()),
+                    Waiter::Then(_) => None,
+                });
+                if let Some(next) = parked {
+                    next.set(Turn::Lead);
+                    return mine;
+                }
             }
         }
-        mine.expect("this save was in the batch it committed")
     }
 
     /// Save many events in one transaction (one disk sync).
