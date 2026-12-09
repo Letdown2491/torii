@@ -314,6 +314,8 @@ async fn publish(mut tx: Sink, mut rx: Stream, events: Vec<String>, window: usiz
             while seen < n {
                 let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(30), next_json(&mut rx)).await else {
                     eprintln!("publish: stalled after {seen}/{n} acks");
+                    // Wake the sender, which may be waiting for a permit.
+                    sem.close();
                     break;
                 };
                 if m[0] != "OK" {
@@ -335,10 +337,17 @@ async fn publish(mut tx: Sink, mut rx: Stream, events: Vec<String>, window: usiz
         })
     };
     for e in events {
-        sem.acquire().await.unwrap().forget();
+        // Closed when the reader gave up on the relay.
+        let Ok(permit) = sem.acquire().await else {
+            break;
+        };
+        permit.forget();
         let id = e[7..71].to_owned(); // {"id":"<64 hex>"...
         sent.lock().await.insert(id, Instant::now());
-        tx.send(Message::text(format!(r#"["EVENT",{e}]"#))).await.unwrap();
+        if let Err(err) = tx.send(Message::text(format!(r#"["EVENT",{e}]"#))).await {
+            eprintln!("publish: connection lost: {err}");
+            break;
+        }
     }
     reader.await.unwrap()
 }
