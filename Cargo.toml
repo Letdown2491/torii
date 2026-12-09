@@ -23,3 +23,10 @@ nostr = { version = "0.45", default-features = false, features = ["std", "os-rng
 sha2 = "0.10"
 rand = "0.10"
 tempfile = "3"
+
+# One codegen unit and whole-program LTO: a slower release build for a
+# faster, smaller binary. panic stays "unwind": a panicking task is caught
+# and logged, not the end of the relay.
+[profile.release]
+lto = "fat"
+codegen-units = 1

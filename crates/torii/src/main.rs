@@ -401,13 +401,22 @@ async fn upgrade_from_0_38(
         .await
     });
     let data_dir = cfg.data_dir.clone();
+    let (path, map) = (cfg.data_dir.join("store"), cfg.map_size_gb << 30);
     let store = tokio::task::spawn_blocking(move || {
         if let Err(e) = upgrade::run(&store, &data_dir) {
             eprintln!("upgrade: {e}");
         }
-        store
+        // LMDB keeps the pages of the move's large transactions for reuse,
+        // tens of MB the relay never needs again: reopening lets them go.
+        store.close();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: malloc_trim only hands free heap memory back to the system.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        torii_store::Store::open(&path, map)
     })
-    .await?;
+    .await??;
     let _ = stop.send(());
     server.await??;
     Ok(store)
