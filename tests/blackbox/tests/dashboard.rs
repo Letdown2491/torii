@@ -100,9 +100,9 @@ async fn sign_in_maps_keys_to_roles() {
     assert!(s.get("pubkey").is_none(), "an anonymous session has a pubkey: {s}");
 }
 
-/// Ports aren't compared: an SSH tunnel or a Docker port mapping puts the
-/// dashboard on a port torii doesn't listen on, and the attack is another
-/// host, not another port of this one.
+/// Ports aren't compared for torii's private addresses, loopback here: an SSH
+/// tunnel or a Docker port mapping puts the dashboard on a port torii doesn't
+/// listen on.
 #[tokio::test]
 async fn sign_in_refuses_bad_events() {
     let owner = Keys::generate();
@@ -306,6 +306,7 @@ async fn a_sign_in_signed_for_another_site_is_refused_whatever_the_host_header()
     let r = reqwest::Client::new()
         .post(format!("{}/api/login", t.http_url()))
         .header("Host", "evil.example")
+        .header("Content-Type", "application/json")
         .body(body)
         .send()
         .await
@@ -437,4 +438,75 @@ async fn quick_toggles_change_their_setting_live() {
 
     let r = o.post("/api/quick", &json!({"key": "members", "on": true})).await;
     assert_eq!(r.status, 400, "an unknown toggle was accepted");
+}
+
+/// A form on another page can only send form data or plain text, so every
+/// write must be JSON; and each route takes only its own methods, so a GET
+/// (a link, an image) never signs anyone out or changes anything.
+#[tokio::test]
+async fn writes_must_be_json_and_routes_keep_to_their_methods() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner])).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    for ct in ["application/x-www-form-urlencoded", "text/plain", "multipart/form-data; boundary=x"] {
+        let r = o.post_typed("/api/control?action=prune", ct, String::new()).await;
+        assert_eq!(r.status, 415, "a {ct} write got {}: {}", r.status, r.text);
+        let r = o.post_typed("/api/quick", ct, r#"{"key":"pause","on":true}"#.into()).await;
+        assert_eq!(r.status, 415, "a {ct} toggle got {}", r.status);
+    }
+    assert_eq!(o.get("/api/stats").await.json()["paused"].as_bool(), Some(false), "a form-encoded write applied");
+    assert_eq!(o.get("/api/logout").await.status, 405, "GET /api/logout was served");
+    assert_eq!(o.get("/api/session").await.json()["role"], "owner", "a GET signed the owner out");
+    assert_eq!(o.get("/api/quick").await.status, 405);
+    assert_eq!(o.post("/api/stats", &json!({})).await.status, 405);
+    assert_eq!(o.post("/api/logout", &json!({})).await.status, 204);
+    assert_eq!(o.get("/api/session").await.json()["role"], "none", "POST /api/logout didn't sign out");
+}
+
+/// Over https the session cookie is Secure and `__Host-`, so no other host on
+/// the site can plant or overwrite it; a page at service_url on another port
+/// is another origin.
+#[tokio::test]
+async fn the_https_session_cookie_is_host_only() {
+    let owner = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&owner]).setting(r#"service_url = "wss://relay.test""#)).await;
+    let mut d = Dash::new(&t);
+    d.origin = Some("https://relay.test".into());
+    let body = d.login_event_with(&owner, 27235, "https://relay.test/api/login", "POST", now());
+    let r = d.post_login(body).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cookie = r.header("set-cookie");
+    assert!(cookie.starts_with("__Host-torii_session="), "{cookie}");
+    assert!(cookie.contains("Secure") && cookie.contains("Path=/") && !cookie.contains("Domain"), "{cookie}");
+    assert_eq!(d.get("/api/session").await.json()["role"], "owner");
+
+    d.origin = Some("https://relay.test:8443".into());
+    let r = d.post("/api/control?action=prune", &json!({})).await;
+    assert_eq!(r.status, 403, "a page on another port of the public host got {}", r.status);
+}
+
+/// Under Docker the Network Access panel writes TORII_BIND into the host's
+/// `.env`, bind-mounted as a single file into a directory torii can't write:
+/// it can't be renamed over, so torii writes it in place, keeping the rest.
+#[tokio::test]
+async fn the_bind_is_saved_into_a_mounted_env_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let owner = Keys::generate();
+    let etc = tempfile::tempdir().unwrap();
+    let env = etc.path().join("host.env");
+    std::fs::write(&env, "# the host's settings\nTORII_BIND=127.0.0.1\nTORII_PORT=3334\n").unwrap();
+    std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut cfg = ToriiConfig::members(&[&owner]);
+    cfg.env = vec![("TORII_ENV_FILE".into(), env.to_string_lossy().into_owned()), ("TORII_BIND".into(), "127.0.0.1".into())];
+    let t = Torii::start(cfg).await;
+    let o = Dash::signed_in(&t, &owner).await;
+    let n = o.get("/api/network").await.json();
+    assert_eq!((n["mode"].as_str(), n["canApply"].as_bool()), (Some("localhost"), Some(true)), "{n}");
+
+    let r = o.post("/api/network", &json!({"bind": "0.0.0.0"})).await;
+    std::fs::set_permissions(etc.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.text.contains("docker compose up -d"), "{}", r.text);
+    let after = std::fs::read_to_string(&env).unwrap();
+    assert_eq!(after, "# the host's settings\nTORII_BIND=0.0.0.0\nTORII_PORT=3334\n");
 }

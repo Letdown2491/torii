@@ -148,6 +148,21 @@ pub struct Tor {
     /// The hidden service's hostname file, to show the .onion address.
     #[serde(default)]
     pub onion_file: String,
+    /// Where the hidden service connects with a PROXY header for each
+    /// circuit (`HiddenServiceExportCircuitID haproxy`), so each onion
+    /// visitor is counted on its own. `TORII_ONION_LISTEN` overrides it.
+    #[serde(default)]
+    pub onion_listen: String,
+}
+
+impl Tor {
+    /// The onion listener's address, if there is one.
+    pub fn onion_listen(&self) -> Option<String> {
+        std::env::var("TORII_ONION_LISTEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(self.onion_listen.clone()).filter(|s| !s.trim().is_empty()))
+    }
 }
 
 impl Default for Tor {
@@ -156,6 +171,7 @@ impl Default for Tor {
             enabled: false,
             socks5: default_socks5(),
             onion_file: String::new(),
+            onion_listen: String::new(),
         }
     }
 }
@@ -408,12 +424,12 @@ impl Config {
         }
     }
 
-    /// A note when `global_max_gb` is past the map, so the map decides.
+    /// A note when `global_max_gb` reaches the map, so the map decides.
     pub fn cap_warning(&self) -> Option<String> {
         let cap = self.retention.global_max_gb;
-        (cap as u128 > self.map_size_gb as u128).then(|| {
+        (cap > 0 && cap as u128 >= self.map_size_gb as u128).then(|| {
             format!(
-                "NOTE: [retention] global_max_gb ({cap}) is larger than map_size_gb ({}), so the store would fill before the cap; torii prunes at 90% of the map instead. Raise map_size_gb to use the whole cap.",
+                "[retention] global_max_gb ({cap}) isn't smaller than map_size_gb ({}), so the store would fill before the cap; torii prunes at 90% of the map instead. Raise map_size_gb above the cap to use all of it.",
                 self.map_size_gb
             )
         })

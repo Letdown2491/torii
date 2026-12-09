@@ -20,7 +20,12 @@ use super::{Dash, json_ok, text_error};
 use crate::config::Config;
 use crate::util::Locked as _;
 
+/// The session cookie's name over plain http (localhost, an onion address,
+/// a LAN), where a browser won't keep a Secure cookie.
 pub const SESSION_COOKIE: &str = "torii_session";
+/// Its name over https: Secure, and with the `__Host-` prefix, so no other
+/// host on the same site can set or overwrite it.
+pub const SECURE_SESSION_COOKIE: &str = "__Host-torii_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const LOGIN_BODY_MAX: usize = 64 << 10;
 
@@ -94,7 +99,7 @@ pub fn session_token(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|v| v.split(';'))
         .find_map(|c| {
             let (k, v) = c.trim().split_once('=')?;
-            (k == SESSION_COOKIE).then_some(v)
+            (k == SECURE_SESSION_COOKIE || k == SESSION_COOKIE).then_some(v)
         })
 }
 
@@ -166,14 +171,24 @@ pub async fn login(
         );
     }
     let tok = d.sessions.create(pk);
-    // Secure only behind TLS: a Secure cookie is dropped over plain http on
-    // localhost or the onion.
-    let secure = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
-    let cookie = format!(
-        "{SESSION_COOKIE}={tok}; Path=/; Max-Age={}; HttpOnly;{} SameSite=Strict",
-        SESSION_TTL.as_secs(),
-        if secure { " Secure;" } else { "" }
-    );
+    // Secure only for a page served over https (the Origin a browser sends
+    // says which): over plain http, on localhost or the onion, a browser
+    // drops a Secure cookie.
+    let secure = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.to_ascii_lowercase().starts_with("https://"));
+    let cookie = if secure {
+        format!(
+            "{SECURE_SESSION_COOKIE}={tok}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Strict",
+            SESSION_TTL.as_secs()
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE}={tok}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict",
+            SESSION_TTL.as_secs()
+        )
+    };
     let mut resp = json_ok(json!({
         "role": role.name(),
         "pubkey": pk.to_hex(),
@@ -188,12 +203,13 @@ pub async fn logout(State(d): State<std::sync::Arc<Dash>>, headers: HeaderMap) -
     if let Some(tok) = session_token(&headers) {
         d.sessions.drop_session(tok);
     }
-    (
-        StatusCode::NO_CONTENT,
-        [(
-            header::SET_COOKIE,
-            format!("{SESSION_COOKIE}=; Path=/; Max-Age=0"),
-        )],
-    )
-        .into_response()
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    for clear in [
+        format!("{SESSION_COOKIE}=; Path=/; Max-Age=0"),
+        format!("{SECURE_SESSION_COOKIE}=; Path=/; Max-Age=0; Secure"),
+    ] {
+        resp.headers_mut()
+            .append(header::SET_COOKIE, clear.parse().unwrap());
+    }
+    resp
 }

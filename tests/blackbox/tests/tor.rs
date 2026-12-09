@@ -101,3 +101,68 @@ async fn members_sharing_an_inbox_relay_arent_linked() {
     users.dedup();
     assert!(users.len() >= 2, "both members' subscriptions shared one circuit: {users:?}");
 }
+
+/// Switching Tor off applies live: relays torii couldn't reach through the
+/// proxy (loopback ones are refused there) are dialled directly at once.
+#[tokio::test]
+async fn turning_tor_off_applies_live() {
+    let (a, f) = (Keys::generate(), Keys::generate());
+    let socks = FakeSocks::start().await;
+    let (disc, f_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&follow_list(&a, &[&f]));
+    disc.seed(&relay_list(&f, &[&f_write.url], &[]));
+    let note = event(&f, 1, "only reachable directly", &[]);
+    f_write.seed(&note);
+    let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc.url]).tor(&socks.addr)).await;
+    let mut ca = t.authed(&a).await;
+    let nid = note.id.to_hex();
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!has_id(&ca.query(json!({"authors": [pk(&f)]})).await, &nid), "a loopback relay was reached under Tor");
+
+    let o = Dash::signed_in(&t, &a).await;
+    let r = o.post("/api/quick", &json!({"key": "tor", "on": false})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(!r.text.contains("restart"), "switching Tor off still asks for a restart: {}", r.text);
+    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "F's note, fetched directly once Tor is off", |got| has_id(got, &nid))
+        .await;
+}
+
+/// Relay lists come from strangers, so torii never dials an address that
+/// isn't on the public internet: private ranges, carrier-grade NAT (every
+/// Tailscale node), and IPv6 forms that carry such an address (NAT64, 6to4).
+/// The fake proxy records every host torii asks for; none of these may be
+/// among them, while the public-looking relay beside them is.
+#[tokio::test]
+async fn relays_on_non_public_addresses_are_never_dialled() {
+    let (a, f) = (Keys::generate(), Keys::generate());
+    let socks = FakeSocks::start().await;
+    let (disc, f_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    let (disc_u, feed_u) = (onion_style(&disc.url, "disc"), onion_style(&f_write.url, "feed"));
+    let private = [
+        "ws://100.64.0.1:7000",
+        "ws://100.127.255.254:7000",
+        "ws://10.0.0.1:7000",
+        "ws://192.168.1.10:7000",
+        "ws://169.254.169.254:7000",
+        "wss://[fd00::1]:7000",
+        "wss://[64:ff9b::a00:1]:7000",
+        "wss://[2002:c0a8:101::1]:7000",
+        "wss://[::ffff:100.64.0.1]:7000",
+    ];
+    let mut lists: Vec<&str> = private.to_vec();
+    lists.push(&feed_u);
+    disc.seed(&follow_list(&a, &[&f]));
+    disc.seed(&relay_list(&f, &lists, &[]));
+    let note = event(&f, 1, "from a public relay", &[]);
+    f_write.seed(&note);
+
+    let t = Torii::start(ToriiConfig::members(&[&a]).discovery(&[&disc_u]).tor(&socks.addr)).await;
+    let mut ca = t.authed(&a).await;
+    let nid = note.id.to_hex();
+    ca.query_until(json!({"authors": [pk(&f)]}), ROUTE, "F's note from the public relay", |got| has_id(got, &nid)).await;
+    let asked = socks.asked();
+    for p in private {
+        let host = p.split("://").nth(1).unwrap().rsplit_once(':').unwrap().0.trim_matches(['[', ']']);
+        assert!(!asked.iter().any(|h| h.contains(host)), "torii asked the proxy for {p}: {asked:?}");
+    }
+}

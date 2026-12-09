@@ -8,7 +8,7 @@
 //! isn't redialed for every event.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,33 @@ const PENALTY_MAX: f64 = 600.0;
 
 static POOL: LazyLock<Pool> = LazyLock::new(Pool::default);
 
+/// The most relay connections open at once. Relay lists and hints come from
+/// strangers, so without a cap they could have torii hold sockets to
+/// thousands of hosts; past it a dial fails, as an unreachable relay's does,
+/// until one closes. The inbound budget leaves these descriptors free.
+pub const MAX_OUTBOUND: usize = 1024;
+/// Relay connections open now.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one open relay connection while it lives.
+struct Open;
+
+impl Open {
+    fn take() -> Option<Self> {
+        if OPEN.fetch_add(1, Ordering::AcqRel) >= MAX_OUTBOUND {
+            OPEN.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Open)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     /// One slot per relay; its lock makes concurrent callers share one dial.
@@ -45,9 +72,9 @@ struct Pool {
 #[derive(Clone)]
 struct Conn {
     tx: mpsc::UnboundedSender<Cmd>,
-    /// Dialled through Tor. A direct connection is never handed out once
-    /// Tor is on.
-    tor: bool,
+    /// The Tor proxy it was dialled through, if any. A connection is only
+    /// handed out while routing is still the same.
+    via: Option<String>,
 }
 
 enum Cmd {
@@ -104,11 +131,11 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
         conns.entry(key.clone()).or_default().clone()
     };
     let mut slot = slot.lock().await;
-    let tor = net::tor_proxy().is_some();
+    let via = net::tor_proxy();
     if let Some(c) = slot.as_ref()
         && !c.tx.is_closed()
     {
-        if c.tor == tor {
+        if c.via == via {
             return Ok(c.clone());
         }
         let _ = c.tx.send(Cmd::Shutdown);
@@ -119,10 +146,21 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
         let left = until.duration_since(Instant::now()).as_secs();
         return Err(format!("in penalty box, {left}s remaining"));
     }
+    let Some(open) = Open::take() else {
+        static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LOGGED.locked();
+        if last.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            *last = Some(Instant::now());
+            eprintln!(
+                "pool: {MAX_OUTBOUND} relay connections open; not dialling more until one closes"
+            );
+        }
+        return Err(format!("{MAX_OUTBOUND} relay connections already open"));
+    };
     match net::connect(url, isolation).await {
         Ok(ws) => {
             POOL.penalty.locked().remove(&host);
-            let c = run_conn(ws, tor);
+            let c = run_conn(ws, via, open);
             *slot = Some(c.clone());
             Ok(c)
         }
@@ -179,15 +217,23 @@ const NEG_NEED_MAX: usize = 50_000;
 /// back to them by subscription id or event id. Ends when the relay hangs up
 /// or nothing has used it for [`IDLE`]; every waiting caller then sees its
 /// channel close.
-/// Close every connection that doesn't go through Tor, now that it is on.
-/// Their subscriptions end, and redial through the proxy.
-pub async fn close_direct() {
+/// Forget which relays failed to answer: after a change of route, how they
+/// failed the old way says nothing about the new.
+pub fn forget_penalties() {
+    POOL.penalty.locked().clear();
+}
+
+/// Close every connection that went the old way, now that Tor routing has
+/// changed: the direct ones once Tor is on, and those through the proxy
+/// once it is off or moved. Their subscriptions end, and redial the new way.
+pub async fn close_rerouted() {
     let slots: Vec<_> = POOL.conns.locked().values().cloned().collect();
     let mut n = 0;
     for slot in slots {
         // Waits for a dial in progress, so it can't slip through.
         let mut g = slot.lock().await;
-        if g.as_ref().is_some_and(|c| !c.tor) {
+        let proxy = net::tor_proxy();
+        if g.as_ref().is_some_and(|c| c.via != proxy) {
             if let Some(c) = g.take() {
                 let _ = c.tx.send(Cmd::Shutdown);
             }
@@ -195,13 +241,19 @@ pub async fn close_direct() {
         }
     }
     if n > 0 {
-        eprintln!("tor: closed {n} direct relay connections; they reconnect through Tor");
+        let how = if net::tor_proxy().is_some() {
+            "through Tor"
+        } else {
+            "directly"
+        };
+        eprintln!("tor: closed {n} relay connections; they reconnect {how}");
     }
 }
 
-fn run_conn(ws: net::Ws, tor: bool) -> Conn {
+fn run_conn(ws: net::Ws, via: Option<String>, open: Open) -> Conn {
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     tokio::spawn(async move {
+        let _open = open;
         let (mut sink, mut stream) = ws.split();
         let mut subs: HashMap<String, mpsc::Sender<Msg>> = HashMap::new();
         let mut oks: HashMap<String, Vec<oneshot::Sender<Result<(), String>>>> = HashMap::new();
@@ -324,7 +376,7 @@ fn run_conn(ws: net::Ws, tor: bool) -> Conn {
         }
         let _ = sink.close().await;
     });
-    Conn { tx, tor }
+    Conn { tx, via }
 }
 
 /// An open REQ or negentropy session. Dropping it closes it.
@@ -691,14 +743,14 @@ mod hygiene_tests {
             "dead".into(),
             Arc::new(tokio::sync::Mutex::new(Some(Conn {
                 tx: dead_tx,
-                tor: false,
+                via: None,
             }))),
         );
         conns.insert(
             "live".into(),
             Arc::new(tokio::sync::Mutex::new(Some(Conn {
                 tx: live_tx,
-                tor: false,
+                via: None,
             }))),
         );
         let busy: Arc<tokio::sync::Mutex<Option<Conn>>> = Arc::default();

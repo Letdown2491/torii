@@ -21,6 +21,11 @@ use crate::{AppState, LiveEvent};
 const AUTH_WINDOW_SECS: u64 = 600;
 /// How many keys one connection may authenticate as (NIP-42 allows several).
 const MAX_AUTHED: usize = 16;
+/// How many AUTH messages one connection may send, signed in or not. Each
+/// may cost a signature check, so a stranger can't spend torii's CPU on an
+/// endless stream of them; with the per-address connection cap, that
+/// bounds what one address can ask for.
+const MAX_AUTH_TRIES: u32 = 2 * MAX_AUTHED as u32;
 /// Keepalive: a ping every 30 s, the connection dropped after 60 s with
 /// nothing from the client (a pong counts), and 10 s to write each reply.
 const PING_EVERY: Duration = Duration::from_secs(30);
@@ -87,6 +92,8 @@ struct Session {
     challenge: String,
     /// Every key this connection authenticated as, in order.
     authed: Vec<PublicKey>,
+    /// AUTH messages so far, up to [`MAX_AUTH_TRIES`].
+    auth_tries: u32,
     subs: HashMap<String, Vec<Filter>>,
     neg: HashMap<String, Negentropy<'static, NegentropyStorageVector>>,
 }
@@ -130,6 +137,7 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
     let mut s = Session {
         challenge: hex::encode(challenge),
         authed: Vec::new(),
+        auth_tries: 0,
         subs: HashMap::new(),
         neg: HashMap::new(),
     };
@@ -382,6 +390,18 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<String> {
 
 /// NIP-42 AUTH: one more key on this connection, up to [`MAX_AUTHED`].
 fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<String> {
+    s.auth_tries = s.auth_tries.saturating_add(1);
+    if s.auth_tries > MAX_AUTH_TRIES {
+        return vec![
+            json!([
+                "OK",
+                ev.id,
+                false,
+                "rate-limited: too many AUTH attempts on this connection"
+            ])
+            .to_string(),
+        ];
+    }
     let ok = check_auth(s, &state.own, ev).and_then(|()| {
         if !s.authed.contains(&ev.pubkey) && s.authed.len() >= MAX_AUTHED {
             return Err(format!(
@@ -539,14 +559,10 @@ enum Handled {
     Publish(Member, Event),
 }
 
-/// An EVENT up to the point of saving it: signature, member gate and NIP-70.
+/// An EVENT up to the point of saving it: member gate, signature and NIP-70.
 fn event(s: &Session, view: &View, ev: &Event) -> Handled {
     let auth_msg = |s: &Session| json!(["AUTH", s.challenge]).to_string();
-    if let Err(e) = ev.verify() {
-        return Handled::Reply(vec![
-            json!(["OK", ev.id, false, format!("invalid: {e}")]).to_string(),
-        ]);
-    }
+    // The member gate first: a stranger's EVENT costs no signature check.
     let ms = match s.members(view) {
         Ok(ms) => ms,
         Err(g) => {
@@ -558,6 +574,11 @@ fn event(s: &Session, view: &View, ev: &Event) -> Handled {
             return Handled::Reply(out);
         }
     };
+    if let Err(e) = ev.verify() {
+        return Handled::Reply(vec![
+            json!(["OK", ev.id, false, format!("invalid: {e}")]).to_string(),
+        ]);
+    }
     // Written as its author when the connection is authenticated as
     // them, otherwise as the first member.
     let m = *ms
@@ -677,7 +698,7 @@ fn neg_open(
 
 /// NIP-42: kind 22242, fresh, signed, our challenge, our URL.
 fn check_auth(s: &Session, own: &crate::own::OwnHosts, ev: &Event) -> Result<(), String> {
-    ev.verify().map_err(|e| format!("invalid: {e}"))?;
+    // Everything cheap first; the signature last.
     if ev.kind != Kind::Authentication {
         return Err("invalid: not an AUTH event".into());
     }
@@ -697,7 +718,7 @@ fn check_auth(s: &Session, own: &crate::own::OwnHosts, ev: &Event) -> Result<(),
             "invalid: this relay doesn't answer to {relay:?} (its operator can add the host to private_hosts)"
         ));
     }
-    Ok(())
+    ev.verify().map_err(|e| format!("invalid: {e}"))
 }
 
 fn getrandom(buf: &mut [u8]) {

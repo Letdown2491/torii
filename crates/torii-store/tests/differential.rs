@@ -572,6 +572,45 @@ fn an_interrupted_swap_is_undone_on_open() {
     assert!(!dir.path().join("store.old").exists() && !dir.path().join("store.compact").exists());
 }
 
+/// A crash after both renames leaves the copy live and the original at
+/// store.old. A copy that opens but is empty, when the original wasn't, is
+/// no copy: the original is put back rather than deleted.
+#[test]
+fn an_empty_copy_never_replaces_a_store_with_events() {
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let ev = EventBuilder::new(Kind::TextNote, "survivor")
+        .finalize(&keys)
+        .unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    store.save(&ev).unwrap();
+    store.close();
+    let empty = dir.path().join("empty");
+    Store::open(&empty, 1 << 24).unwrap().close();
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::rename(&empty, &live).unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(
+        store.get(&ev.id).unwrap().is_some(),
+        "the empty copy was kept"
+    );
+    assert!(!dir.path().join("store.old").exists());
+    store.close();
+
+    // A good copy is kept: here the original itself, copied.
+    let copy = dir.path().join("copy");
+    Store::open(&live, 1 << 24)
+        .unwrap()
+        .copy_compact_to(&copy)
+        .unwrap();
+    std::fs::rename(&live, dir.path().join("store.old")).unwrap();
+    std::fs::rename(&copy, &live).unwrap();
+    let store = Store::open(&live, 1 << 24).unwrap();
+    assert!(store.get(&ev.id).unwrap().is_some());
+    assert!(!dir.path().join("store.old").exists());
+}
+
 #[test]
 fn concurrent_saves_share_commits_and_each_get_their_own_answer() {
     let mut rng = StdRng::seed_from_u64(23);

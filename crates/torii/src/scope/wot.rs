@@ -5,6 +5,27 @@
 use super::*;
 use crate::util::{Locked as _, Shared as _};
 
+/// What a member sets for one account: let its mentions through, hold them
+/// back, or leave it to the filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustMode {
+    Allow,
+    Block,
+    Clear,
+}
+
+/// A member's follows (sorted, at most [`MAX_SUGGEST_SCAN`] of them) and
+/// whom each follows.
+struct Around {
+    follows: Vec<PublicKey>,
+    /// How many the member follows in all.
+    all: usize,
+    /// Each follow with a stored follow list, and the distinct accounts on
+    /// it, the member and the follow itself left out.
+    lists: Vec<(PublicKey, Vec<PublicKey>)>,
+}
+
 impl View {
     /// Load trustoverrides.json (0.38's format).
     /// False if the file doesn't parse.
@@ -69,19 +90,18 @@ impl View {
     }
 
     /// Allow, block or clear `target` for `member`. False, changing nothing,
-    /// when the list is full or the mode is unknown.
-    pub fn set_trust(&self, member: PublicKey, target: PublicKey, mode: &str) -> bool {
+    /// when the list is full.
+    pub fn set_trust(&self, member: PublicKey, target: PublicKey, mode: TrustMode) -> bool {
         let mut all = self.trust.writing();
         let t = all.entry(member).or_default();
         let (add, other) = match mode {
-            "allow" => (&mut t.allow, &mut t.block),
-            "block" => (&mut t.block, &mut t.allow),
-            "clear" => {
+            TrustMode::Allow => (&mut t.allow, &mut t.block),
+            TrustMode::Block => (&mut t.block, &mut t.allow),
+            TrustMode::Clear => {
                 t.allow.remove(&target);
                 t.block.remove(&target);
                 return true;
             }
-            _ => return false,
         };
         if !add.contains(&target) && add.len() >= MAX_TRUST_PER_MEMBER {
             return false;
@@ -147,39 +167,70 @@ impl View {
         Some(out)
     }
 
-    /// "Your circle also follows": accounts followed by at least two of the
-    /// member's follows but not by the member, with how many vouch for each,
-    /// from stored follow lists. None when the member follows nobody.
-    pub fn circle(&self, m: &Member) -> Option<Vec<(PublicKey, usize)>> {
-        let me = m.pubkey();
-        let mut deg1: Vec<PublicKey> = self
+    /// The member's follows and whom each follows, from stored follow lists:
+    /// what the circle and its map are drawn from. None when the member
+    /// follows nobody.
+    fn around(&self, me: PublicKey) -> Option<Around> {
+        let mut follows: Vec<PublicKey> = self
             .follows
             .reading()
             .get(&me)
             .map(|(_, f)| f.iter().copied().filter(|p| *p != me).collect())
             .unwrap_or_default();
-        if deg1.is_empty() {
+        if follows.is_empty() {
             return None;
         }
-        deg1.sort_by_key(|p| p.to_hex());
-        deg1.truncate(MAX_SUGGEST_SCAN);
-        let is_d1: HashSet<PublicKey> = deg1.iter().copied().collect();
-        let f = Filter::new().authors(deg1.clone()).kind(Kind::ContactList);
-        let lists = or_log("query", self.store.query(&f, deg1.len() * 2, |_, _| true));
+        follows.sort_by_key(|p| p.to_hex());
+        let all = follows.len();
+        follows.truncate(MAX_SUGGEST_SCAN);
+        let f = Filter::new()
+            .authors(follows.clone())
+            .kind(Kind::ContactList);
+        let stored = or_log(
+            "query",
+            self.store.query(&f, follows.len() * 2, |_, _| true),
+        );
         let mut seen = HashSet::new();
+        let lists = stored
+            .iter()
+            .filter(|e| seen.insert(e.pubkey))
+            .map(|ev| {
+                let mut theirs = Vec::new();
+                let mut once = HashSet::new();
+                for t in ev.tags.iter().take(MAX_FOLLOW_TAGS) {
+                    let s = t.as_slice();
+                    if s.len() < 2 || s[0] != "p" {
+                        continue;
+                    }
+                    if let Ok(pk) = PublicKey::from_hex(&s[1])
+                        && pk != me
+                        && pk != ev.pubkey
+                        && once.insert(pk)
+                    {
+                        theirs.push(pk);
+                    }
+                }
+                (ev.pubkey, theirs)
+            })
+            .collect();
+        Some(Around {
+            follows,
+            all,
+            lists,
+        })
+    }
+
+    /// "Your circle also follows": accounts followed by at least two of the
+    /// member's follows but not by the member, with how many vouch for each,
+    /// from stored follow lists. None when the member follows nobody.
+    pub fn circle(&self, m: &Member) -> Option<Vec<(PublicKey, usize)>> {
+        let me = m.pubkey();
+        let around = self.around(me)?;
+        let is_d1: HashSet<PublicKey> = around.follows.iter().copied().collect();
         let mut vouch: HashMap<PublicKey, usize> = HashMap::new();
-        for ev in lists.iter().filter(|e| seen.insert(e.pubkey)) {
-            for t in ev.tags.iter().take(MAX_FOLLOW_TAGS) {
-                let s = t.as_slice();
-                if s.len() < 2 || s[0] != "p" {
-                    continue;
-                }
-                if let Ok(pk) = PublicKey::from_hex(&s[1])
-                    && pk != me
-                    && !is_d1.contains(&pk)
-                {
-                    *vouch.entry(pk).or_default() += 1;
-                }
+        for (_, theirs) in &around.lists {
+            for pk in theirs.iter().filter(|pk| !is_d1.contains(pk)) {
+                *vouch.entry(*pk).or_default() += 1;
             }
         }
         let mut out: Vec<(PublicKey, usize)> = vouch
@@ -197,38 +248,17 @@ impl View {
     /// lists those follows. None when the member follows nobody.
     pub fn graph(&self, m: &Member) -> Option<CircleGraph> {
         let me = m.pubkey();
-        let mut deg1: Vec<PublicKey> = self
-            .follows
-            .reading()
-            .get(&me)
-            .map(|(_, f)| f.iter().copied().filter(|p| *p != me).collect())
-            .unwrap_or_default();
-        if deg1.is_empty() {
-            return None;
-        }
-        deg1.sort_by_key(|p| p.to_hex());
-        let follows = deg1.len();
-        deg1.truncate(MAX_SUGGEST_SCAN);
+        let Around {
+            follows: deg1,
+            all: follows,
+            lists,
+        } = self.around(me)?;
         let is_d1: HashSet<PublicKey> = deg1.iter().copied().collect();
-        let f = Filter::new().authors(deg1.clone()).kind(Kind::ContactList);
-        let lists = or_log("query", self.store.query(&f, deg1.len() * 2, |_, _| true));
         // Who among the member's follows follows each account.
         let mut via: HashMap<PublicKey, Vec<PublicKey>> = HashMap::new();
-        let mut seen = HashSet::new();
-        for ev in lists.iter().filter(|e| seen.insert(e.pubkey)) {
-            let mut mine = HashSet::new();
-            for t in ev.tags.iter().take(MAX_FOLLOW_TAGS) {
-                let s = t.as_slice();
-                if s.len() < 2 || s[0] != "p" {
-                    continue;
-                }
-                if let Ok(pk) = PublicKey::from_hex(&s[1])
-                    && pk != me
-                    && pk != ev.pubkey
-                    && mine.insert(pk)
-                {
-                    via.entry(pk).or_default().push(ev.pubkey);
-                }
+        for (author, theirs) in lists {
+            for pk in theirs {
+                via.entry(pk).or_default().push(author);
             }
         }
         let score = |pk: &PublicKey| via.get(pk).map_or(0, Vec::len);

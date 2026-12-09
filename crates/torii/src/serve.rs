@@ -15,14 +15,20 @@
 //! - The whole server holds at most a share of the descriptor limit; past
 //!   it, the oldest connection that isn't a member's goes.
 //!
-//! Loopback and trusted proxies have no per-address cap here (they stand for
-//! many clients); behind a proxy the websocket limiter counts the forwarded
-//! address instead.
+//! Loopback and trusted proxies have no per-address cap of their own (they
+//! stand for many clients). A websocket that comes through a trusted proxy is
+//! counted under the address the proxy forwards, once its request says which.
+//!
+//! Onion visitors all arrive from the Tor sidecar. On the onion listener
+//! (`[tor] onion_listen`), Tor's `HiddenServiceExportCircuitID haproxy`
+//! starts each connection with a PROXY protocol header naming its circuit,
+//! and each circuit is counted as an address of its own, so one visitor
+//! can't evict the others.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,17 +55,26 @@ pub fn header_timeout() -> Duration {
 /// How long graceful shutdown waits for requests in flight.
 const DRAIN: Duration = Duration::from_secs(10);
 
-/// Serve `app` on `listener` until `shutdown` resolves.
+/// How long Tor has to send a connection's PROXY header. It sends it at once.
+const PROXY_WAIT: Duration = Duration::from_secs(5);
+/// Onion connections still waiting for their PROXY header, at most.
+const PROXY_PENDING: usize = 256;
+
+/// Serve `app` on `listener` until `shutdown` resolves. With `proxied` (the
+/// onion listener), each connection starts with a PROXY protocol v1 header,
+/// and is counted under the client it names.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
     gate: Arc<Gate>,
+    proxied: bool,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     // Each connection holds a clone of `alive`; on shutdown they are told to
     // finish, and `drained` yields None once all have.
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let (alive, mut drained) = tokio::sync::mpsc::channel::<()>(1);
+    let pending = Arc::new(tokio::sync::Semaphore::new(PROXY_PENDING));
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(header_timeout());
@@ -77,48 +92,112 @@ pub async fn serve(
             },
             _ = &mut shutdown => break,
         };
-        let Some(ticket) = gate.admit(peer.ip()) else {
-            continue;
-        };
         let _ = tcp.set_nodelay(true);
-        let (app, t) = (app.clone(), ticket.clone());
-        let svc = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
-            req.extensions_mut().insert(ConnectInfo(peer));
-            req.extensions_mut().insert(t.clone());
-            let app = app.clone();
-            async move {
-                Ok::<_, Infallible>(
-                    app.oneshot(req.map(axum::body::Body::new))
-                        .await
-                        .unwrap_or_else(|e| match e {}),
-                )
-            }
-        });
-        let conn = http
-            .serve_connection(TokioIo::new(tcp), svc)
-            .with_upgrades();
-        let (mut stopping, alive) = (stopping.clone(), alive.clone());
-        tokio::spawn(async move {
-            tokio::pin!(conn);
-            tokio::select! {
-                _ = conn.as_mut() => {}
-                _ = ticket.evicted() => {}
-                _ = async { let _ = stopping.wait_for(|s| *s).await; } => {
-                    conn.as_mut().graceful_shutdown();
-                    tokio::select! {
-                        _ = conn => {}
-                        _ = ticket.evicted() => {}
+        let (app, http, stopping, alive) =
+            (app.clone(), http.clone(), stopping.clone(), alive.clone());
+        if proxied {
+            let Ok(permit) = pending.clone().try_acquire_owned() else {
+                continue;
+            };
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let mut tcp = tcp;
+                let client = match tokio::time::timeout(PROXY_WAIT, proxy_header(&mut tcp)).await {
+                    Ok(Ok(client)) => client.map_or(peer, |ip| SocketAddr::new(ip, 0)),
+                    Ok(Err(e)) => {
+                        eprintln!("http: onion connection from {peer} dropped: {e}");
+                        return;
                     }
+                    Err(_) => return,
+                };
+                drop(permit);
+                if let Some(ticket) = gate.admit(client.ip()) {
+                    connection(tcp, client, ticket, app, http, stopping, alive).await;
                 }
-            }
-            drop(alive);
-        });
+            });
+        } else if let Some(ticket) = gate.admit(peer.ip()) {
+            tokio::spawn(connection(tcp, peer, ticket, app, http, stopping, alive));
+        }
     }
     drop(listener);
     let _ = stop.send(true);
     drop(alive);
     let _ = tokio::time::timeout(DRAIN, drained.recv()).await;
     Ok(())
+}
+
+/// Serve one admitted connection until it closes, is evicted, or the server
+/// stops.
+async fn connection(
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    ticket: Arc<Ticket>,
+    app: Router,
+    http: hyper::server::conn::http1::Builder,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    alive: tokio::sync::mpsc::Sender<()>,
+) {
+    let t = ticket.clone();
+    let svc = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(ConnectInfo(peer));
+        req.extensions_mut().insert(t.clone());
+        let app = app.clone();
+        async move {
+            Ok::<_, Infallible>(
+                app.oneshot(req.map(axum::body::Body::new))
+                    .await
+                    .unwrap_or_else(|e| match e {}),
+            )
+        }
+    });
+    let conn = http
+        .serve_connection(TokioIo::new(tcp), svc)
+        .with_upgrades();
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = ticket.evicted() => {}
+        _ = async { let _ = stopping.wait_for(|s| *s).await; } => {
+            conn.as_mut().graceful_shutdown();
+            tokio::select! {
+                _ = conn => {}
+                _ = ticket.evicted() => {}
+            }
+        }
+    }
+    drop(alive);
+}
+
+/// Read a PROXY protocol v1 header, byte by byte so nothing after it is
+/// consumed. The client it names, or None for `PROXY UNKNOWN`.
+async fn proxy_header(tcp: &mut tokio::net::TcpStream) -> Result<Option<IpAddr>, String> {
+    use tokio::io::AsyncReadExt as _;
+    // The longest v1 header is 107 bytes.
+    let mut line = Vec::with_capacity(108);
+    while !line.ends_with(b"\r\n") {
+        if line.len() >= 107 {
+            return Err("PROXY header too long".into());
+        }
+        let b = tcp.read_u8().await.map_err(|e| e.to_string())?;
+        line.push(b);
+    }
+    parse_proxy_header(&line[..line.len() - 2])
+}
+
+fn parse_proxy_header(line: &[u8]) -> Result<Option<IpAddr>, String> {
+    let line = std::str::from_utf8(line).map_err(|_| "PROXY header isn't text")?;
+    let mut parts = line.split(' ');
+    if parts.next() != Some("PROXY") {
+        return Err("no PROXY header; is Tor's HiddenServiceExportCircuitID haproxy set?".into());
+    }
+    match (parts.next(), parts.next()) {
+        (Some("UNKNOWN"), _) => Ok(None),
+        (Some("TCP4" | "TCP6"), Some(src)) => src
+            .parse::<IpAddr>()
+            .map(Some)
+            .map_err(|_| "bad address in PROXY header".into()),
+        _ => Err("bad PROXY header".into()),
+    }
 }
 
 /// Admits TCP connections. See the module docs.
@@ -166,6 +245,33 @@ impl Ticket {
                 return;
             }
             n.await;
+        }
+    }
+
+    /// The connection came through a trusted proxy for `client`: count it
+    /// under that address from now on, evicting that address's oldest
+    /// stranger if it is full, as [`Gate::admit`] does.
+    pub fn forwarded_for(&self, client: IpAddr) {
+        let gate = &self.gate;
+        let client = client.to_canonical();
+        if gate.per_addr == 0
+            || client.is_loopback()
+            || gate.trusted.contains(client)
+            || self.member.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let b = bucket(client);
+        let mut g = gate.inner.locked();
+        match g.conns.get(&self.id) {
+            Some(e) if e.bucket.is_none() && !self.evicted.load(Ordering::Acquire) => {}
+            _ => return,
+        }
+        gate.make_room(&mut g, b);
+        *g.strangers.entry(b).or_default() += 1;
+        if let Some(e) = g.conns.get_mut(&self.id) {
+            e.bucket = Some(b);
+            e.counted = true;
         }
     }
 
@@ -226,17 +332,8 @@ impl Gate {
         let exempt = ip.is_loopback() || self.trusted.contains(ip);
         let bucket = (!exempt && self.per_addr > 0).then(|| bucket(ip));
         let mut g = self.inner.locked();
-        if let Some(b) = bucket
-            && g.strangers.get(&b).copied().unwrap_or(0) >= self.per_addr
-        {
-            self.evict_oldest(&mut g, Some(b));
-            if g.last_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
-                g.last_log = Some(Instant::now());
-                eprintln!(
-                    "conn: {b} is holding {} connections that haven't signed in; closing the oldest",
-                    self.per_addr
-                );
-            }
+        if let Some(b) = bucket {
+            self.make_room(&mut g, b);
         }
         if g.conns.len() >= self.total && !self.evict_oldest(&mut g, None) {
             if g.last_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
@@ -270,6 +367,21 @@ impl Gate {
         Some(t)
     }
 
+    /// If `b` holds its cap of strangers, evict the oldest of them.
+    fn make_room(&self, g: &mut Inner, b: IpAddr) {
+        if g.strangers.get(&b).copied().unwrap_or(0) < self.per_addr {
+            return;
+        }
+        self.evict_oldest(g, Some(b));
+        if g.last_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+            g.last_log = Some(Instant::now());
+            eprintln!(
+                "conn: {b} is holding {} connections that haven't signed in; closing the oldest",
+                self.per_addr
+            );
+        }
+    }
+
     /// Evict the oldest connection that isn't a member's (from `bucket`, if
     /// given). False if there is none. An evicted connection stops counting
     /// at once, though it takes a moment to close.
@@ -295,10 +407,15 @@ impl Gate {
     }
 }
 
+/// The prefix Tor puts a circuit's id under, in the PROXY header of
+/// `HiddenServiceExportCircuitID haproxy`: fc00:dead:beef:4dad::/64.
+const TOR_CIRCUITS: [u16; 4] = [0xfc00, 0xdead, 0xbeef, 0x4dad];
+
 /// The address a client is counted under: IPv4 as is, IPv6 by its /64, which
-/// one subscriber usually holds whole.
+/// one subscriber usually holds whole. A Tor circuit counts on its own.
 pub fn bucket(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
+        IpAddr::V6(v6) if v6.segments()[..4] == TOR_CIRCUITS => IpAddr::V6(v6),
         IpAddr::V6(v6) => {
             let s = v6.segments();
             IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
@@ -333,7 +450,10 @@ pub fn connection_budget() -> usize {
     let n = usize::try_from(lim.rlim_cur)
         .unwrap_or(usize::MAX)
         .min(1 << 20);
-    n.saturating_sub(256).max(n / 2).max(64)
+    // Room for the store, logs and the relay connections torii opens.
+    n.saturating_sub(256 + crate::pool::MAX_OUTBOUND)
+        .max(n / 2)
+        .max(64)
 }
 
 #[cfg(test)]
@@ -364,6 +484,46 @@ mod tests {
         // Another address is counted apart.
         let d = g.admit(ip("203.0.113.6")).unwrap();
         assert!(!d.evicted.load(Ordering::Acquire) && !b.evicted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn each_tor_circuit_is_counted_on_its_own() {
+        let (a, b) = (
+            ip("fc00:dead:beef:4dad::0:1"),
+            ip("fc00:dead:beef:4dad::0:2"),
+        );
+        assert_ne!(bucket(a), bucket(b));
+        assert_eq!(bucket(a), a);
+        let g = Gate::new(1, 100, crate::net::Proxies::default());
+        let first = g.admit(a).unwrap();
+        let _other = g.admit(b).unwrap();
+        assert!(
+            !first.evicted.load(Ordering::Acquire),
+            "another circuit evicted this one"
+        );
+        let _again = g.admit(a).unwrap();
+        assert!(first.evicted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn proxy_headers_name_the_client() {
+        assert_eq!(
+            parse_proxy_header(b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 80"),
+            Ok(Some(ip("fc00:dead:beef:4dad::0:1")))
+        );
+        assert_eq!(
+            parse_proxy_header(b"PROXY TCP4 203.0.113.5 10.0.0.2 5000 3335"),
+            Ok(Some(ip("203.0.113.5")))
+        );
+        assert_eq!(parse_proxy_header(b"PROXY UNKNOWN"), Ok(None));
+        for bad in [
+            &b"GET / HTTP/1.1"[..],
+            b"PROXY TCP6 nonsense",
+            b"PROXY",
+            b"",
+        ] {
+            assert!(parse_proxy_header(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

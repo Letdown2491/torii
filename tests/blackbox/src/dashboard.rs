@@ -56,7 +56,9 @@ impl Dash {
 
     /// POST a sign-in body; a 200 keeps the session cookie.
     pub async fn post_login(&mut self, body: String) -> Resp {
-        let r = self.send(self.http.post(format!("{}/api/login", self.base)).body(body)).await;
+        let r = self
+            .send(self.http.post(format!("{}/api/login", self.base)).header("Content-Type", "application/json").body(body))
+            .await;
         if r.status == 200 {
             let set = r.header("set-cookie");
             self.cookie = set.split(';').next().map(str::to_string);
@@ -84,9 +86,14 @@ impl Dash {
         .await
     }
 
-    /// POST a raw body, such as a file upload.
+    /// POST a raw body, such as a file upload, as JSON (lines).
     pub async fn post_raw(&self, path: &str, body: String) -> Resp {
-        self.send(self.http.post(format!("{}{path}", self.base)).body(body)).await
+        self.post_typed(path, "application/json", body).await
+    }
+
+    /// POST a raw body with its own Content-Type.
+    pub async fn post_typed(&self, path: &str, content_type: &str, body: String) -> Resp {
+        self.send(self.http.post(format!("{}{path}", self.base)).header("Content-Type", content_type).body(body)).await
     }
 
     async fn send(&self, mut req: reqwest::RequestBuilder) -> Resp {

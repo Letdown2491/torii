@@ -72,7 +72,7 @@ LimitNOFILE=65536
 
 ### 9. Ban repeat offenders
 
-torii logs each refused dashboard sign-in, as `dashboard: sign-in refused from <address>`, and each connection refused by the per-address cap, as `conn: rejecting connections from <address>`. Point fail2ban, or something like it, at those lines to block repeat offenders at the firewall.
+torii logs each refused dashboard sign-in, as `dashboard: sign-in refused from <address>`, and each address that reaches the per-address cap, as `conn: <address> is holding 32 connections that haven't signed in; closing the oldest`. Point fail2ban, or something like it, at those lines to block repeat offenders at the firewall.
 
 ### 10. Monitor it
 

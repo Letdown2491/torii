@@ -2,6 +2,8 @@
 // /assets/signer.js (the NIP-46 client).
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
+// Writes go as JSON: torii refuses any other body (see same_origin_writes).
+const JSONH={'content-type':'application/json'};
 // The server's reason for a failed request: errors are plain text (or JSON
 // with an error field), never to be parsed as the success shape.
 async function errText(r){ const t=await r.text().catch(()=>''); try{ const j=JSON.parse(t); if(j&&j.error) return j.error; }catch(e){} return t.trim()||('HTTP '+r.status); }
@@ -50,7 +52,7 @@ function renderUpgrade(u){
 $('upgraded-delete').onclick=async()=>{
   if(!confirm('Delete the old 0.38 event store? Everything in it is already in the new store.')) return;
   const b=$('upgraded-delete'); b.disabled=true;
-  try{ const r=await fetch('/api/control?action=delete-old-store',{method:'POST'}); if(!r.ok){ alert(await r.text()); b.disabled=false; return; } }catch(e){ b.disabled=false; return; }
+  try{ const r=await fetch('/api/control?action=delete-old-store',{method:'POST',headers:JSONH}); if(!r.ok){ alert(await r.text()); b.disabled=false; return; } }catch(e){ b.disabled=false; return; }
   $('upgraded').hidden=true;
 };
 function copyAddr(btn,text){ if(!text)return; if(navigator.clipboard)navigator.clipboard.writeText(text); const old=btn.textContent; btn.textContent='copied ✓'; setTimeout(()=>{btn.textContent=old;},1100); }
@@ -162,7 +164,7 @@ async function flipQuick(t){
     quickNote=r.ok?((await r.json()).note||''):'Error: '+await errText(r);
     if(r.ok&&key==='wot') applyWotVisibility(on);
   }catch(e){ quickNote='Error saving'; }
-  quickNote=quickNote==='applied'?'':quickNote;
+  quickNote=quickNote==='applied live'?'':quickNote;
   quickBusy=false; await tick();
 }
 $('qtoggles').addEventListener('click',e=>{
@@ -402,7 +404,7 @@ async function signOut(){
   n46Stop();
   // Let a remote signer end its side of the session too (it waits at most a few seconds).
   const S=window.toriiSigner; if(S&&S.logout){ try{ await S.logout(); }catch(e){} }
-  n46Drop(); try{ await fetch('/api/logout',{method:'POST'}); }catch(e){} location.reload(); }
+  n46Drop(); try{ await fetch('/api/logout',{method:'POST',headers:JSONH}); }catch(e){} location.reload(); }
 // account dropdown
 const toggleMenu=makeDropdown('avatar','idmenu');
 $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
@@ -418,7 +420,7 @@ $('imp_btn').onclick=async function(){
   if(!f){ $('imp_note').textContent='choose a file first'; return; }
   this.disabled=true; $('imp_note').textContent='importing…';
   try{
-    const r=await fetch('/api/import/file',{method:'POST',body:f});
+    const r=await fetch('/api/import/file',{method:'POST',headers:{'content-type':'application/x-ndjson'},body:f});
     if(r.ok){
       const j=await r.json();
       let t='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped';
@@ -437,7 +439,7 @@ boot();
 // controls
 document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',async()=>{
   const act=b.dataset.act,old=b.innerHTML;b.disabled=true;
-  try{ const r=await fetch('/api/control?action='+act,{method:'POST'}); if(r.ok) b.innerHTML='<span class="g">✓</span> started'; else { b.innerHTML='failed'; b.title=await errText(r); } }
+  try{ const r=await fetch('/api/control?action='+act,{method:'POST',headers:JSONH}); if(r.ok) b.innerHTML='<span class="g">✓</span> started'; else { b.innerHTML='failed'; b.title=await errText(r); } }
   catch(e){ b.innerHTML='error'; }
   setTimeout(()=>{b.innerHTML=old;b.disabled=false;},1600);
 }));

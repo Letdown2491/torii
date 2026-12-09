@@ -74,6 +74,18 @@ impl Client {
         Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
     }
 
+    /// Connect to `addr` as Tor's hidden service does with
+    /// `HiddenServiceExportCircuitID haproxy`: a PROXY header naming the
+    /// circuit's address `client` first, then the websocket for `url`.
+    pub async fn connect_proxied(addr: &str, url: &str, client: &str) -> Result<Self> {
+        use tokio::io::AsyncWriteExt;
+        let mut tcp = TcpStream::connect(addr).await.with_context(|| format!("connect {addr}"))?;
+        tcp.write_all(format!("PROXY TCP6 {client} ::1 1 80\r\n").as_bytes()).await?;
+        let (ws, _) =
+            tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(tcp)).await.context("websocket over the PROXY header")?;
+        Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
+    }
+
     /// The URL this client connected to (what a NIP-42 `relay` tag should carry).
     pub fn url(&self) -> &str {
         &self.url

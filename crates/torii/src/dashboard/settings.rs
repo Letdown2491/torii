@@ -203,8 +203,8 @@ impl Settings {
             ret.apply(config::table(doc, "retention"), &cfg.retention.keep_forever);
         }
         if let Some(t) = &self.tor {
-            let tor = config::table(doc, "tor");
-            tor["enabled"] = value(t.enabled);
+            let tor = config::table(doc, Toggle::Tor.table());
+            tor[Toggle::Tor.key()] = value(t.enabled);
             if !t.socks5.is_empty() {
                 tor["socks5"] = value(t.socks5.clone());
             }
@@ -226,10 +226,42 @@ impl Advanced {
         ing["max_authors_per_req"] = count(self.max_authors_per_req);
         ing["negentropy_sync"] = value(self.negentropy_sync);
         ing["avoid_dead_relays"] = value(self.avoid_dead_relays);
-        ing["wot_inbox"] = value(self.wot_inbox);
+        ing[Toggle::Wot.key()] = value(self.wot_inbox);
         ing["thread_completion"] = value(self.thread_completion);
         ing["comment_backfill"] = value(self.comment_backfill);
-        ing["paused"] = value(self.paused);
+        ing[Toggle::Pause.key()] = value(self.paused);
+    }
+}
+
+/// The Overview's quick toggles, each one switch in the config. Settings
+/// writes the same keys, so both name them here.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Toggle {
+    Tor,
+    Wot,
+    Pause,
+}
+
+impl Toggle {
+    fn table(self) -> &'static str {
+        match self {
+            Toggle::Tor => "tor",
+            Toggle::Wot | Toggle::Pause => "ingest",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Toggle::Tor => "enabled",
+            Toggle::Wot => "wot_inbox",
+            Toggle::Pause => "paused",
+        }
+    }
+
+    /// Switch it on or off in the config file's document.
+    pub fn set(self, doc: &mut DocumentMut, on: bool) {
+        config::table(doc, self.table())[self.key()] = value(on);
     }
 }
 

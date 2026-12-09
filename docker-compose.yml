@@ -33,6 +33,9 @@ services:
       # current bind. TORII_ENV_FILE points at the mounted .env the panel writes.
       TORII_BIND: "${TORII_BIND:-127.0.0.1}"
       TORII_ENV_FILE: "/etc/torii/host.env"
+      # The port the tor sidecar's hidden service connects to (tor/torrc), with
+      # a PROXY header per circuit. Never publish it.
+      TORII_ONION_LISTEN: "0.0.0.0:3335"
     volumes:
       - torii-data:/data
       # Your config (members, etc.), writable so the dashboard's Settings persist.

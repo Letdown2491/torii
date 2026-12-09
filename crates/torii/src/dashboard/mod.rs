@@ -17,7 +17,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{get, post};
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,36 +91,41 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/assets/circle.js", get(circle_js))
         .route("/assets/icon.svg", get(icon_svg))
         .route("/licenses", get(licenses))
-        .route("/api/qr", any(qr))
-        .route("/api/login", any(auth::login))
-        .route("/api/logout", any(auth::logout))
-        .route("/api/session", any(session))
-        .route("/api/profile", any(profile))
-        .route("/api/avatar", any(avatar))
-        .route("/api/stats", any(stats))
-        .route("/api/control", any(control))
-        .route("/api/config", any(settings))
-        .route("/api/quick", any(quick))
-        .route("/api/network", any(network))
-        .route("/api/relays", any(member::relays))
-        .route("/api/dmrelays", any(member::dm_relays))
-        .route("/api/follows", any(member::follows))
-        .route("/api/delete", any(member::delete))
-        .route("/api/lists", any(member::lists))
+        // Each route takes only its own methods: a GET can't change
+        // anything, and anything else gets a 405.
+        .route("/api/qr", post(qr))
+        .route("/api/login", post(auth::login))
+        .route("/api/logout", post(auth::logout))
+        .route("/api/session", get(session))
+        .route("/api/profile", get(profile))
+        .route("/api/avatar", get(avatar))
+        .route("/api/stats", get(stats))
+        .route("/api/control", post(control))
+        .route("/api/config", get(settings).post(settings))
+        .route("/api/quick", post(quick))
+        .route("/api/network", get(network).post(network))
+        .route("/api/relays", get(member::relays).post(member::relays))
+        .route(
+            "/api/dmrelays",
+            get(member::dm_relays).post(member::dm_relays),
+        )
+        .route("/api/follows", get(member::follows).post(member::follows))
+        .route("/api/delete", post(member::delete))
+        .route("/api/lists", get(member::lists))
         .route(
             "/api/privatelists",
-            any(member::private_lists).layer(DefaultBodyLimit::max(4 << 20)),
+            post(member::private_lists).layer(DefaultBodyLimit::max(4 << 20)),
         )
-        .route("/api/events", any(member::events))
-        .route("/api/inbox/dismiss", any(member::dismiss))
-        .route("/api/export", any(member::export))
-        .route("/api/import", any(import::import))
-        .route("/api/trust", any(member::trust))
-        .route("/api/wot/suggest", any(member::suggest))
-        .route("/api/wot/graph", any(member::graph))
+        .route("/api/events", get(member::events))
+        .route("/api/inbox/dismiss", post(member::dismiss))
+        .route("/api/export", get(member::export))
+        .route("/api/import", get(import::import).post(import::import))
+        .route("/api/trust", get(member::trust).post(member::trust))
+        .route("/api/wot/suggest", get(member::suggest))
+        .route("/api/wot/graph", get(member::graph))
         .route(
             "/api/import/file",
-            any(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
+            post(member::file_import).layer(DefaultBodyLimit::max(member::FILE_IMPORT_MAX)),
         )
         .layer(axum::middleware::from_fn_with_state(
             d.clone(),
@@ -136,10 +141,14 @@ pub fn router(app: Arc<AppState>) -> Router {
 /// and replace the members.
 ///
 /// A browser always sends `Origin` on a POST, and a page can't forge it. It
-/// must match the `Host` the request came in on, or `service_url`'s host for
-/// a proxy that rewrites `Host`. Without `Origin`, the request is from no
+/// must match the `Host` the request came in on, or `service_url` for a
+/// proxy that rewrites `Host`. Without `Origin`, the request is from no
 /// browser, and is let through only without a session cookie (signing in
 /// still needs a signed event).
+///
+/// A write must also be sent as JSON (a file import as JSON lines). A form
+/// on another site can only send form data or plain text, and a script on
+/// one can't send JSON there without asking first.
 async fn same_origin_writes(
     State(d): State<Arc<Dash>>,
     req: axum::extract::Request,
@@ -150,11 +159,17 @@ async fn same_origin_writes(
     }
     let h = req.headers();
     let refuse = |why: &str| text_error(StatusCode::FORBIDDEN, why);
+    // The QR code changes nothing, and is drawn before sign-in.
+    if req.uri().path() != "/api/qr" && !is_json(h) {
+        return text_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send changes as JSON (Content-Type: application/json)",
+        );
+    }
     match h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         Some(origin) => {
             let host = h.get(header::HOST).and_then(|v| v.to_str().ok());
-            let public = crate::own::host_of(&d.app.cfg.service_url);
-            if !same_origin(origin, host, public.as_deref()) {
+            if !same_origin(origin, host, &d.app.cfg.service_url) {
                 return refuse("cross-origin request refused");
             }
         }
@@ -171,9 +186,22 @@ async fn same_origin_writes(
     next.run(req).await
 }
 
+/// Is the body JSON, by its Content-Type?
+fn is_json(h: &HeaderMap) -> bool {
+    h.get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|t| {
+            let t = t.trim();
+            t.eq_ignore_ascii_case("application/json")
+                || t.eq_ignore_ascii_case("application/x-ndjson")
+        })
+}
+
 /// Is `origin` the page torii serves on `host` (the request's Host header),
-/// or on `public` (service_url's host)? Default ports are ignored.
-fn same_origin(origin: &str, host: Option<&str>, public: Option<&str>) -> bool {
+/// or at `public` (service_url, by host and port)? Default ports are
+/// ignored.
+fn same_origin(origin: &str, host: Option<&str>, public: &str) -> bool {
     let Ok(o) = url::Url::parse(origin) else {
         return false;
     };
@@ -191,11 +219,16 @@ fn same_origin(origin: &str, host: Option<&str>, public: Option<&str>) -> bool {
             .map(str::to_string)
             .unwrap_or(h)
     };
+    // service_url says wss:// where the page is https://; ports compare
+    // the same either way.
+    let at = |u: &url::Url| {
+        let h = u.host_str()?.to_ascii_lowercase();
+        Some((h, u.port_or_known_default()?))
+    };
     host.is_some_and(|h| strip(h) == authority)
-        || public.is_some_and(|p| {
-            p.trim_start_matches('[').trim_end_matches(']')
-                == oh.trim_start_matches('[').trim_end_matches(']')
-        })
+        || url::Url::parse(public)
+            .ok()
+            .is_some_and(|p| at(&p).is_some() && at(&p) == at(&o))
 }
 
 /// The kinds' names and groups, for the page (see kinds.rs). `<` is escaped
@@ -862,8 +895,14 @@ async fn settings(
     if let Err(e) = form.check() {
         return text_error(StatusCode::BAD_REQUEST, &e);
     }
+    save(&d, &cfg, |doc| form.apply(doc, &cfg))
+}
+
+/// Write a change to the config file and put it into effect, as Settings
+/// and the quick toggles do.
+fn save(d: &Dash, cfg: &Config, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Response {
     if let Err(e) = config::edit(&cfg.path, |doc| {
-        form.apply(doc, &cfg);
+        change(doc);
         Ok(())
     }) {
         return text_error(
@@ -872,10 +911,7 @@ async fn settings(
         );
     }
     match d.app.apply_config() {
-        Ok(()) => json_ok(json!({
-            "status": "applied",
-            "note": "applied live · switching Tor off or changing the bind address needs a restart",
-        })),
+        Ok(()) => json_ok(json!({"status": "applied", "note": "applied live"})),
         Err(e) => json_ok(json!({
             "status": "saved",
             "note": format!("saved, but live-apply failed ({e}); restart to apply"),
@@ -900,39 +936,13 @@ async fn quick(
     }
     #[derive(Deserialize)]
     struct Body {
-        key: String,
+        key: settings::Toggle,
         on: bool,
     }
     let Ok(b) = serde_json::from_slice::<Body>(&body[..body.len().min(1 << 10)]) else {
-        return text_error(StatusCode::BAD_REQUEST, "bad request");
+        return text_error(StatusCode::BAD_REQUEST, "bad request: unknown toggle");
     };
-    let (table, key) = match b.key.as_str() {
-        "tor" => ("tor", "enabled"),
-        "wot" => ("ingest", "wot_inbox"),
-        "pause" => ("ingest", "paused"),
-        _ => return text_error(StatusCode::BAD_REQUEST, "unknown toggle"),
-    };
-    if let Err(e) = config::edit(&cfg.path, |doc| {
-        config::table(doc, table)[key] = toml_edit::value(b.on);
-        Ok(())
-    }) {
-        return text_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("could not write config: {e}"),
-        );
-    }
-    if let Err(e) = d.app.apply_config() {
-        return json_ok(json!({
-            "status": "saved",
-            "note": format!("saved, but live-apply failed ({e}); restart to apply"),
-        }));
-    }
-    let note = if b.key == "tor" && !b.on && crate::net::tor_proxy().is_some() {
-        "saved · switching Tor off takes effect after a restart"
-    } else {
-        "applied"
-    };
-    json_ok(json!({"status": "applied", "note": note}))
+    save(&d, &cfg, |doc| b.key.set(doc, b.on))
 }
 
 /// The Network Access panel: which host interface the port is published on.
@@ -1019,7 +1029,7 @@ pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()>
     eprintln!(
         "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
     );
-    crate::serve::serve(listener, router, gate, std::future::pending()).await?;
+    crate::serve::serve(listener, router, gate, false, std::future::pending()).await?;
     Ok(())
 }
 

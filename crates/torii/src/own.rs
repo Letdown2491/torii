@@ -16,8 +16,11 @@
 //!   address when torii runs in Docker.
 //!
 //! The same list keeps the outbox and fetchers from ever dialling torii
-//! itself, or announcing it. Hosts are compared without scheme, port or path:
-//! the attack is a different host, and proxies change the rest.
+//! itself, or announcing it. The private addresses are compared by host
+//! alone: an SSH tunnel or a Docker port mapping moves torii to a port it
+//! doesn't listen on, and the machine is still torii's. The public address
+//! must match by port too (the scheme's default if none is given), since a
+//! public host may run other services on other ports.
 
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -30,10 +33,11 @@ use crate::util::Locked as _;
 const IFACE_TTL: Duration = Duration::from_secs(60);
 
 pub struct OwnHosts {
-    /// service_url's host and private_hosts, lowercased.
+    /// private_hosts, lowercased.
     named: Vec<String>,
-    /// service_url's host: the one address torii may be announced at.
-    public: Option<String>,
+    /// service_url's host and port: the one address torii may be announced
+    /// at.
+    public: Option<(String, u16)>,
     onion_file: String,
     in_container: bool,
     cache: Mutex<Cache>,
@@ -49,7 +53,7 @@ struct Cache {
 impl OwnHosts {
     pub fn new(cfg: &Config) -> Self {
         let mut named: Vec<String> = Vec::new();
-        for h in std::iter::once(&cfg.service_url).chain(&cfg.private_hosts) {
+        for h in &cfg.private_hosts {
             if let Some(h) = host_of(h)
                 && !named.contains(&h)
             {
@@ -57,7 +61,7 @@ impl OwnHosts {
             }
         }
         Self {
-            public: host_of(&cfg.service_url),
+            public: host_of(&cfg.service_url).zip(port_of(&cfg.service_url)),
             named,
             onion_file: cfg.tor.onion_file.clone(),
             in_container: std::path::Path::new("/.dockerenv").exists()
@@ -66,13 +70,28 @@ impl OwnHosts {
         }
     }
 
-    /// Is `url` (any scheme, port or path; or a bare host) one of torii's?
+    /// Is `url` (or a bare host) one of torii's, for signing in? A private
+    /// address on any port, or the public one on its own port.
     pub fn is_own_url(&self, url: &str) -> bool {
-        host_of(url).is_some_and(|h| self.is_own_host(&h))
+        let Some(h) = host_of(url) else {
+            return false;
+        };
+        let public = self
+            .public
+            .as_ref()
+            .is_some_and(|(ph, pp)| *ph == h && port_of(url).is_none_or(|p| p == *pp));
+        public || self.is_private_host(&h)
     }
 
-    /// Is this host (lowercase, no port, IPv6 without brackets) torii's?
-    pub fn is_own_host(&self, host: &str) -> bool {
+    /// The public address's host.
+    fn public_host(&self) -> Option<&str> {
+        self.public.as_ref().map(|(h, _)| h.as_str())
+    }
+
+    /// Is this host (lowercase, no port, IPv6 without brackets) one of
+    /// torii's private ones: loopback, private_hosts, the onion hostname or
+    /// an interface address?
+    fn is_private_host(&self, host: &str) -> bool {
         let loopback = host == "localhost"
             || host.ends_with(".localhost")
             || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
@@ -82,17 +101,17 @@ impl OwnHosts {
     /// Is this one of torii's addresses other than the public `service_url`?
     /// Those are never announced: a relay list naming one isn't forwarded.
     pub fn is_private_url(&self, url: &str) -> bool {
-        host_of(url).is_some_and(|h| self.public.as_ref() != Some(&h) && self.is_own_host(&h))
+        host_of(url).is_some_and(|h| self.public_host() != Some(&h) && self.is_private_host(&h))
     }
 
-    /// Should a relay URL be skipped as torii itself? Loopback isn't
-    /// counted: the SSRF guard already refuses it outside the test suite,
-    /// whose fake relays live there.
+    /// Should a relay URL be skipped as torii itself? Any port of torii's
+    /// hosts counts. Loopback doesn't: the SSRF guard already refuses it
+    /// outside the test suite, whose fake relays live there.
     pub fn is_self_target(&self, url: &str) -> bool {
-        host_of(url).is_some_and(|h| self.is_named_or_found(&h))
+        host_of(url).is_some_and(|h| self.public_host() == Some(&h) || self.is_named_or_found(&h))
     }
 
-    /// service_url, private_hosts, the onion hostname, interface addresses.
+    /// private_hosts, the onion hostname, interface addresses.
     fn is_named_or_found(&self, host: &str) -> bool {
         if self.named.iter().any(|n| n == host) {
             return true;
@@ -131,6 +150,17 @@ pub fn host_of(s: &str) -> Option<String> {
     let u = url::Url::parse(&with_scheme).ok()?;
     let h = u.host_str()?.trim_start_matches('[').trim_end_matches(']');
     (!h.is_empty()).then(|| h.to_ascii_lowercase())
+}
+
+/// The port a URL names, or its scheme's default (80 for ws and http, 443
+/// for wss and https). A bare host names none.
+fn port_of(s: &str) -> Option<u16> {
+    let s = s.trim();
+    if s.contains("://") {
+        url::Url::parse(s).ok()?.port_or_known_default()
+    } else {
+        url::Url::parse(&format!("ws://{s}")).ok()?.port()
+    }
 }
 
 /// The machine's interface addresses.
@@ -190,13 +220,31 @@ mod tests {
         assert_eq!(host_of("ws://[::1]:3334").as_deref(), Some("::1"));
         assert_eq!(host_of(""), None);
         let o = own("wss://relay.example", &["torii.lan", "100.64.1.2"]);
-        assert!(o.is_own_url("ws://relay.example:3334/"));
+        assert!(o.is_own_url("wss://relay.example/"));
         assert!(o.is_own_url("https://RELAY.example/api/login"));
+        assert!(o.is_own_url("wss://relay.example:443"));
+        assert!(o.is_own_url("relay.example"));
         assert!(o.is_own_url("ws://torii.lan"));
         assert!(o.is_own_url("ws://100.64.1.2:3334"));
         assert!(o.is_own_url("ws://localhost:3334"));
         assert!(o.is_own_url("ws://127.0.0.1:3334"));
         assert!(o.is_own_url("ws://[::1]:3334"));
+    }
+
+    /// Another service on the public host is someone else's: an AUTH signed
+    /// for it is refused. Private hosts are torii's on every port.
+    #[test]
+    fn the_public_host_counts_only_on_its_own_port() {
+        let o = own("wss://relay.example", &["torii.lan"]);
+        assert!(!o.is_own_url("wss://relay.example:8443"));
+        assert!(!o.is_own_url("ws://relay.example"));
+        assert!(!o.is_own_url("https://relay.example:3000/api/login"));
+        assert!(o.is_own_url("ws://torii.lan:9999"));
+        // It's still torii's host for never dialling itself.
+        assert!(o.is_self_target("wss://relay.example:8443"));
+        let o = own("http://relay.example:3334", &[]);
+        assert!(o.is_own_url("ws://relay.example:3334"));
+        assert!(!o.is_own_url("ws://relay.example"));
     }
 
     #[test]

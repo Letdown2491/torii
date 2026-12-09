@@ -4,7 +4,6 @@
 
 mod config;
 mod conn;
-mod connlimit;
 mod dashboard;
 mod hydrate;
 mod ingest;
@@ -88,8 +87,6 @@ pub struct AppState {
     pub hydrator: Arc<hydrate::Hydrator>,
     /// Fetches conversations members are in.
     pub threads: Arc<thread::Threads>,
-    /// Caps websocket connections per client address.
-    pub conn_limit: Arc<connlimit::ConnLimiter>,
     /// Admits every TCP connection, on the relay's and the dashboard's
     /// listeners alike.
     pub gate: Arc<serve::Gate>,
@@ -137,19 +134,24 @@ impl AppState {
         self.view.set_members(cfg.member_keys());
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
         self.outbox.set_discovery(cfg.discovery_relays());
+        // Tor routing, on, off or to another proxy: connections that went
+        // the old way close and redial the new way. First, so the resolve
+        // below already dials the new way.
+        let proxy = cfg.tor.enabled.then_some(cfg.tor.socks5.as_str());
+        if net::route_via_tor(proxy) {
+            pool::forget_penalties();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(pool::close_rerouted());
+            }
+            match proxy {
+                Some(p) => eprintln!("tor: outbound routing through {p}, applied live"),
+                None => eprintln!(
+                    "tor: outbound routing off, applied live; relays are dialled directly"
+                ),
+            }
+        }
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();
-        // Tor can be switched on live; switching it off needs a restart.
-        if cfg.tor.enabled && net::tor_proxy().is_none() {
-            net::enable_tor(&cfg.tor.socks5);
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(pool::close_direct());
-            }
-            eprintln!(
-                "tor: outbound routing enabled via settings ({})",
-                cfg.tor.socks5
-            );
-        }
         eprintln!("settings: reloaded and applied live");
     }
 }
@@ -249,26 +251,26 @@ fn warn_about(cfg: &Config) {
     let tls = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
     if !cfg.trusted_proxies.is_empty() && !tls {
         eprintln!(
-            "WARNING: trusted_proxies is set (public TLS front) but service_url={:?} is not wss://; dashboard session cookies won't be Secure and NIP-98 login binding may not match. Set service_url to your public wss:// URL.",
+            "config: WARNING trusted_proxies is set (public TLS front) but service_url={:?} is not wss://, so clients' sign-ins for the public address will be refused. Set service_url to your public wss:// URL.",
             cfg.service_url
         );
     }
     if cfg.service_url.is_empty() && cfg.private_hosts.is_empty() && non_loopback(&cfg.listen_addr)
     {
         eprintln!(
-            "NOTE: listen_addr={:?} is not loopback, and neither service_url nor private_hosts is set. torii accepts sign-ins for localhost, its onion address and this machine's own addresses. If clients reach it by any other name (a LAN hostname, a MagicDNS name, a TLS proxy's domain, or the host's address when torii runs in Docker), add that to private_hosts, or set service_url to the public wss:// URL, or every AUTH will be refused.",
+            "config: NOTE listen_addr={:?} is not loopback, and neither service_url nor private_hosts is set. torii accepts sign-ins for localhost, its onion address and this machine's own addresses. If clients reach it by any other name (a LAN hostname, a MagicDNS name, a TLS proxy's domain, or the host's address when torii runs in Docker), add that to private_hosts, or set service_url to the public wss:// URL, or every AUTH will be refused.",
             cfg.listen_addr
         );
     }
     if let Some(note) = cfg.cap_warning() {
-        eprintln!("{note}");
+        eprintln!("config: NOTE {note}");
     }
     for w in &cfg.warnings {
         eprintln!("config: WARNING {w}");
     }
     if cfg.member_keys().is_empty() {
         eprintln!(
-            "WARNING: no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
+            "config: WARNING no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
         );
     }
 }
@@ -298,9 +300,13 @@ async fn root(
 ) -> Response {
     if let Ok(ws) = ws {
         let ticket = ticket.map(|axum::Extension(t)| t);
-        let Some(slot) = state.conn_limit.acquire(peer.ip(), &headers) else {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        };
+        // Through a trusted proxy, the client is the address it forwards.
+        let client = state.cfg.proxies.client_ip(peer.ip(), &headers);
+        if let Some(t) = &ticket
+            && client != peer.ip().to_canonical()
+        {
+            t.forwarded_for(client);
+        }
         // A bigger message ends the connection
         // before it is buffered, AUTH or not.
         return ws
@@ -308,7 +314,6 @@ async fn root(
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
                 conn::serve(socket, state, ticket).await;
-                drop(slot);
             });
     }
     let wants_nip11 = headers
@@ -412,7 +417,7 @@ async fn upgrade_from_0_38(
         });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        serve::serve(listener, waiting, gate, async {
+        serve::serve(listener, waiting, gate, false, async {
             let _ = stopped.await;
         })
         .await
@@ -462,7 +467,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     if cfg.tor.enabled {
-        net::enable_tor(&cfg.tor.socks5);
+        net::route_via_tor(Some(&cfg.tor.socks5));
         eprintln!(
             "tor: outbound connections routed through SOCKS5 {}",
             cfg.tor.socks5
@@ -523,7 +528,6 @@ async fn main() -> anyhow::Result<()> {
         threads: Arc::default(),
         gate: gate.clone(),
         nip98: nip98::Nip98::default(),
-        conn_limit: connlimit::ConnLimiter::new(cfg.max_conns_per_ip as usize, cfg.proxies.clone()),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),
@@ -582,7 +586,17 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         cfg.listen_addr
     );
-    serve::serve(listener, app, gate, async move {
+    if let Some(addr) = cfg.tor.onion_listen() {
+        let onion = tokio::net::TcpListener::bind(&addr).await?;
+        eprintln!("tor: onion listener on {addr}, each circuit counted on its own");
+        let (app, gate) = (app.clone(), gate.clone());
+        tokio::spawn(async move {
+            if let Err(e) = serve::serve(onion, app, gate, true, std::future::pending()).await {
+                eprintln!("tor: onion listener failed: {e}");
+            }
+        });
+    }
+    serve::serve(listener, app, gate, false, async move {
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {

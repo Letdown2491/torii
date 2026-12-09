@@ -5,7 +5,7 @@
 # edited it, and applies the new settings within a few seconds. These need a
 # restart: listen_addr, data_dir, map_size_gb, max_query_limit,
 # max_conns_per_ip, trusted_proxies, service_url, private_hosts,
-# [dashboard] listen_addr, and switching [tor] off (switching it on is live).
+# [tor] onion_listen and [dashboard] listen_addr.
 # If an edit leaves the file unreadable, torii logs why, shows it on the
 # owner's Overview, and carries on with the settings it had.
 
@@ -18,10 +18,10 @@ data_dir = "./data"
 
 # The public URL clients connect to, when a TLS proxy fronts torii. Clients sign
 # their NIP-42 AUTH (and the dashboard its sign-in) for the address they used,
-# and torii only accepts addresses it knows are its own: this one, localhost,
-# its Tor onion address, this machine's own IP addresses, and private_hosts
-# below. It never takes the address from the request, which whoever connects
-# chooses. Setting this also makes the dashboard's session cookie Secure.
+# and torii only accepts addresses it knows are its own: this one (on its own
+# port only), localhost, its Tor onion address, this machine's own IP
+# addresses, and private_hosts below. It never takes the address from the
+# request, which whoever connects chooses.
 #   service_url = "wss://relay.yourdomain"
 service_url = ""
 
@@ -112,6 +112,15 @@ socks5 = "127.0.0.1:9050"
 # Docker Tor sidecar sets this for you; set it if you front torii with your own
 # Tor hidden service.
 # onion_file = "/var/lib/tor/torii/hostname"
+# Every onion visitor connects from Tor's address, so one could hold its
+# connections and crowd the others out. Give your hidden service its own port
+# here, with `HiddenServiceExportCircuitID haproxy` in torrc, and Tor tells
+# torii which circuit each connection came on: each counts against
+# max_conns_per_ip on its own. Only Tor should reach this port. The Docker setup
+# does this for you (TORII_ONION_LISTEN in docker-compose.yml). Restart to apply.
+#   torrc:   HiddenServicePort 80 127.0.0.1:3335
+#            HiddenServiceExportCircuitID haproxy
+# onion_listen = "127.0.0.1:3335"
 
 [discovery]
 # "Phone book" relays consulted only to look up each author's kind:0/3/10002

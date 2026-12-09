@@ -821,6 +821,12 @@ impl Inner {
         Ok(self.env.real_disk_size()?)
     }
 
+    /// How many events the store holds.
+    fn event_count(&self) -> Result<u64> {
+        let r = self.env.read_txn()?;
+        Ok(self.events.len(&r)?)
+    }
+
     /// Write a compacted copy of the live store into `dir` (created; must not
     /// hold a store already). Readers and writers carry on meanwhile; the copy
     /// is a consistent snapshot.
@@ -1247,7 +1253,9 @@ impl Store {
         }
 
         let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut had = 0;
         if let Some(live) = g.take() {
+            had = live.event_count()?;
             live.close();
         }
         let swapped = std::fs::rename(&self.dir, &old).and_then(|()| {
@@ -1270,10 +1278,21 @@ impl Store {
             }
             return Err(e.into());
         }
-        match Inner::open(&self.dir, self.map_size) {
+        let opened = Inner::open(&self.dir, self.map_size).and_then(|copy| {
+            if holds_events(&copy, had) {
+                Ok(copy)
+            } else {
+                copy.close();
+                Err(Error::Corrupt(format!(
+                    "the compacted copy is empty, but the store held {had} events"
+                )))
+            }
+        });
+        match opened {
             Ok(inner) => *g = Some(inner),
             Err(e) => {
-                // The copy won't open: put the original back.
+                // The copy won't open, or lost the events: put the
+                // original back.
                 let _ = std::fs::rename(&self.dir, &tmp);
                 std::fs::rename(&old, &self.dir)?;
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -1347,11 +1366,12 @@ fn recover_swap(dir: &Path) -> Result<()> {
     if old.join("data.mdb").exists() {
         if live {
             // Both: the swap got as far as putting the copy in place. Keep
-            // the original until the copy is known to open, rather than
-            // trusting that whatever is at `dir` is the store.
-            if !opens(dir) {
+            // the original until the copy is known to open with this
+            // schema and hold events, rather than trusting that whatever is
+            // at `dir` is the store.
+            if !opens_with_events(dir, events_in(&old).unwrap_or(0)) {
                 eprintln!(
-                    "store: {} doesn't open after an interrupted compaction; restoring the original",
+                    "store: {} doesn't open, or is empty, after an interrupted compaction; restoring the original",
                     dir.display()
                 );
                 let _ = std::fs::remove_dir_all(dir);
@@ -1367,16 +1387,32 @@ fn recover_swap(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the store at `dir` opens with this build's schema.
-fn opens(dir: &Path) -> bool {
+/// Whether the store at `dir` opens with this build's schema, and holds
+/// events if the store it replaces held `had`.
+fn opens_with_events(dir: &Path, had: u64) -> bool {
     // A small map: opening only reads, and LMDB grows the map to the file.
     match Inner::open(dir, 1 << 20) {
         Ok(i) => {
+            let ok = holds_events(&i, had);
             i.close();
-            true
+            ok
         }
         Err(_) => false,
     }
+}
+
+/// How many events the store at `dir` holds, if it opens.
+fn events_in(dir: &Path) -> Option<u64> {
+    let i = Inner::open(dir, 1 << 20).ok()?;
+    let n = i.event_count().ok();
+    i.close();
+    n
+}
+
+/// A copy of a store that held `had` events must hold some itself: an
+/// empty one means the copy went wrong, not that everything was pruned.
+fn holds_events(copy: &Inner, had: u64) -> bool {
+    had == 0 || copy.event_count().is_ok_and(|n| n > 0)
 }
 
 /// Which index prefixes to walk for a filter (ids are handled before this).

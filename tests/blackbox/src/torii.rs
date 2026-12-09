@@ -57,6 +57,8 @@ pub struct ToriiConfig {
     /// `TORII_TEST_SHORT_TIMEOUTS`: a 2 s header timeout and a 3 s sign-in
     /// deadline, for the tests about them.
     pub short_timeouts: bool,
+    /// Extra environment for the torii process, such as `TORII_ENV_FILE`.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for ToriiConfig {
@@ -78,6 +80,7 @@ impl Default for ToriiConfig {
             thread_completion: false,
             comment_backfill: false,
             short_timeouts: false,
+            env: Vec::new(),
         }
     }
 }
@@ -207,7 +210,7 @@ fn binary() -> PathBuf {
     }
 }
 
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
@@ -264,6 +267,7 @@ impl Torii {
         if self.config.short_timeouts {
             cmd.env("TORII_TEST_SHORT_TIMEOUTS", "1");
         }
+        cmd.envs(self.config.env.iter().map(|(k, v)| (k, v)));
         let child = cmd
             .arg("--config")
             .arg(self.config_path())

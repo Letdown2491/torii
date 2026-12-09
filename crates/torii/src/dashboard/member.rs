@@ -610,8 +610,7 @@ struct ImportCounts {
 struct TrustBody {
     #[serde(default)]
     pubkey: String,
-    #[serde(default)]
-    mode: String,
+    mode: crate::scope::TrustMode,
 }
 
 #[derive(Serialize)]
@@ -651,15 +650,12 @@ pub async fn trust(
     let view = d.app.view.clone();
     if method == Method::POST {
         let Ok(b) = serde_json::from_slice::<TrustBody>(&body[..body.len().min(4 << 10)]) else {
-            return text_error(StatusCode::BAD_REQUEST, "malformed body");
+            return text_error(StatusCode::BAD_REQUEST, "malformed body or invalid mode");
         };
         let Ok(target) = PublicKey::parse(&b.pubkey) else {
             return text_error(StatusCode::BAD_REQUEST, "invalid pubkey");
         };
-        if !matches!(b.mode.as_str(), "allow" | "block" | "clear") {
-            return text_error(StatusCode::BAD_REQUEST, "invalid mode");
-        }
-        if !view.set_trust(pk, target, &b.mode) {
+        if !view.set_trust(pk, target, b.mode) {
             return text_error(StatusCode::CONFLICT, "trust list is full (max 5000)");
         }
         if let Err(e) =
@@ -671,7 +667,7 @@ pub async fn trust(
             );
         }
         // Their mentions were held back from hydration; fetch for them now.
-        if b.mode == "allow" {
+        if b.mode == crate::scope::TrustMode::Allow {
             for ev in tokio::task::block_in_place(|| view.held_mentions(pk, target, 200)) {
                 d.app.hydrator.enqueue(&ev);
             }

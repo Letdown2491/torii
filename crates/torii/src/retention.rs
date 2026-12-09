@@ -323,7 +323,11 @@ mod tests {
         cfg.retention.global_max_gb = 12;
         assert!(cfg.cap_warning().is_some());
         cfg.retention.global_max_gb = 10;
+        assert!(cfg.cap_warning().is_some(), "a cap equal to the map");
+        cfg.retention.global_max_gb = 9;
         assert!(cfg.cap_warning().is_none());
+        cfg.retention.global_max_gb = 0;
+        assert!(cfg.cap_warning().is_none(), "no cap");
     }
 
     #[test]

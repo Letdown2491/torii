@@ -14,6 +14,8 @@ mod archive;
 mod threads;
 mod wot;
 
+pub use wot::TrustMode;
+
 use crate::kinds;
 use crate::util::Shared as _;
 use torii_store::{Cursor, Part, Reader, Store, Stub};

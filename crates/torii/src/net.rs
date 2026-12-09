@@ -51,9 +51,16 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TOR: RwLock<Option<String>> = RwLock::new(None);
 
-/// Route every later dial through the SOCKS5 proxy at `addr`.
-pub fn enable_tor(addr: &str) {
-    *TOR.writing() = Some(addr.to_string());
+/// Route every later dial through the SOCKS5 proxy at `addr`, or, with
+/// None, directly. True if that changed anything.
+pub fn route_via_tor(addr: Option<&str>) -> bool {
+    let new = addr.map(str::to_string);
+    let mut g = TOR.writing();
+    if *g == new {
+        return false;
+    }
+    *g = new;
+    true
 }
 
 /// The SOCKS5 proxy dials go through, when Tor is on.

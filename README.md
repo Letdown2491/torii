@@ -51,7 +51,7 @@ curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 
 ## Changing settings
 
-The dashboard's Settings write to the config file, and torii also notices when you edit the file by hand. Either way, the new settings apply within a few seconds, with no restart. A few need one: `listen_addr`, `data_dir`, `map_size_gb`, `max_query_limit`, `max_conns_per_ip`, `trusted_proxies`, `service_url`, `private_hosts`, the dashboard's own `listen_addr`, and switching Tor off (switching it on is live). Under Docker, a new `TORII_BIND` applies on the next `docker compose up -d`.
+The dashboard's Settings write to the config file, and torii also notices when you edit the file by hand. Either way, the new settings apply within a few seconds, with no restart. A few need one: `listen_addr`, `data_dir`, `map_size_gb`, `max_query_limit`, `max_conns_per_ip`, `trusted_proxies`, `service_url`, `private_hosts`, `[tor] onion_listen` and the dashboard's own `listen_addr`. Under Docker, a new `TORII_BIND` applies on the next `docker compose up -d`.
 
 If an edit leaves the file unreadable, torii keeps the settings it had, logs why, and shows the problem on the owner's Overview.
 
