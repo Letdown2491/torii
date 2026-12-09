@@ -1,6 +1,7 @@
 //! One websocket connection: NIP-42 auth, the member gate, and REQ / EVENT /
 //! COUNT / NEG-* handling. All reads go through [`View`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -270,72 +271,14 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Handled {
 
 /// Every message but EVENT.
 fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
-    let view = &state.view;
     match msg {
-        ClientMessage::Auth(ev) => {
-            let ok = check_auth(s, &state.own, &ev);
-            let ok = ok.and_then(|()| {
-                if !s.authed.contains(&ev.pubkey) && s.authed.len() >= MAX_AUTHED {
-                    return Err(format!(
-                        "restricted: at most {MAX_AUTHED} keys per connection"
-                    ));
-                }
-                Ok(())
-            });
-            if ok.is_ok() && !s.authed.contains(&ev.pubkey) {
-                s.authed.push(ev.pubkey);
-            }
-            vec![json!([
-                "OK",
-                ev.id,
-                ok.is_ok(),
-                ok.err().unwrap_or_default()
-            ])]
-        }
+        ClientMessage::Auth(ev) => auth(s, state, &ev),
         // Taken by `handle` above.
         ClientMessage::Event(_) => Vec::new(),
         ClientMessage::Req {
             subscription_id,
             filters,
-        } => {
-            let sub = subscription_id.to_string();
-            // NIP-01: a REQ replaces any subscription with the same id,
-            // whatever becomes of the new one.
-            s.subs.remove(&sub);
-            let ms = match s.members(view) {
-                Ok(ms) => ms,
-                Err(g) => return closed(s, &sub, &g, "read from"),
-            };
-            let mut out = Vec::new();
-            // NIP-67: "finish" when every filter came back short of its page,
-            // so nothing that matched was left out.
-            let mut finished = true;
-            for f in &filters {
-                match view.read(&ms, f) {
-                    Ok(evs) => {
-                        finished &= matches_nothing(f) || evs.len() < view.page_limit(f);
-                        out.extend(evs.into_iter().map(|ev| json!(["EVENT", sub, ev])));
-                    }
-                    Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")])],
-                }
-            }
-            out.push(if finished {
-                json!(["EOSE", sub, ["finish"]])
-            } else {
-                json!(["EOSE", sub])
-            });
-            // A by-id REQ needs no live listener, and nor does a filter that
-            // can match nothing.
-            let live: Vec<Filter> = filters
-                .into_iter()
-                .map(|f| f.into_owned())
-                .filter(|f| f.ids.is_none() && !matches_nothing(f))
-                .collect();
-            if !live.is_empty() {
-                s.subs.insert(sub, live);
-            }
-            out
-        }
+        } => req(s, &state.view, subscription_id.to_string(), filters),
         ClientMessage::Close(id) => {
             s.subs.remove(&id.to_string());
             Vec::new()
@@ -343,63 +286,143 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<Value> {
         ClientMessage::Count {
             subscription_id,
             filter,
-        } => {
-            let sub = subscription_id.to_string();
-            match s.members(view) {
-                Ok(ms) => match view.count(&ms, &filter) {
-                    Ok(n) => vec![json!(["COUNT", sub, {"count": n}])],
-                    Err(e) => vec![json!(["CLOSED", sub, format!("error: {e}")])],
-                },
-                Err(g) => closed(s, &sub, &g, "count on"),
-            }
-        }
+        } => count(s, &state.view, subscription_id.to_string(), &filter),
         ClientMessage::NegOpen {
             subscription_id,
             filter,
             initial_message,
-        } => {
-            let sub = subscription_id.to_string();
-            let ms = match s.members(view) {
-                Ok(ms) => ms,
-                Err(g) => return closed(s, &sub, &g, "sync with"),
-            };
-            match neg_open(view, &ms, &filter, &initial_message) {
-                Ok((neg, reply)) => {
-                    s.neg.insert(sub.clone(), neg);
-                    vec![json!(["NEG-MSG", sub, reply])]
-                }
-                Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
-            }
-        }
+        } => neg_open_msg(
+            s,
+            &state.view,
+            subscription_id.to_string(),
+            &filter,
+            &initial_message,
+        ),
         ClientMessage::NegMsg {
             subscription_id,
             message,
-        } => {
-            let sub = subscription_id.to_string();
-            // The session was opened by a member; re-check in case of a ban.
-            if let Err(g) = s.members(view) {
-                s.neg.remove(&sub);
-                return closed(s, &sub, &g, "sync with");
-            }
-            let Some(neg) = s.neg.get_mut(&sub) else {
-                return vec![json!([
-                    "NEG-ERR",
-                    sub,
-                    "closed: no such negentropy session"
-                ])];
-            };
-            match hex::decode(message.as_ref())
-                .map_err(|e| e.to_string())
-                .and_then(|b| neg.reconcile(&b).map_err(|e| format!("{e:?}")))
-            {
-                Ok(reply) => vec![json!(["NEG-MSG", sub, hex::encode(reply)])],
-                Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
-            }
-        }
+        } => neg_msg(s, &state.view, subscription_id.to_string(), &message),
         ClientMessage::NegClose { subscription_id } => {
             s.neg.remove(&subscription_id.to_string());
             Vec::new()
         }
+    }
+}
+
+/// NIP-42 AUTH: one more key on this connection, up to [`MAX_AUTHED`].
+fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<Value> {
+    let ok = check_auth(s, &state.own, ev).and_then(|()| {
+        if !s.authed.contains(&ev.pubkey) && s.authed.len() >= MAX_AUTHED {
+            return Err(format!(
+                "restricted: at most {MAX_AUTHED} keys per connection"
+            ));
+        }
+        Ok(())
+    });
+    if ok.is_ok() && !s.authed.contains(&ev.pubkey) {
+        s.authed.push(ev.pubkey);
+    }
+    vec![json!([
+        "OK",
+        ev.id,
+        ok.is_ok(),
+        ok.err().unwrap_or_default()
+    ])]
+}
+
+/// REQ: the stored events each filter matches, EOSE, and a live
+/// subscription for the filters that can still match something new.
+fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>) -> Vec<Value> {
+    // NIP-01: a REQ replaces any subscription with the same id, whatever
+    // becomes of the new one.
+    s.subs.remove(&sub);
+    let ms = match s.members(view) {
+        Ok(ms) => ms,
+        Err(g) => return closed(s, &sub, &g, "read from"),
+    };
+    let mut out = Vec::new();
+    // NIP-67: "finish" when every filter came back short of its page, so
+    // nothing that matched was left out.
+    let mut finished = true;
+    for f in &filters {
+        match view.read(&ms, f) {
+            Ok(evs) => {
+                finished &= matches_nothing(f) || evs.len() < view.page_limit(f);
+                out.extend(evs.into_iter().map(|ev| json!(["EVENT", sub, ev])));
+            }
+            Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")])],
+        }
+    }
+    out.push(if finished {
+        json!(["EOSE", sub, ["finish"]])
+    } else {
+        json!(["EOSE", sub])
+    });
+    // A by-id REQ needs no live listener, and nor does a filter that can
+    // match nothing.
+    let live: Vec<Filter> = filters
+        .into_iter()
+        .map(|f| f.into_owned())
+        .filter(|f| f.ids.is_none() && !matches_nothing(f))
+        .collect();
+    if !live.is_empty() {
+        s.subs.insert(sub, live);
+    }
+    out
+}
+
+/// NIP-45 COUNT.
+fn count(s: &Session, view: &View, sub: String, filter: &Filter) -> Vec<Value> {
+    match s.members(view) {
+        Ok(ms) => match view.count(&ms, filter) {
+            Ok(n) => vec![json!(["COUNT", sub, {"count": n}])],
+            Err(e) => vec![json!(["CLOSED", sub, format!("error: {e}")])],
+        },
+        Err(g) => closed(s, &sub, &g, "count on"),
+    }
+}
+
+/// NIP-77 NEG-OPEN: a negentropy session over what this connection may read.
+fn neg_open_msg(
+    s: &mut Session,
+    view: &View,
+    sub: String,
+    filter: &Filter,
+    init_hex: &str,
+) -> Vec<Value> {
+    let ms = match s.members(view) {
+        Ok(ms) => ms,
+        Err(g) => return closed(s, &sub, &g, "sync with"),
+    };
+    match neg_open(view, &ms, filter, init_hex) {
+        Ok((neg, reply)) => {
+            s.neg.insert(sub.clone(), neg);
+            vec![json!(["NEG-MSG", sub, reply])]
+        }
+        Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
+    }
+}
+
+/// NIP-77 NEG-MSG: the next round of an open session.
+fn neg_msg(s: &mut Session, view: &View, sub: String, message: &str) -> Vec<Value> {
+    // The session was opened by a member; re-check in case of a ban.
+    if let Err(g) = s.members(view) {
+        s.neg.remove(&sub);
+        return closed(s, &sub, &g, "sync with");
+    }
+    let Some(neg) = s.neg.get_mut(&sub) else {
+        return vec![json!([
+            "NEG-ERR",
+            sub,
+            "closed: no such negentropy session"
+        ])];
+    };
+    match hex::decode(message)
+        .map_err(|e| e.to_string())
+        .and_then(|b| neg.reconcile(&b).map_err(|e| format!("{e:?}")))
+    {
+        Ok(reply) => vec![json!(["NEG-MSG", sub, hex::encode(reply)])],
+        Err(e) => vec![json!(["NEG-ERR", sub, format!("error: {e}")])],
     }
 }
 

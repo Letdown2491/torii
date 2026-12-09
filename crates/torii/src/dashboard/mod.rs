@@ -8,6 +8,7 @@
 pub mod auth;
 mod import;
 mod member;
+mod settings;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,7 @@ use serde_json::{Value, json};
 
 use crate::AppState;
 use crate::config::{self, Config};
-use crate::kinds::{GIFT_WRAP, TIER_LONG, TIER_MEDIA, TIER_NOTES};
+use crate::kinds::GIFT_WRAP;
 use auth::{Role, Sessions, session_token};
 
 const INDEX_HTML: &str = include_str!("index.html");
@@ -819,88 +820,6 @@ async fn control(
     json_ok(json!({"status": "started"}))
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct SettingsMember {
-    #[serde(default)]
-    pubkey: String,
-    #[serde(default)]
-    ingest: bool,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct SettingsRetention {
-    notes: i64,
-    media: i64,
-    #[serde(rename = "longform")]
-    long_form: i64,
-    #[serde(rename = "defaultDays")]
-    default_days: i64,
-    #[serde(rename = "gcMinutes")]
-    gc_minutes: i64,
-    #[serde(rename = "globalGB")]
-    global_gb: i64,
-    #[serde(rename = "notesForever")]
-    notes_forever: bool,
-    #[serde(rename = "mediaForever")]
-    media_forever: bool,
-    #[serde(rename = "longForever")]
-    long_forever: bool,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
-struct SettingsTor {
-    enabled: bool,
-    socks5: String,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct SettingsAdvanced {
-    refresh_minutes: i64,
-    initial_lookback_hours: i64,
-    backfill_page_size: i64,
-    backfill_max_pages: i64,
-    reconcile_hours: i64,
-    max_authors_per_req: i64,
-    negentropy_sync: bool,
-    avoid_dead_relays: bool,
-    wot_inbox: bool,
-    thread_completion: bool,
-    comment_backfill: bool,
-}
-
-/// The settings page's form, as Go torii's settingsPayload.
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Settings {
-    members: Option<Vec<SettingsMember>>,
-    kinds: Option<Vec<i64>>,
-    retention: Option<SettingsRetention>,
-    tor: Option<SettingsTor>,
-    discovery: Option<Vec<String>>,
-    owner: String,
-    advanced: Option<SettingsAdvanced>,
-    wot_size: usize,
-    /// What torii ingests when no kinds are set, so the page can offer a
-    /// toggle for each even when it's off. Sent, never read.
-    default_kinds: Vec<u16>,
-}
-
-fn tier_days(cfg: &Config, kind: u16) -> u64 {
-    cfg.retention
-        .tiers
-        .iter()
-        .flatten()
-        .find(|t| t.kinds.contains(&kind))
-        .map_or(cfg.retention.default_days, |t| t.days)
-}
-
-fn all_kept(cfg: &Config, group: &[u16]) -> bool {
-    !group.is_empty() && group.iter().all(|k| cfg.retention.keep_forever.contains(k))
-}
-
 /// The owner's settings: GET to read, POST to save and apply.
 async fn settings(
     State(d): State<Arc<Dash>>,
@@ -912,209 +831,23 @@ async fn settings(
         Ok(x) => x,
         Err(r) => return r,
     };
-    if method == Method::POST {
-        return save_settings(&d, &cfg, &body);
+    if method != Method::POST {
+        return json_ok(settings::Settings::of(&cfg, d.app.view.wot_size(&pk)));
     }
-    let i = &cfg.ingest;
-    let r = &cfg.retention;
-    let as_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    let p = Settings {
-        members: (!cfg.members.is_empty()).then(|| {
-            cfg.members
-                .iter()
-                .map(|m| SettingsMember {
-                    pubkey: m.pubkey.clone(),
-                    ingest: m.ingest != Some(false),
-                })
-                .collect()
-        }),
-        kinds: Some(i.kinds.iter().map(|k| i64::from(*k)).collect()),
-        retention: Some(SettingsRetention {
-            notes: as_i64(tier_days(&cfg, TIER_NOTES[0])),
-            media: as_i64(tier_days(&cfg, TIER_MEDIA[0])),
-            long_form: as_i64(tier_days(&cfg, TIER_LONG[0])),
-            default_days: as_i64(r.default_days),
-            gc_minutes: as_i64(r.gc_interval_minutes),
-            global_gb: as_i64(r.global_max_gb),
-            notes_forever: all_kept(&cfg, &TIER_NOTES),
-            media_forever: all_kept(&cfg, &TIER_MEDIA),
-            long_forever: all_kept(&cfg, &TIER_LONG),
-        }),
-        tor: Some(SettingsTor {
-            enabled: cfg.tor.enabled,
-            socks5: cfg.tor.socks5.clone(),
-        }),
-        discovery: Some(cfg.discovery.relays.clone()),
-        owner: cfg.owner().map(|o| o.to_hex()).unwrap_or_default(),
-        advanced: Some(SettingsAdvanced {
-            refresh_minutes: as_i64(i.refresh_minutes),
-            initial_lookback_hours: as_i64(i.initial_lookback_hours),
-            backfill_page_size: i.backfill_page_size as i64,
-            backfill_max_pages: i.backfill_max_pages as i64,
-            reconcile_hours: as_i64(i.reconcile_hours),
-            max_authors_per_req: i.max_authors_per_req as i64,
-            negentropy_sync: i.negentropy_sync,
-            avoid_dead_relays: i.avoid_dead_relays,
-            wot_inbox: i.wot_inbox != Some(false),
-            thread_completion: i.thread_completion != Some(false),
-            comment_backfill: i.comment_backfill != Some(false),
-        }),
-        wot_size: d.app.view.wot_size(&pk),
-        default_kinds: crate::kinds::DEFAULT_INGEST.to_vec(),
-    };
-    json_ok(p)
-}
-
-fn save_settings(d: &Dash, cfg: &Config, body: &[u8]) -> Response {
     if body.len() > 256 << 10 {
         return text_error(StatusCode::BAD_REQUEST, "bad request: body too large");
     }
-    let p: Settings = match serde_json::from_slice(body) {
+    let form: settings::Settings = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
     };
-    // A malformed key would write a config that fails to load on restart.
-    // No members in the body leaves them as they are; only a list replaces
-    // them.
-    // No kinds in the file means the defaults, so an empty list can't be
-    // saved: it would switch everything back on at the next load.
-    if p.kinds.as_ref().is_some_and(Vec::is_empty) {
-        return text_error(
-            StatusCode::BAD_REQUEST,
-            "switch on at least one kind; with none, torii would ingest the defaults",
-        );
+    if let Err(e) = form.check() {
+        return text_error(StatusCode::BAD_REQUEST, &e);
     }
-    let members = p.members;
-    for m in members.iter().flatten() {
-        if let Err(e) = PublicKey::parse(&m.pubkey) {
-            return text_error(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid member pubkey {}: {e}", m.pubkey),
-            );
-        }
-    }
-    // Zero or negative falls back to the default on load, as in Go torii; the
-    // file stores 0 for both, since the port reads counts as unsigned. A part
-    // of the form that isn't in the body leaves its settings as they are.
-    use toml_edit::{Item, value};
-    let n = |v: i64| value(v.max(0));
-    let kinds = |ks: &[u16]| {
-        value(
-            ks.iter()
-                .map(|k| i64::from(*k))
-                .collect::<toml_edit::Array>(),
-        )
-    };
-    let edited = config::edit(&cfg.path, |doc| {
-        if let Some(members) = &members {
-            let list: Vec<(PublicKey, Option<bool>)> = members
-                .iter()
-                .filter_map(|m| {
-                    PublicKey::parse(&m.pubkey)
-                        .ok()
-                        .map(|pk| (pk, Some(m.ingest)))
-                })
-                .collect();
-            config::set_members(doc, &list);
-        }
-        if let Some(ks) = &p.kinds {
-            let ingest_kinds: Vec<u16> = ks.iter().filter_map(|k| u16::try_from(*k).ok()).collect();
-            config::table(doc, "ingest")["kinds"] = kinds(&ingest_kinds);
-        }
-        if let Some(adv) = &p.advanced {
-            let ing = config::table(doc, "ingest");
-            ing["refresh_minutes"] = n(adv.refresh_minutes);
-            ing["initial_lookback_hours"] = n(adv.initial_lookback_hours);
-            ing["backfill_page_size"] = n(adv.backfill_page_size);
-            ing["backfill_max_pages"] = n(adv.backfill_max_pages);
-            ing["reconcile_hours"] = n(adv.reconcile_hours);
-            ing["max_authors_per_req"] = n(adv.max_authors_per_req);
-            ing["negentropy_sync"] = value(adv.negentropy_sync);
-            ing["avoid_dead_relays"] = value(adv.avoid_dead_relays);
-            ing["wot_inbox"] = value(adv.wot_inbox);
-            ing["thread_completion"] = value(adv.thread_completion);
-            ing["comment_backfill"] = value(adv.comment_backfill);
-        }
-        if let Some(ret) = &p.retention {
-            let r = config::table(doc, "retention");
-            // The form's three tiers replace their own entries; any other
-            // tier written by hand stays.
-            let builtins = [
-                (ret.notes, &TIER_NOTES[..]),
-                (ret.media, &TIER_MEDIA[..]),
-                (ret.long_form, &TIER_LONG[..]),
-            ];
-            let mut tiers = r
-                .get("tiers")
-                .cloned()
-                .and_then(|i| i.into_array_of_tables().ok())
-                .unwrap_or_default();
-            let mut done = [false; 3];
-            for t in tiers.iter_mut() {
-                let first = t
-                    .get("kinds")
-                    .and_then(Item::as_array)
-                    .and_then(|a| a.get(0))
-                    .and_then(toml_edit::Value::as_integer);
-                if let Some(i) = builtins
-                    .iter()
-                    .position(|(_, ks)| first == Some(i64::from(ks[0])))
-                {
-                    t["days"] = n(builtins[i].0);
-                    t["kinds"] = kinds(builtins[i].1);
-                    done[i] = true;
-                }
-            }
-            for (i, (days, ks)) in builtins.iter().enumerate() {
-                if !done[i] {
-                    let mut t = toml_edit::Table::new();
-                    t["days"] = n(*days);
-                    t["kinds"] = kinds(ks);
-                    tiers.push(t);
-                }
-            }
-            r.insert("tiers", Item::ArrayOfTables(tiers));
-            r["global_max_gb"] = n(ret.global_gb);
-            r["default_days"] = n(ret.default_days);
-            r["gc_interval_minutes"] = n(ret.gc_minutes);
-            // The form's "keep forever" boxes cover its own tiers; other kinds
-            // pinned by hand stay pinned.
-            let ours: Vec<u16> = builtins
-                .iter()
-                .flat_map(|(_, ks)| ks.iter().copied())
-                .collect();
-            let mut keep: Vec<u16> = cfg
-                .retention
-                .keep_forever
-                .iter()
-                .copied()
-                .filter(|k| !ours.contains(k))
-                .collect();
-            for (on, group) in [
-                (ret.notes_forever, &TIER_NOTES[..]),
-                (ret.media_forever, &TIER_MEDIA[..]),
-                (ret.long_forever, &TIER_LONG[..]),
-            ] {
-                if on {
-                    keep.extend_from_slice(group);
-                }
-            }
-            r["keep_forever"] = kinds(&keep);
-        }
-        if let Some(t) = &p.tor {
-            let tor = config::table(doc, "tor");
-            tor["enabled"] = value(t.enabled);
-            if !t.socks5.is_empty() {
-                tor["socks5"] = value(t.socks5.clone());
-            }
-        }
-        if let Some(relays) = &p.discovery {
-            config::table(doc, "discovery")["relays"] =
-                value(relays.iter().cloned().collect::<toml_edit::Array>());
-        }
+    if let Err(e) = config::edit(&cfg.path, |doc| {
+        form.apply(doc, &cfg);
         Ok(())
-    });
-    if let Err(e) = edited {
+    }) {
         return text_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("could not write config: {e}"),
