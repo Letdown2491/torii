@@ -68,6 +68,8 @@ pub struct Totals {
     pub productive: usize,
     pub dead: usize,
     pub events: u64,
+    /// Relays that have sent all they had (EOSE) or turned out dead weight.
+    pub answered: usize,
 }
 
 impl Profiler {
@@ -168,9 +170,13 @@ impl Profiler {
             productive: 0,
             dead: 0,
             events: 0,
+            answered: 0,
         };
         for s in self.snapshot() {
             t.relays += 1;
+            if s.eosed || s.dead_weight() {
+                t.answered += 1;
+            }
             t.events += s.events;
             if s.events > 0 {
                 t.productive += 1;

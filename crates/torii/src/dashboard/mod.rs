@@ -678,6 +678,9 @@ struct StatsResponse {
     series: Option<Vec<u32>>,
     kinds: Option<Vec<KindCount>>,
     relay_rows: Option<Vec<Value>>,
+    /// The first pass after setup, while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warmup: Option<crate::stats::Warmup>,
     /// The move from 0.38's store, while there's something to tell the owner.
     #[serde(skip_serializing_if = "Option::is_none")]
     upgrade: Option<Value>,
@@ -732,8 +735,14 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         members: cfg.member_keys().len(),
         ..Default::default()
     };
+    out.warmup = d.app.warmup.view(d.app.ingest_stats.ingested());
     let view = d.app.view.clone();
     if Role::of(&cfg, &pk) < Role::Owner {
+        // A member sees that torii is busy, not how much the others follow.
+        out.warmup = out.warmup.map(|w| crate::stats::Warmup {
+            stage: w.stage,
+            ..Default::default()
+        });
         // A member sees only their own numbers.
         let Some(m) = view.access().admit(pk) else {
             return text_error(StatusCode::UNAUTHORIZED, "unauthorized");

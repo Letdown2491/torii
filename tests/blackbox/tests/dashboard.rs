@@ -3,6 +3,7 @@
 //! relay's and changes its settings, which apply live and survive a restart.
 
 use serde_json::{json, Value};
+use std::time::Duration;
 use torii_blackbox::dashboard::Dash;
 use torii_blackbox::http::nip86;
 use torii_blackbox::*;
@@ -510,4 +511,47 @@ async fn the_bind_is_saved_into_a_mounted_env_file() {
     assert!(r.text.contains("docker compose up -d"), "{}", r.text);
     let after = std::fs::read_to_string(&env).unwrap();
     assert_eq!(after, "# the host's settings\nTORII_BIND=0.0.0.0\nTORII_PORT=3334\n");
+}
+
+#[tokio::test]
+async fn the_overview_shows_the_first_warm_up_until_it_ends() {
+    let (owner, member, f) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (disc, f_write) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&follow_list(&owner, &[&f]));
+    disc.seed(&relay_list(&f, &[&f_write.url], &[]));
+    // F's relay sends nothing and never says it's done, which holds the
+    // warm-up in its last step until torii writes the relay off as dead
+    // weight (20 s without an event).
+    f_write.withhold_eose(true);
+    let mut t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner).discovery(&[&disc.url])).await;
+
+    let o = Dash::signed_in(&t, &owner).await;
+    let w = eventually(ROUTE, "the warm-up fetching history", || async {
+        let w = o.get("/api/stats").await.json()["warmup"].clone();
+        (w["stage"] == "history").then_some(w)
+    })
+    .await;
+    // Both members and F; F's relay list was found; F's relay hasn't answered.
+    assert_eq!(w["members"], 2, "{w}");
+    assert_eq!(w["follows"], 3, "{w}");
+    assert_eq!(w["relayLists"], 1, "{w}");
+    assert!(w["answered"].as_u64() < w["relays"].as_u64(), "{w}");
+
+    // A member sees that torii is busy, but none of the relay's numbers.
+    let m = Dash::signed_in(&t, &member).await.get("/api/stats").await.json();
+    assert_eq!(m["warmup"]["stage"], "history", "{m}");
+    for k in ["members", "follows", "relayLists", "relays"] {
+        assert_eq!(m["warmup"][k], 0, "a member saw the warm-up's {k}: {m}");
+    }
+
+    eventually(Duration::from_secs(60), "the warm-up to end", || async {
+        o.get("/api/stats").await.json().get("warmup").is_none().then_some(())
+    })
+    .await;
+
+    // It ran once: a restart doesn't show it again.
+    t.restart().await;
+    t.wait_log("ingest: live feed", 2).await;
+    let s = Dash::signed_in(&t, &owner).await.get("/api/stats").await.json();
+    assert!(s.get("warmup").is_none(), "the warm-up came back after a restart: {s}");
 }

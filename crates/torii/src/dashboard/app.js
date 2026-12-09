@@ -28,11 +28,33 @@ async function tick(){
   $('tor-sep').hidden = !d.tor; $('tor-foot').hidden = !d.tor; // footer reflects real Tor state
   renderOverview(d);
   renderUpgrade(d.upgrade);
+  renderWarmup(d.warmup);
   const cw=d.configWarnings||[]; $('cfgwarn').hidden=!cw.length;
   $('cfgwarn-text').innerHTML=cw.map(esc).join('<br>');
   // Operational widgets (fleet, kinds, sparkline) are the owner's Sources tab;
   // a scoped member payload carries none of that data, so skip them.
   if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
+}
+// The first pass after setup: what torii is doing while the dashboard is
+// still empty. Members get the steps without the relay's numbers.
+function renderWarmup(w){
+  $('warmup').hidden=!w; if(!w) return;
+  const order=['follows','relayLists','history'], at=order.indexOf(w.stage);
+  const counted=w.follows>0;
+  const steps=[
+    ['Find who the members follow', counted&&at>0 ? fmt(w.follows)+' accounts' : ''],
+    ['Look up where they post', counted ? fmt(Math.min(w.checked,w.follows))+' of '+fmt(w.follows)+' checked, '+fmt(w.relayLists)+' relay lists found' : ''],
+    ['Fetch the last '+(w.lookbackHours||'few')+' hours', counted&&at===2 ? fmt(w.answered)+' of '+fmt(w.relays)+' relays done, '+fmt(w.events)+' events stored' : ''],
+  ];
+  $('warmup-steps').innerHTML=steps.map(([label,detail],i)=>{
+    const st=i<at?'done':i===at?'now':'next';
+    return '<li class="'+st+'"><span>'+esc(label)+'</span>'+(detail&&i<=at?' <span class="dim">'+esc(detail)+'</span>':'')+'</li>';
+  }).join('');
+  // Finding follows is quick; looking up relays and fetching history split the rest.
+  // Without the numbers (a member's view) there's no progress to show.
+  $('warmup-fill').parentElement.hidden=!counted;
+  const p=at<=0?0.05:at===1?0.1+0.3*Math.min(1,w.checked/w.follows):0.4+0.6*(w.relays?Math.min(1,w.answered/w.relays):0);
+  $('warmup-fill').style.width=Math.round(p*100)+'%';
 }
 // The owner's note about the move from 0.38's event store.
 function renderUpgrade(u){
