@@ -3,7 +3,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["tests/blackbox"]
+exclude = ["tests/blackbox", "bench/relaybench"]
 
 [workspace.package]
 version = "0.39.0"

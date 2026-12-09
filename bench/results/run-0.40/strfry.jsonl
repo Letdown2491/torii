@@ -1,0 +1,14 @@
+{"test":"image","image":"docker.io/dockurr/strfry:latest","id":"4683ff03ff2fcd11a2cf50b624437bcf5fdd4eead8f4570ca1c28f8030f9a53d"}
+{"test":"startup","secs":0.26}
+{"events":50.0,"p50_ms":0.591008,"p99_ms":0.850125,"query":"author_timeline","test":"query"}
+{"events":500.0,"p50_ms":7.918270999999999,"p99_ms":10.328821,"query":"feed_500_authors","test":"query"}
+{"events":20.0,"p50_ms":0.438263,"p99_ms":0.703525,"query":"ids_20","test":"query"}
+{"events":97.07,"p50_ms":1.060351,"p99_ms":1.63355,"query":"mentions","test":"query"}
+{"events":100.0,"p50_ms":2.143541,"p99_ms":2.640052,"query":"profiles_100","test":"query"}
+{"events":100.0,"p50_ms":0.933726,"p99_ms":1.363328,"query":"recent_kind1","test":"query"}
+{"events":2.25,"p50_ms":0.195909,"p99_ms":0.322533,"query":"thread_replies","test":"query"}
+{"conns":32,"events_per_sec":100844.34393370764,"queries_per_sec":813.0445972156969,"test":"query_throughput"}
+{"accepted":48000,"ack_p50_ms":160.41361,"ack_p99_ms":254.15963600000003,"events":48000,"per_sec":6481.650972528362,"secs":7.405520631,"test":"write"}
+{"delivered":100000,"events":1000,"expected":100000,"max_ms":145.34118700000002,"p50_ms":95.009562,"p99_ms":134.725125,"subs":100,"test":"live"}
+{"test":"disk","bytes":447766656}
+{"test":"peak_memory","bytes":15351152}

@@ -1,0 +1,14 @@
+{"test":"image","image":"docker.io/rnostr/rnostr:latest","id":"96634b3a6cfa057b558ddb1bd1d32779056bffed9fdf0231f0139757e98f1ab5"}
+{"test":"startup","secs":0.35}
+{"events":50.0,"p50_ms":0.387976,"p99_ms":0.5155780000000001,"query":"author_timeline","test":"query"}
+{"events":500.0,"p50_ms":2.721279,"p99_ms":3.960358,"query":"feed_500_authors","test":"query"}
+{"events":20.0,"p50_ms":0.30737800000000004,"p99_ms":0.44852899999999996,"query":"ids_20","test":"query"}
+{"events":97.07,"p50_ms":0.596596,"p99_ms":0.871636,"query":"mentions","test":"query"}
+{"events":100.0,"p50_ms":0.7802129999999999,"p99_ms":1.136061,"query":"profiles_100","test":"query"}
+{"events":100.0,"p50_ms":0.506569,"p99_ms":0.710229,"query":"recent_kind1","test":"query"}
+{"events":2.25,"p50_ms":0.167902,"p99_ms":0.241795,"query":"thread_replies","test":"query"}
+{"conns":32,"events_per_sec":559643.7489467416,"queries_per_sec":4510.900796315955,"test":"query_throughput"}
+{"accepted":48000,"ack_p50_ms":111.369061,"ack_p99_ms":205.487267,"events":48000,"per_sec":7856.86623769397,"secs":6.109305994,"test":"write"}
+{"delivered":100000,"events":1000,"expected":100000,"max_ms":132.304395,"p50_ms":76.96624800000001,"p99_ms":123.794767,"subs":100,"test":"live"}
+{"test":"disk","bytes":499169664}
+{"test":"peak_memory","bytes":74973184}

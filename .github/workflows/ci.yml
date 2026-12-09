@@ -52,6 +52,13 @@ jobs:
       - name: Build torii
         run: cargo build --locked --release -p torii
 
+      - name: Keep the binary for the benchmark
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torii
+          path: target/release/torii
+          retention-days: 3
+
       # The dashboard signer's tests run the page's script in Node, which
       # needs a built-in WebSocket (Node 22 or later).
       - name: Set up Node
@@ -68,6 +75,37 @@ jobs:
         env:
           TORII_BIN: ${{ github.workspace }}/target/release/torii
         run: cargo test --locked
+
+  # A short benchmark (bench/), torii alone: fails on a large regression
+  # against bench/baseline.json, such as a delay on every reply or a disk
+  # sync per event, which no functional test notices.
+  bench:
+    needs: build-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: torii
+          path: bin
+      - name: Set up Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bench/relaybench
+      - name: Query and write phases
+        env:
+          TORII_BIN: bin/torii
+          PHASES: query write
+          RELAY_CPUS: "0-1"
+          CLIENT_CPUS: "2-3"
+          OUT: bench/results/ci
+          ENGINE: docker
+        run: |
+          chmod +x bin/torii
+          bench/run.sh torii
+          bench/check.py bench/results/ci/torii.jsonl
 
   # The oldest Rust that Cargo.toml's rust-version promises.
   msrv:
