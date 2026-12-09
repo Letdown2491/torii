@@ -261,9 +261,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let old = dir.join(OLD_DIR);
         std::fs::create_dir_all(&old).unwrap();
-        // A sparse data.mdb far larger than any disk.
+        // A sparse data.mdb far larger than any test disk: 8 TiB, within
+        // ext4's 16 TiB file limit.
+        const HUGE: u64 = 1 << 43;
         let f = std::fs::File::create(old.join("data.mdb")).unwrap();
-        f.set_len(1 << 52).unwrap();
+        f.set_len(HUGE).unwrap();
         let store = Store::open(&dir.join("store"), 1 << 20).unwrap();
 
         let e = run(&store, &dir).unwrap_err();
@@ -277,11 +279,7 @@ mod tests {
         );
         assert_eq!(note["done"], false);
         assert_eq!(note["lastError"], serde_json::Value::Null, "{note}");
-        assert_eq!(
-            Legacy::data_bytes(&old),
-            1 << 52,
-            "0.38's store was touched"
-        );
+        assert_eq!(Legacy::data_bytes(&old), HUGE, "0.38's store was touched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

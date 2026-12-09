@@ -25,7 +25,7 @@ if [ "$(basename "$engine")" = podman ]; then
 else
   args+=(--user "$(id -u):$(id -g)")
 fi
-for v in TORII_TEST_ALLOW_LOOPBACK_RELAYS TORII_TEST_SHORT_TIMEOUTS; do
+for v in TORII_TEST_ALLOW_LOOPBACK_RELAYS TORII_TEST_SHORT_TIMEOUTS TORII_ONION_LISTEN TORII_ENV_FILE TORII_BIND; do
   if [ -n "${!v:-}" ]; then args+=(-e "$v=${!v}"); fi
 done
 tests=$PPID
