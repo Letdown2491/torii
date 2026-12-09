@@ -606,6 +606,8 @@ struct StatsResponse {
     service_url: String,
     onion: String,
     tor: bool,
+    /// `[ingest] wot_inbox`, for the Overview's quick toggles.
+    wot_inbox: bool,
     members: usize,
     ingested: u64,
     authors: usize,
@@ -679,6 +681,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         service_url: cfg.service_url.clone(),
         onion: onion(&cfg),
         tor: cfg.tor.enabled,
+        wot_inbox: cfg.ingest.wot_inbox != Some(false),
         members: cfg.member_keys().len(),
         ..Default::default()
     };

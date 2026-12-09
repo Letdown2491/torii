@@ -128,15 +128,30 @@ function renderOverview(d){
   const cells = d.scoped
     ? [['following',fmt(d.following),true,'The accounts you follow. torii keeps their posts coming in for you.'],['your notes',fmt(d.notes),false,'Events you wrote that torii keeps. Your own events are never pruned.'],['your inbox',inboxVal,false,'Replies, mentions, reactions and zaps addressed to you.'+(filtered>0?' The web-of-trust filter is holding back '+filtered+' more from outside your circle.':'')]]
     : [['events stored',fmt(d.stored),true,"Every event torii holds: members' feeds and inboxes, their own archives, and DMs."],['authors',fmt(d.authors),false,'How many different people have events stored here, mostly the accounts members follow.'],
-       ['delivering',d.relays?Math.round(100*d.productive/d.relays)+'%':'-',false,"The share of relays torii reads members' follows from that have sent anything since torii connected. Quiet relays often just carry people who rarely post."],
+       ['active relays',d.relays?`${fmt(d.productive)}<small>/${fmt(d.relays)}</small>`:'-',false,"Relays torii reads members' follows from that have sent anything since torii connected, out of all it reads from. Quiet relays often just carry people who rarely post."],
        ['negentropy',neg,false,'Relays that support NIP-77 sync, out of those checked so far. With them, torii can fetch exactly the events it is missing instead of downloading everything again.'],
        dbCell(d)];
+  renderQuick(d);
   $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl"${t?` data-tip="${esc(t)}" tabindex="0"`:''}>${l}</div></div>`).join('');
   const rows=[['local','ws://'+location.host]];
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
   const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
 }
+// Quick toggles: what torii is doing right now, each linking to its section
+// in Settings. Members see the states; only the owner may change them. The
+// switches apply once #81's wiring lands; until then they show state only.
+const QUICK=[
+  ['tor','Route over Tor','aggregator',d=>d.tor,'Connect to other relays only through Tor.'],
+  ['wot','Web-of-trust inbox','advanced',d=>d.wotInbox,"Hold back inbox events from outside each member's web of trust."],
+  ['pause','Pause fetching','aggregator',d=>!!d.paused,"Stop fetching from other relays. Members' own events, the outbox and clients carry on."],
+];
+function renderQuick(d){
+  const owner=!d.scoped;
+  $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,tip])=>{ const v=!!on(d);
+    return `<div class="qt"><span class="tgl${v?' on':''}" role="switch" tabindex="-1" aria-checked="${v}" aria-disabled="true" aria-label="${esc(label)}" data-quick="${k}" title="${esc(tip)}"></span><span class="ql">${esc(label)}</span>${owner?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:''}</div>`; }).join('');
+}
+$('qtoggles').addEventListener('click',e=>{ const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab); });
 async function fetchNip11(){
   let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
   const lim=n.limitation||{};
