@@ -1,0 +1,16 @@
+{"test":"image","image":"docker.io/library/debian:trixie-slim","id":"cf7c9dcedc058a74762f2e1f01f6254e2376f3752452ddb347c1bb2a17618fd7"}
+{"test":"startup","secs":0.20}
+{"accepted":252017,"events":252017,"per_sec":10884.505719891587,"secs":23.153738579,"test":"load"}
+{"events":50.0,"p50_ms":0.561814,"p99_ms":0.831755,"query":"author_timeline","test":"query"}
+{"events":500.0,"p50_ms":4.575666,"p99_ms":5.8778809999999995,"query":"feed_500_authors","test":"query"}
+{"events":20.0,"p50_ms":0.281955,"p99_ms":0.440776,"query":"ids_20","test":"query"}
+{"events":50.84,"p50_ms":0.645625,"p99_ms":0.8700990000000001,"query":"mentions","test":"query"}
+{"events":100.0,"p50_ms":1.233001,"p99_ms":1.703111,"query":"profiles_100","test":"query"}
+{"events":100.0,"p50_ms":0.8247009999999999,"p99_ms":1.239147,"query":"recent_kind1","test":"query"}
+{"events":2.21,"p50_ms":0.167622,"p99_ms":0.312545,"query":"thread_replies","test":"query"}
+{"conns":32,"events_per_sec":489926.0585741738,"queries_per_sec":4170.383988341625,"test":"query_throughput"}
+{"accepted":48000,"ack_p50_ms":65.74512200000001,"ack_p99_ms":85.700403,"events":48000,"per_sec":15428.021143015301,"secs":3.111222078,"test":"write"}
+{"delivered":100000,"events":1000,"expected":100000,"max_ms":19.759443,"p50_ms":11.539321,"p99_ms":16.578393000000002,"subs":100,"test":"live"}
+{"test":"disk","bytes":500624305,"allocated_bytes":500563968}
+{"test":"peak_memory","bytes":141033472}
+{"test":"process_memory","peak_rss_bytes":618291200,"peak_anon_bytes":118177792}
