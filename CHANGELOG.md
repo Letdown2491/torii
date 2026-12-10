@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.41.0 (2026-12-09)
+
+A performance release: torii takes writes nearly three times as fast without stalling, uses half the memory, and shows its first warm-up on the Overview instead of an empty dashboard.
+
+**What to do.**
+
+- **Docker:** rebuild with `docker compose up -d --build`.
+- **On btrfs (optional):** new stores are created with copy-on-write off, which stops slow disk commits. An existing store keeps copy-on-write until it is next compacted, and that only happens once half of it is free space. To move it over now, stop torii and run this in its data folder: `mv store store.old && mkdir store && chattr +C store && cp --reflink=never -p store.old/* store/ && rm -r store.old`. Other filesystems need nothing.
+
+Changes:
+
+- **Writes no longer stall.** torii takes about 13,000 notes a second from 16 writers, up from about 4,900, and its slowest acknowledgements (p99) dropped from 938 ms to under 100 ms. A save no longer holds a thread while it waits for the disk, and a connection may now have 128 EVENTs waiting, up from 32. Live delivery takes about 14 ms, down from about 35.
+- **Half the memory.** torii's heap peaks at about 120 MB, down from about 240 MB, and under the benchmark's load it peaks at about 250 threads, down from 525. glibc is now limited to eight memory arenas, which costs about 6% of peak query throughput. Set `MALLOC_ARENA_MAX` to choose another limit.
+- **No copy-on-write on btrfs.** The store's folder is created with copy-on-write off, since on btrfs each disk commit took 100 ms or more, and up to 2 seconds now and then. Other filesystems are unaffected.
+- **The first warm-up shows on the Overview.** Right after setup, the Overview shows torii finding who members follow, looking up where they post, and fetching recent history, with live numbers. It ends when every relay has answered, or after three minutes, and shows only once. Members see the steps without the relay's numbers.
+- **For contributors:** `relaybench` no longer hangs when a relay stops acknowledging writes, tests wait for log lines instead of reading the log once, and heed is updated to 0.21.
+
 ## v0.40.0 (2026-12-09)
 
 A security and performance release: it fixes everything a full audit of 0.39 found, including six security advisories, and makes torii much faster at writing, replying and reading broad queries.
