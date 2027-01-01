@@ -77,6 +77,8 @@ pub enum Error {
     Meta(&'static str),
     /// A compaction swap failed and the store could not be reopened.
     Closed,
+    /// Upgrading the store's layout needs more room than its map allows.
+    UpgradeFull,
 }
 
 impl fmt::Display for Error {
@@ -86,6 +88,10 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "store: {e}"),
             Error::Corrupt(what) => write!(f, "store: corrupt event {what}"),
             Error::Closed => write!(f, "store: closed after a failed compaction swap"),
+            Error::UpgradeFull => write!(
+                f,
+                "store: upgrading to schema {SCHEMA} needs more room than the store's map allows; raise map_size_gb in the config and start torii again (nothing was changed)"
+            ),
             Error::Schema(v) => write!(f, "store: schema {v} on disk, this build reads {SCHEMA}"),
             Error::Meta(what) => write!(
                 f,
@@ -321,7 +327,10 @@ enum Ix {
     AuthorKinds,
     /// letter mark value inv_ts id -> kind
     Tags,
-    /// id -> expiration (u64), for events with a NIP-40 expiration tag.
+    /// id -> expiration (u64) kind (u16), for events with a NIP-40
+    /// expiration tag. An expiration of 0 marks an event whose body was
+    /// deleted without its index entries (it didn't decode): the index
+    /// path treats it as expired, and the sweep leaves it alone.
     Expiry,
     /// pubkey kind sha256(d) inv_ts id -> (), for addressable events.
     Addr,
@@ -410,7 +419,8 @@ impl Inner {
                     o.create_database(w, Some("addr"))?,
                 ];
                 if on_disk == 1 {
-                    upgrade_from_1(w, &t[0], &t[6], &t[7])?;
+                    upgrade_from_1(w, &t[0], &t[6], &t[7])
+                        .map_err(|e| if e.is_full() { Error::UpgradeFull } else { e })?;
                 }
                 meta.put(w, b"schema", &SCHEMA.to_be_bytes())?;
                 Ok(CommitOrAbort::<_, ()>::Commit(t))
@@ -684,30 +694,43 @@ impl Inner {
                 n += 1;
             } else if self.events.delete(&mut w, id.as_bytes())? {
                 // A body that doesn't decode: its index entries can't be
-                // worked out, but they lead nowhere once it's gone.
+                // worked out, and stay. Reads that need the body pass them
+                // over; the mark keeps counts from the index from counting
+                // them.
+                self.mark_gone(&mut w, id.as_bytes())?;
                 n += 1;
             }
-            // Keyed by id alone, so this one can go even without a body,
-            // and an expiry sweep never meets it again.
-            self.expiry.delete(&mut w, id.as_bytes())?;
         }
         w.commit()?;
         Ok(n)
     }
 
-    /// Up to `limit` ids of events whose NIP-40 expiration is before `now`,
-    /// from the expiry index.
-    fn expired_ids(&self, now: u64, limit: usize) -> Result<Vec<EventId>> {
+    /// Mark `id` in the expiry index as an event without a body (see
+    /// [`Ix::Expiry`]).
+    fn mark_gone(&self, w: &mut RwTxn, id: &[u8]) -> Result<()> {
+        self.expiry.put(w, id, &[0u8; 10])?;
+        Ok(())
+    }
+
+    /// The ids of events whose NIP-40 expiration is before `now`, except
+    /// deletion requests, in one walk of the expiry index (which holds only
+    /// events that carry an expiration). A deletion stays, expired or not:
+    /// it is what keeps the events it deleted from being stored again.
+    fn expired_ids(&self, now: u64) -> Result<Vec<EventId>> {
         let r = self.env.read_txn()?;
+        let del = Kind::EventDeletion.as_u16();
         let mut out = Vec::new();
         for item in self.expiry.iter(&r)? {
-            if out.len() == limit {
-                break;
-            }
-            let (id, exp) = item?;
-            if let (Ok(id), Ok(exp)) = (<[u8; ID]>::try_from(id), <[u8; 8]>::try_from(exp))
-                && u64::from_be_bytes(exp) < now
-            {
+            let (id, val) = item?;
+            let (Ok(id), Some(exp), Some(kind)) = (
+                <[u8; ID]>::try_from(id),
+                val.get(..8).and_then(|b| b.try_into().ok()),
+                val.get(8..10).and_then(|b| b.try_into().ok()),
+            ) else {
+                continue;
+            };
+            let exp = u64::from_be_bytes(exp);
+            if exp != 0 && exp < now && u16::from_be_bytes(kind) != del {
                 out.push(EventId::from_byte_array(id));
             }
         }
@@ -883,7 +906,7 @@ impl Inner {
         Ok(self
             .expiry
             .get(r, id)?
-            .and_then(|v| v.try_into().ok())
+            .and_then(|v| v.get(..8)?.try_into().ok())
             .is_some_and(|b: [u8; 8]| u64::from_be_bytes(b) < now))
     }
 
@@ -1026,6 +1049,12 @@ impl Inner {
             let sieve = &sieves[w.part];
             for item in &mut w.range {
                 touched.set(touched.get() + 1);
+                // Over the cap: stop here, whatever the sieve would say, so
+                // a cursor whose entries it all rejects can't walk on. The
+                // caller sees the count and stops.
+                if touched.get() > limits.entries {
+                    return Ok(None);
+                }
                 let (key, val) = item?;
                 let (kind, author) = index_facts(w.ix, key, val);
                 let ok = match w.ix {
@@ -1065,6 +1094,9 @@ impl Inner {
                 heap.push(Reverse((s.ts, s.id, i)));
             }
             heads.push(head);
+        }
+        if touched.get() > limits.entries {
+            return Ok(true);
         }
         while let Some(Reverse((ts, id, i))) = heap.pop() {
             // Every cursor holding this event comes up now, one after
@@ -1516,11 +1548,12 @@ impl Store {
         })
     }
 
-    /// Up to `limit` ids of stored events whose NIP-40 expiration is before
-    /// `now`. Reads only the expiry index, which holds just the events that
-    /// carry an expiration.
-    pub fn expired_ids(&self, now: u64, limit: usize) -> Result<Vec<EventId>> {
-        self.with(|i| i.expired_ids(now, limit))
+    /// The ids of stored events whose NIP-40 expiration is before `now`,
+    /// except deletion requests (kind 5), which keep what they deleted from
+    /// coming back. Reads only the expiry index, which holds just the
+    /// events that carry an expiration.
+    pub fn expired_ids(&self, now: u64) -> Result<Vec<EventId>> {
+        self.with(|i| i.expired_ids(now))
     }
 
     /// Delete events by id in one transaction. Missing ids are skipped.
@@ -2059,6 +2092,10 @@ fn upgrade_from_1(
     addr: &Database<Bytes, Bytes>,
 ) -> Result<()> {
     let started = std::time::Instant::now();
+    tracing::info!(
+        "store: upgrading to schema {SCHEMA}: reading {} events once to add two indexes; torii starts when it's done",
+        events.len(w)?
+    );
     let mut add = Vec::new();
     let mut n = 0u64;
     for item in events.iter(w)? {
@@ -2066,6 +2103,9 @@ fn upgrade_from_1(
         n += 1;
         let Ok(ev) = Event::from_json(raw) else {
             corrupt(id);
+            // Its index entries lead to a body no read can use: marked,
+            // counts from the index pass them over too.
+            add.push((Ix::Expiry, id.to_vec(), vec![0u8; 10]));
             continue;
         };
         add.extend(
@@ -2149,7 +2189,7 @@ fn entries(ev: &Event) -> Vec<(Ix, Vec<u8>, Vec<u8>)> {
         (Ix::AuthorKinds, cat(&[&pk, &k, &ts, id]), Vec::new()),
     ];
     if let Some(exp) = expiration(ev) {
-        out.push((Ix::Expiry, id.to_vec(), exp.to_be_bytes().to_vec()));
+        out.push((Ix::Expiry, id.to_vec(), cat(&[&exp.to_be_bytes(), &k])));
     }
     if ev.kind.is_addressable() {
         let a = addr_prefix(&ev.pubkey, ev.kind.as_u16(), d_tag(ev));
@@ -2417,6 +2457,18 @@ mod budget_tests {
             .count_within(&f, &[], few, |_| Some(true), |_, _| true)
             .unwrap();
         assert!(cut && n <= 4, "a count past its entry cap: {n}, {cut}");
+        // A cursor whose sieve rejects every entry stops at the cap too,
+        // rather than walking the whole index in search of one it keeps.
+        let stranger = Keys::generate().public_key();
+        let part = Part {
+            filter: f.clone(),
+            authors: Some(Arc::new(HashSet::from([stranger]))),
+            ids: None,
+        };
+        let (n, cut) = store
+            .count_within(&f, &[part], few, |_| Some(true), |_, _| true)
+            .unwrap();
+        assert_eq!((n, cut), (0, true), "a sieve walked past the entry cap");
         let (got, cut) = store.query_json(&f, &[], 3, 3, |_, _| true).unwrap();
         assert_eq!(
             (got.len(), cut),

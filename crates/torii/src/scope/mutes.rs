@@ -73,11 +73,18 @@ impl View {
         }
         m.at = Some(ev.created_at);
         m.public = ev.tags.public_keys().take(MAX_MUTES_PER_MEMBER).collect();
+        drop(all);
+        self.forget_stats(Some(&ev.pubkey));
     }
 
     /// Replace a member's private mutes with the keys the dashboard
     /// decrypted.
     pub fn set_private_mutes(&self, member: PublicKey, keys: impl IntoIterator<Item = PublicKey>) {
+        self.change_private_mutes(member, keys);
+        self.forget_stats(Some(&member));
+    }
+
+    fn change_private_mutes(&self, member: PublicKey, keys: impl IntoIterator<Item = PublicKey>) {
         let keys: HashSet<PublicKey> = keys.into_iter().take(MAX_MUTES_PER_MEMBER).collect();
         let mut all = self.mutes.writing();
         if keys.is_empty() {

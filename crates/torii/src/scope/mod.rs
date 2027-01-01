@@ -1010,21 +1010,15 @@ impl View {
     }
 
     /// Delete events whose NIP-40 expiration is before `now`: they are
-    /// never served, so they only take up room. A thousand per
-    /// transaction. Returns how many went.
+    /// never served, so they only take up room. Deletion requests stay
+    /// (see [`Store::expired_ids`]). A thousand per transaction. Returns
+    /// how many went.
     pub fn sweep_expired(&self, now: u64) -> Result<usize> {
-        const CHUNK: usize = 1000;
         let mut gone = 0;
-        loop {
-            let ids = self.store.expired_ids(now, CHUNK)?;
-            if ids.is_empty() {
-                return Ok(gone);
-            }
-            gone += self.store.delete(&ids)?;
-            if ids.len() < CHUNK {
-                return Ok(gone);
-            }
+        for ids in self.store.expired_ids(now)?.chunks(1000) {
+            gone += self.store.delete(ids)?;
         }
+        Ok(gone)
     }
 
     /// The event ids members' bookmark, pin and curation lists point at, kept

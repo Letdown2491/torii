@@ -530,6 +530,58 @@ fn a_schema_1_store_is_upgraded_and_keeps_working() {
 }
 
 #[test]
+fn an_upgrade_without_room_says_so_and_changes_nothing() {
+    let map = 1 << 20;
+    let keys = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), map).unwrap();
+    let evs: Vec<Event> = (0..40)
+        .map(|i| {
+            EventBuilder::new(Kind::from(30023), "article")
+                .tag(Tag::identifier(format!("a{i}")))
+                .tag(Tag::expiration(Timestamp::from(u64::MAX / 2)))
+                .finalize(&keys)
+                .unwrap()
+        })
+        .collect();
+    store.save_many(&evs).unwrap();
+    store.close();
+    make_schema_1(dir.path());
+    // Fill every free page, so the upgrade has no room for its entries.
+    {
+        let env = unsafe {
+            heed::EnvOpenOptions::new()
+                .map_size(map)
+                .max_dbs(16)
+                .open(dir.path())
+                .unwrap()
+        };
+        for i in 0u32.. {
+            let w = env.write_txn().unwrap();
+            let r = env.create_databases_and_commit(w, |o, w| -> heed::Result<_> {
+                let junk: heed::Database<heed::types::Bytes, heed::types::Bytes> =
+                    o.create_database(w, Some("junk"))?;
+                junk.put(w, &i.to_be_bytes(), &[7u8; 1500])?;
+                Ok(heed::CommitOrAbort::<_, ()>::Commit(()))
+            });
+            if r.is_err() {
+                break;
+            }
+        }
+        env.prepare_for_closing().wait();
+    }
+    let err = Store::open(dir.path(), map).err().expect("the upgrade fit");
+    assert!(matches!(err, torii_store::Error::UpgradeFull), "{err}");
+    assert!(err.to_string().contains("map_size_gb"), "{err}");
+    // With room, the same store upgrades and keeps its events.
+    let store = Store::open(dir.path(), 1 << 26).unwrap();
+    assert_eq!(
+        store.count(&Filter::new().kind(Kind::from(30023))).unwrap(),
+        40
+    );
+}
+
+#[test]
 fn refuses_another_schema() {
     let dir = tempfile::tempdir().unwrap();
     Store::open(dir.path(), 1 << 20).unwrap().close();

@@ -435,4 +435,49 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A deletion request that carries an expiration is what keeps what it
+    /// deleted from being stored again, so the sweep leaves it.
+    #[test]
+    fn expired_deletions_stay_and_keep_their_events_out() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-tomb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alice = Keys::generate();
+        let store = torii_store::Store::open(&dir, 1 << 26).unwrap();
+        let view = View::new(store, Access::new([alice.public_key()]), 500, false);
+        let now = Timestamp::now().as_secs();
+        let note = EventBuilder::new(Kind::TextNote, "oops")
+            .finalize(&alice)
+            .unwrap();
+        let article = EventBuilder::new(Kind::from(30023), "draft")
+            .tag(Tag::identifier("post"))
+            .finalize(&alice)
+            .unwrap();
+        let coord = format!("30023:{}:post", alice.public_key().to_hex());
+        let expires = Tag::expiration(Timestamp::from(now + 100));
+        let by_id = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([Tag::event(note.id), expires.clone()])
+            .finalize(&alice)
+            .unwrap();
+        let by_address = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([Tag::parse(["a", coord.as_str()]).unwrap(), expires])
+            .finalize(&alice)
+            .unwrap();
+        for ev in [&note, &article, &by_id, &by_address] {
+            assert!(view.ingest(ev));
+        }
+        assert!(!view.has(&note.id) && !view.has(&article.id));
+        assert_eq!(
+            view.sweep_expired(now + 200).unwrap(),
+            0,
+            "a deletion was swept"
+        );
+        assert!(view.has(&by_id.id) && view.has(&by_address.id));
+        // Brought back by a re-broadcast or an import: still refused.
+        view.ingest(&note);
+        view.ingest(&article);
+        assert!(!view.has(&note.id), "a deleted note came back");
+        assert!(!view.has(&article.id), "a deleted article came back");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

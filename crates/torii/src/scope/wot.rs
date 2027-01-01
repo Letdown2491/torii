@@ -455,5 +455,7 @@ impl View {
         }
         let set: HashSet<PublicKey> = ev.tags.public_keys().collect();
         f.insert(ev.pubkey, (ev.created_at, set));
+        drop(f);
+        self.forget_stats(Some(&ev.pubkey));
     }
 }
