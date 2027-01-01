@@ -49,14 +49,43 @@ services:
     # (e.g. Satori) reach torii by name at ws://torii:3334 without exposing it to
     # the LAN. Create it once: `docker network create nostr-shared`, then join the
     # same external network from the client's compose.
-    networks: [torii-net, nostr-shared]
+    networks: [torii-net, nostr-shared, torii-edge]
+
+  # Public mode's proxy: TLS for your domain, in front of torii. Off unless
+  # you start it: docker compose --profile public up -d. Then turn on public
+  # mode in the dashboard and type the domain; nothing here needs editing.
+  proxy:
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    container_name: torii-proxy
+    profiles: [public]
+    restart: unless-stopped
+    depends_on: [torii]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile.docker:/etc/caddy/Caddyfile:ro
+      - proxy-data:/data
+      - proxy-config:/config
+    networks:
+      torii-edge:
+        # torii trusts this address's forwarded client addresses. If the
+        # subnet clashes with one of yours, change both here and in
+        # trusted_proxies.
+        ipv4_address: 172.31.254.2
 
 volumes:
   tor-data:
   torii-data:
   onion-share:
+  proxy-data:
+  proxy-config:
 
 networks:
   torii-net:
   nostr-shared:
     external: true
+  torii-edge:
+    ipam:
+      config:
+        - subnet: 172.31.254.0/24

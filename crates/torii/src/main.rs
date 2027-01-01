@@ -759,6 +759,7 @@ async fn run() -> anyhow::Result<()> {
         Router::new()
             .route("/", get(root).post(management).options(preflight))
             .route("/healthz", get(dashboard::health))
+            .route("/tls-ask", get(dashboard::tls_ask))
             .with_state(state.clone())
             .merge(dashboard::router(state.clone()).route_layer(
                 axum::middleware::from_fn_with_state(state.clone(), dashboard_here),

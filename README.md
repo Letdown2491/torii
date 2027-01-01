@@ -97,7 +97,7 @@ Every member gets:
 - **Notifications:** what torii collected for you, searchable and paged. Remove what you don't want, or switch the web-of-trust filter off to see everything.
 - **Archive:** your own events, with whether each reached your relays. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
 - **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
-- **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in.
+- **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in. You can also bring everything from Haven here, from its backup file or from the running relay (see "Coming from Haven" below).
 
 The owner also gets:
 
@@ -119,14 +119,20 @@ torii isn't a general public relay, and on purpose it behaves differently from o
 
 ## Public mode
 
-torii can also be a public relay for you, the way Haven is. Turn on `[public] enabled` and set `public = true` under your `[[members]]` entry, and torii serves your public events to anyone and takes replies addressed to you, so you can list it in your NIP-65 relay list. Members who don't opt in stay private.
+torii can also be a public relay for you, the way Haven is: it serves your public events to anyone and takes replies addressed to you, so you can list it in your NIP-65 relay list. Members who don't opt in stay private.
+
+It's two switches on the dashboard's Overview. The owner turns on **Public mode** and types the domain, and torii sets `service_url` and checks, step by step, that the domain resolves, ports 80 and 443 answer, a certificate was issued and the domain reaches this relay. Then each member turns on **Serve my public notes**, and torii offers to add its address to their relay lists (NIP-65 and NIP-17), signed with their own signer. Turning either off makes those notes private again at once, and the dashboard offers to take the address back out of the lists. In the config, these are `[public] enabled` and `domain`, and `public = true` under a `[[members]]` entry.
 
 - **Anyone may read** your public events, and the replies, mentions, reactions, reposts and zaps to you that passed your filters. Never a DM, a draft, app data, or your follows' notes.
 - **Your web of trust may write.** Replies and mentions for you are accepted from accounts in it, and a stranger's direct reply to one of your notes is accepted too. Blocked and muted accounts are refused. Gift wraps need the sender to sign in as someone you trust.
 - **Nothing else is accepted**, and readers who don't sign in are rate-limited per address.
 - **Signing in changes nothing** for members: they still see their whole feed.
 
-Public mode needs torii reachable over TLS: see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md).
+Public mode needs torii reachable over TLS. With Docker, start the bundled proxy once with `docker compose --profile public up -d`: it asks torii which domain to serve and gets the certificate itself, so the domain is only typed in the dashboard. You still point the domain's DNS at the machine and forward ports 80 and 443. Without Docker, see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md).
+
+### Coming from Haven
+
+Import / Export takes a Haven backup (the `haven_backup.zip` that `haven backup` writes), or pulls from a running Haven: your browser connects to it and your own signer signs in to its private and chat relays, so torii never needs your key. Either way, torii keeps your own events from Haven's outbox and private relays, the DMs sent to you from its chat relay, and what tags you from its inbox, which your web-of-trust filter then judges as usual. Every signature is checked, repeats are skipped, and nothing imported is sent anywhere. Then turn on public mode and your switch, and torii takes Haven's place in your relay lists.
 
 ## Supported NIPs
 

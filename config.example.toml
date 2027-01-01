@@ -86,7 +86,9 @@ contact = ""
 # the sender signed in as someone the recipient trusts. Everything else, your
 # follows' feeds included, stays behind sign-in. Readers who don't sign in
 # are rate-limited per address. See deploy/PUBLIC-DEPLOYMENT.md.
+# The dashboard's Public mode switch sets these, and service_url with them.
 enabled = false
+# domain = "relay.example.com"
 
 [retention]
 # Kind-tiered age pruning. Only *regular* kinds are pruned by age; replaceable

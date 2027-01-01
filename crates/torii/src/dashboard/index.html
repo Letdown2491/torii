@@ -51,6 +51,7 @@
     <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
     <section class="rail" id="orail"></section>
     <section class="qtoggles" id="qtoggles" aria-label="Quick toggles"></section>
+    <div class="block pubcard" id="pubcard" hidden><h3>Public relay <span class="sub">your NIP-65 outbox and inbox</span></h3><div id="pubbody"></div><p class="savenote" id="pubnote" role="status"></p></div>
     <div class="block ing ov">
       <h3>Ingestion <span class="sub">last 30 min</span></h3>
       <div class="ingnow"><span class="v ingnow-v">0</span><span class="u">events/min · peak <b class="ingnow-peak">0</b></span></div>
@@ -307,12 +308,22 @@
 
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from a file</h4>
       <div class="sect">
-        <p class="cap" style="margin-top:0">Load a JSONL of signed events. Each is verified (id + signature); invalid or duplicate events are skipped. Up to 100k events per file.</p>
+        <p class="cap" style="margin-top:0">Load a JSONL of signed events, or a Haven backup (the <code>haven_backup.zip</code> that <code>haven backup</code> writes). Each event is verified (id + signature); invalid or duplicate events are skipped. From a Haven backup, torii keeps your own events, your DMs and what was sent to you, and leaves the rest. Up to 100k events per file.</p>
         <div class="addbar" style="display:flex;gap:.5rem;align-items:center">
-          <input type="file" id="imp_file" aria-label="Events file to import" accept=".jsonl,.json,.ndjson,application/x-ndjson,application/json" class="field" style="flex:1">
+          <input type="file" id="imp_file" aria-label="Events file to import" accept=".jsonl,.json,.ndjson,.zip,application/x-ndjson,application/json,application/zip" class="field" style="flex:1">
           <button class="btn" id="imp_btn">Import file</button>
         </div>
         <span class="evcount" id="imp_note"></span>
+      </div>
+
+      <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from a running Haven</h4>
+      <div class="sect">
+        <p class="cap" style="margin-top:0">Bring your notes, private events, DMs and what was sent to you from a Haven relay. Your browser connects to it and your signer signs in to its private and chat relays, so torii never needs your key.</p>
+        <div class="addbar" style="display:flex;gap:.5rem;align-items:center">
+          <input class="field" id="haven_url" aria-label="Haven address" placeholder="wss://haven.example.com" style="flex:1">
+          <button class="btn" id="haven_btn">Import from Haven</button>
+        </div>
+        <span class="evcount" id="haven_note" role="status"></span>
       </div>
 
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from your relays</h4>
@@ -336,6 +347,7 @@
 
 <script nonce="{{NONCE}}" type="application/json" id="kinds">{{KINDS}}</script>
 <script nonce="{{NONCE}}" src="/assets/signer.js"></script>
+<script nonce="{{NONCE}}" src="/assets/haven.js"></script>
 <script nonce="{{NONCE}}" src="/assets/app.js"></script>
 <script nonce="{{NONCE}}" src="/assets/circle.js"></script>
 </body>

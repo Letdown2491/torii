@@ -194,6 +194,120 @@ $('qtoggles').addEventListener('click',e=>{
   if(t){ if(t.getAttribute('aria-disabled')!=='true') flipQuick(t); return; }
   const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab);
 });
+// ---- Public relay: the owner's public mode switch, each member's opt-in,
+// and torii in the member's relay lists (NIP-65 and NIP-17). Lists are
+// signed here with the member's signer; torii never holds a key.
+let pub=null,pubChecks=null,pubBusy=false;
+async function loadPublic(){
+  try{ const r=await fetch('/api/public'); if(!r.ok){ $('pubcard').hidden=true; return; } pub=await r.json(); }catch(e){ return; }
+  renderPublic();
+}
+function pubSay(msg,bad){ const n=$('pubnote'); n.textContent=msg||''; n.style.color=bad?'var(--shu-ink)':'var(--dim)'; }
+function renderPublic(){
+  const owner=role==='owner';
+  let h='';
+  if(owner){
+    h+=`<div class="pubrow"><span class="tgl${pub.enabled?' on':''}" id="pub_on" role="switch" tabindex="0" aria-checked="${pub.enabled}" aria-label="Public mode"></span><span>Public mode</span>`
+      +`<input class="field" id="pub_domain" aria-label="Public domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
+      +`<button class="btn" id="pub_check"${pub.domain?'':' disabled'}>Check</button></div>`
+      +`<p class="hint">On, anyone may read the public notes of members who opt in below, and people they trust may reply to them. DMs, drafts and everyone else's notes stay private. ${pub.docker?'Start the bundled proxy once with <code>docker compose --profile public up -d</code>, point the domain here, and forward ports 80 and 443.':'Put a TLS proxy in front, as deploy/PUBLIC-DEPLOYMENT.md describes.'}</p>`;
+    if(pubChecks) h+=`<ul class="pubchecks">${pubChecks.map(s=>`<li class="${s.ok===true?'ok':s.ok===false?'bad':'skip'}"><b>${esc(s.step)}</b> ${esc(s.detail||(s.ok===null?'not checked':''))}</li>`).join('')}</ul>`;
+  }
+  if(pub.enabled&&pub.url){
+    h+=`<div class="pubrow"><span class="tgl${pub.me?' on':''}" id="pub_me" role="switch" tabindex="0" aria-checked="${pub.me}" aria-label="Serve my public notes"></span><span>Serve my public notes at <code>${esc(pub.url)}</code></span></div>`;
+    if(pub.me&&(!pub.inRelays||!pub.inDms)) h+=`<p class="hint">Add it to your relay lists so people's clients find your notes and send you replies and DMs here.`
+      +(!pub.inDms&&pub.dmCount>=3?` NIP-17 suggests one to three DM relays and you list ${pub.dmCount}, so it takes the place of your last one.`:'')
+      +`<button class="btn" id="pub_add">Add to my lists</button></p>`;
+  } else if(!owner&&!pub.enabled){
+    h+=`<p class="hint">This relay is private. The owner can turn on public mode, and then you can choose to serve your public notes here.</p>`;
+  }
+  if(pub.url&&(pub.inRelays||pub.inDms)&&!(pub.enabled&&pub.me)) h+=`<p class="hint">Your relay lists still name ${esc(pub.url)}, which doesn't serve your notes now.<button class="btn" id="pub_remove">Remove it</button></p>`;
+  $('pubbody').innerHTML=h;
+  $('pubcard').hidden=!h;
+}
+async function pubPost(body){
+  const r=await fetch('/api/public',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok) throw new Error(await errText(r));
+  return (await r.json()).note||'';
+}
+// Sign and publish the member's kind 10002 and 10050 with `url` added (as
+// read and write) or removed. A DM list of three loses its last relay to
+// make room, as NIP-17 asks for short lists.
+async function editLists(url,add){
+  const S=signer(); if(!S) throw new Error('Sign in with an extension or remote signer to sign your relay lists.');
+  const same=u=>normRelay(u)===normRelay(url);
+  const now=()=>Math.floor(Date.now()/1000);
+  const post=async(kind,tags)=>{
+    const ev=await S.signEvent({kind,created_at:now(),tags,content:''});
+    const r=await fetch(kind===10002?'/api/relays':'/api/dmrelays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(ev)});
+    if(!r.ok) throw new Error(await errText(r));
+  };
+  const rl=await (await fetch('/api/relays')).json();
+  if(add!==rl.some(r=>same(r.url))){
+    const keep=rl.filter(r=>!same(r.url));
+    if(add) keep.push({url,read:true,write:true});
+    await post(10002,keep.map(r=>r.read&&r.write?['r',r.url]:r.read?['r',r.url,'read']:['r',r.url,'write']));
+  }
+  let dm=await (await fetch('/api/dmrelays')).json();
+  const hasDm=dm.some(same);
+  if(add!==hasDm){
+    dm=dm.filter(u=>!same(u));
+    if(add){ if(dm.length>=3) dm.pop(); dm.push(url); }
+    await post(10050,dm.map(u=>['relay',u]));
+  }
+}
+async function pubAct(fn){
+  if(pubBusy) return; pubBusy=true;
+  try{ await fn(); }catch(e){ pubSay(e.message||'Signing cancelled or failed.',true); }
+  pubBusy=false; await loadPublic();
+}
+async function runPubCheck(){
+  pubSay('Checking '+pub.domain+'…');
+  try{ const r=await fetch('/api/public/check'); if(!r.ok) throw new Error(await errText(r)); pubChecks=(await r.json()).steps; pubSay(pubChecks.every(s=>s.ok)?'wss://'+pub.domain+' reaches this relay.':''); }
+  catch(e){ pubSay(e.message,true); }
+  renderPublic();
+}
+$('pubcard').addEventListener('click',e=>{
+  const id=(e.target.closest('[id]')||{}).id;
+  if(id==='pub_on') pubAct(async()=>{
+    const on=!pub.enabled, domain=$('pub_domain').value.trim();
+    if(on&&!domain&&!pub.domain) throw new Error('Type your domain first, such as relay.example.com.');
+    pubSay(await pubPost({on,domain})||'');
+    if(on){ pub.domain=domain||pub.domain; setTimeout(runPubCheck,0); } else { pubChecks=null; pubSay('Public mode is off. Members are reminded to take it out of their relay lists.'); }
+  });
+  else if(id==='pub_check') pubAct(runPubCheck);
+  else if(id==='pub_me') pubAct(async()=>{
+    const on=!pub.me; await pubPost({me:on});
+    if(on&&signer()){ pubSay('Signing your relay lists…'); await editLists(pub.url,true); pubSay('Your public notes are served here, and your relay lists name it.'); }
+    else if(!on&&(pub.inRelays||pub.inDms)&&signer()){ pubSay('Signing your relay lists…'); await editLists(pub.url,false); pubSay('Your notes are private again, and your relay lists no longer name it.'); }
+    else pubSay(on?'Your public notes are served here.':'Your notes are private again.');
+  });
+  else if(id==='pub_add') pubAct(async()=>{ pubSay('Signing your relay lists…'); await editLists(pub.url,true); pubSay('Your relay lists name it now.'); });
+  else if(id==='pub_remove') pubAct(async()=>{ pubSay('Signing your relay lists…'); await editLists(pub.url,false); pubSay('Removed from your relay lists.'); });
+});
+$('pubcard').addEventListener('keydown',e=>{ if((e.key===' '||e.key==='Enter')&&e.target.classList.contains('tgl')){ e.preventDefault(); e.target.click(); } });
+// Import from a running Haven (haven.js does the pulling).
+$('haven_btn').onclick=async function(){
+  const note=$('haven_note'), S=signer();
+  if(!S||!myPub){ note.textContent='Sign in with an extension or remote signer first.'; return; }
+  this.disabled=true;
+  const totals={imported:0,duplicate:0,invalid:0};
+  const upload=async(lines)=>{
+    const r=await fetch('/api/import/file',{method:'POST',headers:{'content-type':'application/x-ndjson'},body:lines});
+    if(!r.ok) throw new Error('import failed: '+await errText(r));
+    const j=await r.json(); for(const k in totals) totals[k]+=j[k]||0;
+  };
+  try{
+    const {error}=await window.toriiHaven.pull($('haven_url').value,myPub,S,upload,t=>{ note.textContent=t; });
+    let t='imported '+fmt(totals.imported)+' · '+fmt(totals.duplicate)+' already present';
+    if(totals.invalid) t+=' · '+fmt(totals.invalid)+' with bad signatures skipped';
+    await loadPublic();
+    if(pub&&pub.enabled&&pub.url&&!pub.me) t+=' · to move your relay lists too, turn on "Serve my public notes" on the Overview';
+    note.textContent=t+(error?' · stopped early: '+error:'');
+    evFetch('outbox',false);
+  }catch(e){ note.textContent=e.message; }
+  this.disabled=false;
+};
 async function fetchNip11(){
   let n; try{ n=await (await fetch('/',{headers:{accept:'application/nostr+json'}})).json(); }catch(e){ return; }
   const lim=n.limitation||{};
@@ -254,7 +368,7 @@ function showSignInChoices(){
   $('n46or').textContent=ext?'or use a remote signer (NIP-46)':'Sign in with a remote signer (NIP-46)';
   $('n46scan').classList.toggle('p',!ext);
 }
-function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); pollImport(); }
+function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollTimer=setInterval(tick,5000); } fetchNip11(); pollImport(); loadPublic(); }
 function applyIdentity(r,pubkey){
   role=r; myPub=pubkey||null;
   $('ownerctl').hidden = r!=='owner';
@@ -450,11 +564,14 @@ $('imp_btn').onclick=async function(){
   if(!f){ $('imp_note').textContent='choose a file first'; return; }
   this.disabled=true; $('imp_note').textContent='importing…';
   try{
-    const r=await fetch('/api/import/file',{method:'POST',headers:{'content-type':'application/x-ndjson'},body:f});
+    const zip=/\.zip$/i.test(f.name);
+    const r=await fetch('/api/import/file',{method:'POST',headers:{'content-type':zip?'application/zip':'application/x-ndjson'},body:f});
     if(r.ok){
       const j=await r.json();
       let t='imported '+fmt(j.imported)+' · '+fmt(j.duplicate)+' already present · '+fmt(j.invalid)+' skipped';
+      if(j.skipped) t+=' · '+fmt(j.skipped)+" from the backup weren't yours";
       if(j.failed) t+=' · '+fmt(j.failed)+' failed ('+j.error+')';
+      else if(j.error) t+=' · '+j.error;
       if(j.truncated) t+=' · stopped at the import limit; import the rest separately';
       $('imp_note').textContent=t; evFetch('outbox',false);
     }

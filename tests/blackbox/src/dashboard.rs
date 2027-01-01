@@ -96,6 +96,11 @@ impl Dash {
         self.send(self.http.post(format!("{}{path}", self.base)).header("Content-Type", content_type).body(body)).await
     }
 
+    /// POST a binary body, such as a ZIP file.
+    pub async fn post_bytes(&self, path: &str, content_type: &str, body: Vec<u8>) -> Resp {
+        self.send(self.http.post(format!("{}{path}", self.base)).header("Content-Type", content_type).body(body)).await
+    }
+
     async fn send(&self, mut req: reqwest::RequestBuilder) -> Resp {
         if let Some(c) = &self.cookie {
             req = req.header("Cookie", c);

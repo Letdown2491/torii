@@ -563,32 +563,56 @@ pub async fn file_import(
     let stats = d.app.ingest_stats.clone();
     let counts = tokio::task::spawn_blocking(move || {
         let mut c = ImportCounts::default();
-        let stream = serde_json::Deserializer::from_slice(&body).into_iter::<Event>();
-        for ev in stream {
-            if c.imported + c.duplicate + c.invalid + c.failed >= MAX_IMPORT_EVENTS {
-                c.truncated = true;
-                break;
-            }
-            // A broken stream can't be resynced past this point.
-            let Ok(ev) = ev else {
-                c.invalid += 1;
-                break;
-            };
-            if ev.verify().is_err() {
-                c.invalid += 1;
-                continue;
-            }
-            match view.ingest_outcome(&ev) {
-                crate::scope::Ingested::New => {
-                    stats.record();
-                    c.imported += 1;
+        let mut load = |lines: &[u8], keep: &dyn Fn(&Event) -> bool| {
+            let stream = serde_json::Deserializer::from_slice(lines).into_iter::<Event>();
+            for ev in stream {
+                if c.imported + c.duplicate + c.invalid + c.failed + c.skipped >= MAX_IMPORT_EVENTS
+                {
+                    c.truncated = true;
+                    break;
                 }
-                crate::scope::Ingested::Skipped => c.duplicate += 1,
-                crate::scope::Ingested::Failed(e) => {
-                    c.failed += 1;
-                    c.error.get_or_insert(e);
+                // A broken stream can't be resynced past this point.
+                let Ok(ev) = ev else {
+                    c.invalid += 1;
+                    break;
+                };
+                if !keep(&ev) {
+                    c.skipped += 1;
+                    continue;
+                }
+                if ev.verify().is_err() {
+                    c.invalid += 1;
+                    continue;
+                }
+                match view.ingest_outcome(&ev) {
+                    crate::scope::Ingested::New => {
+                        stats.record();
+                        c.imported += 1;
+                    }
+                    crate::scope::Ingested::Skipped => c.duplicate += 1,
+                    crate::scope::Ingested::Failed(e) => {
+                        c.failed += 1;
+                        c.error.get_or_insert(e);
+                    }
                 }
             }
+        };
+        if super::unzip::is_zip(&body) {
+            // A Haven backup: one JSON-lines file per relay (see haven_keeps).
+            let r = super::unzip::for_each(
+                &body,
+                |n| HAVEN_RELAYS.iter().any(|r| n == format!("{r}.jsonl")),
+                HAVEN_ENTRY_MAX,
+                |name, lines| {
+                    let relay = name.trim_end_matches(".jsonl");
+                    load(lines, &|ev| haven_keeps(relay, ev, pk));
+                },
+            );
+            if let Err(e) = r {
+                c.error.get_or_insert(e);
+            }
+        } else {
+            load(&body, &|_| true);
         }
         c
     })
@@ -603,14 +627,42 @@ pub async fn file_import(
     }
 }
 
+/// Haven's relays whose backups torii reads. Its `blossom.jsonl` is a blob
+/// index, not events worth keeping.
+const HAVEN_RELAYS: [&str; 4] = ["outbox", "private", "chat", "inbox"];
+/// The most one inflated backup file may take.
+const HAVEN_ENTRY_MAX: usize = 512 << 20;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Which events from Haven's `relay` backup torii keeps for `me` (#103):
+/// their own from the outbox and private relays (author-only kinds stay
+/// author-only by kind), gift wraps addressed to them from the chat relay,
+/// and what tags them from the inbox, which the web-of-trust filter then
+/// judges as it does anything else.
+fn haven_keeps(relay: &str, ev: &Event, me: PublicKey) -> bool {
+    let tags_me = || ev.tags.public_keys().any(|p| p == me);
+    match relay {
+        "outbox" | "private" => ev.pubkey == me,
+        "chat" => ev.kind.as_u16() == crate::kinds::GIFT_WRAP && tags_me(),
+        "inbox" => tags_me(),
+        _ => false,
+    }
+}
+
 /// What a file import did. `truncated` when it stopped at the event cap;
-/// `failed` events the store refused, with the first reason.
+/// `failed` events the store refused, with the first reason; `skipped`
+/// events a Haven backup held that aren't this member's to bring.
 #[derive(Serialize, Default)]
 struct ImportCounts {
     imported: usize,
     duplicate: usize,
     invalid: usize,
     failed: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped: usize,
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,

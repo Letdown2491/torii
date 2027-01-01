@@ -45,7 +45,7 @@ async fn the_page_is_served_with_a_fresh_nonce() {
     let mut names = assets.clone();
     names.sort();
     names.dedup();
-    assert_eq!(names, ["app.css", "app.js", "circle.js", "icon.svg", "signer.js"], "the page's assets changed");
+    assert_eq!(names, ["app.css", "app.js", "circle.js", "haven.js", "icon.svg", "signer.js"], "the page's assets changed");
     for name in assets {
         let r = d.get(&format!("/assets/{name}")).await;
         assert_eq!(r.status, 200, "/assets/{name}");
