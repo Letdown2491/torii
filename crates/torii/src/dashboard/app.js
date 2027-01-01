@@ -815,7 +815,8 @@ async function evFetch(view,more,limit,quiet){
   const before=more?st.next:0;
   if(!more){ st.items=[]; st.next=0; st.done=false; }
   const wsel=$('inbox-wot'), showAll=(view==='inbox'&&wsel&&wsel.value==='all')?'&all=1':'';
-  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}${showAll}`)).json(); }catch(e){ return; }
+  const tsel=$('inbox-type'), only=(view==='inbox'&&tsel&&tsel.value)?'&kinds='+tsel.value:'';
+  let d; try{ d=await (await fetch(`/api/events?view=${view}&before=${before}&limit=${limit||25}${showAll}${only}`)).json(); }catch(e){ return; }
   st.items=st.items.concat(d.items||[]); st.next=d.nextBefore||0; st.done=!st.next;
   if(quiet) $(view+'-count').textContent=`loading full archive… ${st.items.length} so far`; // skip the full re-render mid-bulk-load
   else evRender(view);
@@ -893,6 +894,7 @@ function evRender(view){
   $(view+'-more').hidden=st.done||!!q||st.loadingAll;
 }
 function loadInbox(){ evFetch('inbox',false); loadZapTotal(); }
+$('inbox-type').onchange=()=>evFetch('inbox',false);
 // What the member was zapped this week, above their notifications.
 async function loadZapTotal(){
   const el=$('inbox-zaps'); if(!el) return;

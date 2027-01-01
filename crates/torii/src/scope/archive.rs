@@ -65,21 +65,24 @@ impl View {
     /// One newest-first page of a member's inbox (events tagging them) or
     /// outbox (events they wrote), before `until`, as the dashboard lists
     /// them. Returns the events to show and the cursor for the next page (0
-    /// when the store had no more). `hide` drops events from the page without
+    /// when the store had no more). `only` narrows the inbox to those kinds
+    /// (empty: all of them). `hide` drops events from the page without
     /// moving the cursor back.
     pub fn event_page(
         &self,
         m: &Member,
         inbox: bool,
+        only: &[u16],
         until: Option<Timestamp>,
         limit: usize,
         hide: impl Fn(&Event, &dyn Fn(&Event) -> InboxVerdict) -> bool,
     ) -> Result<(Vec<Event>, u64)> {
         let me = m.pubkey();
         let mut f = if inbox {
+            let ks: &[u16] = if only.is_empty() { &kinds::INBOX } else { only };
             Filter::new()
                 .pubkey(me)
-                .kinds(kinds::INBOX.iter().map(|k| Kind::from(*k)))
+                .kinds(ks.iter().map(|k| Kind::from(*k)))
         } else {
             Filter::new().author(me)
         };
