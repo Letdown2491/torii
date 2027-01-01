@@ -63,8 +63,8 @@
       <div class="block connect"><h3>Connect a client <span class="sub">use torii from your nostr apps</span></h3>
         <ol class="steps">
           <li>Add this address as a relay in your client (Damus, Amethyst, Primal, Coracle, noStrudel…):<div class="addrlist" id="addresses"></div></li>
-          <li>Sign in with the same key when the client asks. torii only serves members who have signed in (NIP-42).<div class="clients" id="clients"></div></li>
-          <li id="connect-relays">Keep this address out of the relay lists you publish on the <button class="qlink" type="button" data-goto="relays">Relays</button> tab: torii's own addresses are private, so it won't send on a list that names one. Your notes still reach your other relays, since torii sends them on.</li>
+          <li>Sign in with your key when the client asks (NIP-42).<div class="clients" id="clients"></div></li>
+          <li id="connect-relays">Don't add this address to the relay lists you publish on the <button class="qlink" type="button" data-goto="relays">Relays</button> tab. torii passes your notes on to the relays listed there.</li>
         </ol>
       </div>
       <div class="block"><h3>Relay <span class="sub">NIP-11</span></h3><div class="n11" id="nip11"><span class="hint">loading…</span></div></div>
@@ -114,10 +114,10 @@
         <div class="addrow"><input class="field" id="n46uri" aria-label="Remote signer address" placeholder="bunker://…" autocomplete="off"><button class="btn p" id="n46go">Connect</button></div>
       </div>
       <label class="n46remember"><input type="checkbox" id="n46remember"> Remember this browser for 30 days</label>
-      <p class="fine">A remote signer stays connected until you close the tab, or for 30 days if you tick the box. You can revoke it in your signer at any time.</p>
+      <p class="fine">You can revoke access in your signer at any time.</p>
     </div>
     <p class="loginmsg" id="loginmsg"></p>
-    <p class="fine" id="setupmsg" hidden>Add your npub under <code>[[members]]</code> in torii's config file (<code>config.docker.toml</code> under Docker) to claim this relay. torii picks it up within a few seconds. The first member becomes the owner.</p>
+    <p class="fine" id="setupmsg" hidden>Add your npub under <code>[[members]]</code> in torii's config file (<code>config.docker.toml</code> under Docker) to claim this relay. The first member becomes the owner.</p>
     <p class="fine" id="signinfine">Your key never reaches torii. Only members of this relay can sign in.</p>
   </div>
 </div>
@@ -186,7 +186,7 @@
       <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
       <details class="importbar">
         <summary>Import your history</summary>
-        <p class="cap">Pull your own past events and encrypted DMs into torii, from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Everything imported is kept until you delete it. Leave the date blank to reach back as far as the relays hold.</p>
+        <p class="cap">Copy your past notes and DMs from your relays into torii. Imported events are kept until you delete them. Leave the date blank to fetch everything.</p>
         <div class="importrow">
           <label class="implab">since <input type="date" class="field" id="import-since"></label>
           <input class="field" id="import-relays" aria-label="Extra relays to import from" placeholder="extra relays, optional, comma or space separated">
@@ -201,14 +201,14 @@
   <section class="toppane" id="pane-relays" hidden>
   <div class="narrow">
     <h3 class="paneh">Your relays <span class="sub">NIP-65 · your inbox &amp; outbox</span></h3>
-    <p class="cap"><b>Outbox</b> (write), where torii publishes your notes and where your followers read you. <b>Inbox</b> (read), where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
+    <p class="cap"><b>Outbox</b> (write), where torii publishes your notes and where your followers read you. <b>Inbox</b> (read), where people send you replies and mentions. Saving signs and publishes the list.</p>
     <div class="relayhead"><span class="rurl">relay</span><span class="rcol">outbox</span><span class="rcol">inbox</span><span class="rsp"></span></div>
     <div id="relaylist"></div>
     <div class="addrow"><input class="field" id="addrelay" aria-label="Relay to add" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
     <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
 
     <h3 class="paneh gap">DM relays <span class="sub">NIP-17 · kind:10050</span></h3>
-    <p class="cap">Where you receive encrypted DMs (NIP-17). torii collects them from here and delivers your outgoing DMs to each recipient's list. Separate from your read/write relays above.</p>
+    <p class="cap">Where people send you encrypted DMs. torii collects them from here.</p>
     <div id="dmrelaylist"></div>
     <div class="addrow"><input class="field" id="adddmrelay" aria-label="DM relay to add" placeholder="wss://relay.example.com"><button class="btn" id="adddmrelaybtn">Add</button></div>
     <div class="panefoot"><span class="savenote" id="dmrelaynote"></span><button class="btn p" id="dmrelaysave">Sign &amp; publish</button></div>
@@ -242,7 +242,7 @@
       </section>
       <section class="setpane" data-pane="retention" hidden>
         <h3 class="paneh">Retention <span class="sub">how long torii keeps things</span></h3>
-        <p class="cap">Your own events are never pruned. Everything else ages out on the windows below (replaceable and addressable kinds are one-per-coordinate and always kept; events on your lists and comments on your own articles are also kept). Tick <b>keep forever</b> to pin a whole tier. Windows, the cap and the GC interval apply live.</p>
+        <p class="cap">Members' own events, profiles, lists and bookmarks are always kept. Everything else is deleted after the days below, unless you tick <b>keep forever</b>.</p>
         <div class="sect"><div class="st">windows <span class="hint">days before pruning</span></div>
           <div class="row2">
             <div><label class="lab" for="r_notes">notes / reposts / comments (days)</label><input class="field" type="number" min="1" id="r_notes" title="days to keep notes, reposts, and comments before pruning"><label class="kf"><input type="checkbox" id="r_notes_f"> keep forever</label></div>
@@ -274,12 +274,12 @@
         <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
           <span class="lab">relay owner (full control)</span>
           <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">-</div>
-          <p class="hint" style="line-height:1.5">The owner is the first member listed, unless <code>owner</code> under <code>[dashboard]</code> in config.toml names another. Members sign in to manage their own relays, archive, imports and notifications; only the owner changes the relay's settings.</p>
+          <p class="hint" style="line-height:1.5">Only the owner changes settings. Members manage their own relays, archive and imports. To change the owner, set <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
         </div>
       </section>
       <section class="setpane" data-pane="advanced" hidden>
         <h3 class="paneh">Advanced <span class="sub">ingestion tuning</span></h3>
-        <p class="cap">These apply live; a new interval takes effect after the current wait. Leave a field blank to reset it to the default.</p>
+        <p class="cap">Leave a field blank to use the default.</p>
         <div class="toggle-line" style="margin:.2rem 0 .7rem"><span class="tgl" id="adv_pause" role="switch" tabindex="0" aria-checked="false" title="stop fetching from other relays: the live feed, backfill, reconcile, hydration and threads. Clients, members' own posts and the outbox carry on"></span> pause fetching</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_neg" role="switch" tabindex="0" aria-checked="false" title="NIP-77 negentropy gap-fill against capable relays"></span> negentropy gap-fill</div>
         <div class="toggle-line" style="margin:0 0 .7rem"><span class="tgl" id="adv_dead" role="switch" tabindex="0" aria-checked="false" title="stop routing to relays that deliver ~nothing"></span> avoid dead relays</div>
@@ -303,7 +303,7 @@
   <section class="toppane" id="pane-data" hidden>
     <div class="block">
       <h3 class="paneh">Import / Export <span class="sub">your data, portable</span></h3>
-      <p class="cap">torii holds your data, and you can take it with you. Export downloads your events as JSONL (one signed event per line, the format strfry and most nostr tooling read). Import loads a JSONL back, from a backup or another tool.</p>
+      <p class="cap">Download your events as JSONL, which most nostr tools read, or load them back in.</p>
 
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.4rem 0 .6rem">Export</h4>
       <div class="sect">
@@ -317,7 +317,7 @@
 
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from a file</h4>
       <div class="sect">
-        <p class="cap" style="margin-top:0">Load a JSONL of signed events, or a Haven backup (the <code>haven_backup.zip</code> that <code>haven backup</code> writes). Each event is verified (id + signature); invalid or duplicate events are skipped. From a Haven backup, torii keeps your own events, your DMs and what was sent to you, and leaves the rest. Up to 100k events per file.</p>
+        <p class="cap" style="margin-top:0">A JSONL file or a Haven backup (<code>haven_backup.zip</code>), up to 100k events. Invalid and duplicate events are skipped.</p>
         <div class="addbar" style="display:flex;gap:.5rem;align-items:center">
           <input type="file" id="imp_file" aria-label="Events file to import" accept=".jsonl,.json,.ndjson,.zip,application/x-ndjson,application/json,application/zip" class="field" style="flex:1">
           <button class="btn" id="imp_btn">Import file</button>
@@ -327,7 +327,7 @@
 
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from a running Haven</h4>
       <div class="sect">
-        <p class="cap" style="margin-top:0">Bring your notes, private events, DMs and what was sent to you from a Haven relay. Your browser connects to it and your signer signs in to its private and chat relays, so torii never needs your key.</p>
+        <p class="cap" style="margin-top:0">Copy your notes, DMs and what was sent to you from a Haven relay. Your signer signs in to it, so torii never sees your key.</p>
         <div class="addbar" style="display:flex;gap:.5rem;align-items:center">
           <input class="field" id="haven_url" aria-label="Haven address" placeholder="wss://haven.example.com" style="flex:1">
           <button class="btn" id="haven_btn">Import from Haven</button>
@@ -337,7 +337,7 @@
 
       <h4 style="font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;margin:1.6rem 0 .6rem">Import from your relays</h4>
       <div class="sect">
-        <p class="cap" style="margin-top:0">Pull your own past events and encrypted DMs from your NIP-65 write relays (plus any extras) and your NIP-17 DM relays. Also available on the Archive tab. Leave the date blank to reach as far back as the relays hold.</p>
+        <p class="cap" style="margin-top:0">Copy your past notes and DMs from your relays. Leave the date blank to fetch everything.</p>
         <div class="importrow">
           <label class="implab">since <input type="date" class="field" id="d-import-since"></label>
           <input class="field" id="d-import-relays" aria-label="Extra relays to import from" placeholder="extra relays, optional, comma or space separated">
