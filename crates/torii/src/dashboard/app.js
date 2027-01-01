@@ -163,10 +163,21 @@ function renderOverview(d){
        dbCell(d)];
   renderQuick(d);
   $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl"${t?` data-tip="${esc(t)}" tabindex="0"`:''}>${l}</div></div>`).join('');
-  const rows=[['local','ws://'+location.host]];
+  const rows=[];
+  if(d.serviceUrl) rows.push(['public',d.serviceUrl]);
+  rows.push([d.serviceUrl?'local':'address',(location.protocol==='https:'?'wss://':'ws://')+location.host]);
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
+  renderClients(d.clients||[]);
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
   const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
+}
+// The clients that signed in as you lately (#7). None is the usual reason
+// for "I added torii and see nothing".
+function renderClients(cs){
+  const el=$('clients'); if(!el) return;
+  el.innerHTML=cs.length
+    ?'<span class="k">signed in lately</span>'+cs.map(c=>`<div class="cli"><span class="v" title="${esc(c.agent)}">${esc(c.agent?midTrunc(c.agent,48):'a client that sent no name')}</span><span class="dim">${agoShort(c.at)} ago</span></div>`).join('')
+    :'<p class="hint">No client has signed in as you since torii started. If your client shows nothing from torii, check that it supports signing in to relays (NIP-42) and that it\'s set to do it.</p>';
 }
 // Quick toggles: what torii is doing right now, each linking to its section
 // in Settings. Members see the states; only the owner may change them, and
@@ -401,8 +412,10 @@ function applyIdentity(r,pubkey){
 function showSigner(){
   const S=window.toriiSigner, el=$('idsigner');
   if(!el) return;
-  el.textContent=S?'signed in with a remote signer (NIP-46)':hasExtension()?'signed in with a browser extension (NIP-07)':'no signer on this page: signing needs one';
+  const relays=S&&S.session&&S.session.relayUrls||[];
+  el.textContent=S?'signed in with a remote signer (NIP-46)'+(relays.length?', through '+relays.map(u=>u.replace(/^wss?:\/\//,'')).join(', '):''):hasExtension()?'signed in with a browser extension (NIP-07)':'no signer connected: signing needs one';
   el.classList.toggle('warn',!S&&!hasExtension());
+  $('opt_disconnect').hidden=!S;
 }
 async function loadProfile(){
   if(!myPub) return;
@@ -480,7 +493,17 @@ async function boot(){
 }
 // The signer the dashboard signs and decrypts with: the remote signer if one
 // is connected, else the NIP-07 extension.
-function signer(){ return window.toriiSigner||window.nostr||null; }
+function signer(){
+  const S=window.toriiSigner;
+  if(!S) return window.nostr||null;
+  // A remote signer may wait for approval on a phone: say so while it does.
+  return {...S, signEvent:(ev)=>signWait(S.signEvent(ev))};
+}
+let signPending=0;
+async function signWait(p){
+  signPending++; $('signwait').hidden=false;
+  try{ return await p; } finally{ if(--signPending===0) $('signwait').hidden=true; }
+}
 // Sign the NIP-98 login request with S and start the dashboard. Throws with
 // the server's reason when it refuses.
 async function loginWith(S){
@@ -572,6 +595,8 @@ const toggleMenu=makeDropdown('avatar','idmenu');
 $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
 $('opt_data').onclick=()=>{ toggleMenu(false); showTop('data'); };
 $('opt_logout').onclick=signOut;
+// Forget the remote signer, staying signed in to the dashboard.
+$('opt_disconnect').onclick=()=>{ toggleMenu(false); n46Drop(); showSigner(); };
 // ---- import / export ----
 $('exp_btn').onclick=()=>{
   const scope=document.querySelector('input[name=expscope]:checked').value;

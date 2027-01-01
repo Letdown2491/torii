@@ -97,6 +97,8 @@ pub struct AppState {
     /// Admits every TCP connection, on the relay's and the dashboard's
     /// listeners alike.
     pub gate: Arc<serve::Gate>,
+    /// Each member's last few signed-in clients, for their Overview.
+    pub clients: conn::RecentClients,
     /// NIP-98 auth for the dashboard sign-in and NIP-86.
     pub nip98: nip98::Nip98,
     /// The listeners, moved live when their addresses change. Set once
@@ -383,6 +385,7 @@ async fn root(
         let ticket = ticket.map(|axum::Extension(t)| t);
         // Through a trusted proxy, the client is the address it forwards.
         let client = state.config().proxies.client_ip(peer.ip(), &headers);
+        let agent = conn::agent_of(&headers);
         if let Some(t) = &ticket
             && client != peer.ip().to_canonical()
         {
@@ -394,7 +397,7 @@ async fn root(
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
-                conn::serve(socket, state, ticket, client).await;
+                conn::serve(socket, state, ticket, client, agent).await;
             });
     }
     let wants_nip11 = headers
@@ -742,6 +745,7 @@ async fn run() -> anyhow::Result<()> {
         hydrator: Arc::default(),
         threads: Arc::default(),
         gate: gate.clone(),
+        clients: conn::RecentClients::default(),
         nip98: nip98::Nip98::default(),
         listeners: std::sync::OnceLock::new(),
         public_rate: conn::PublicRate::default(),

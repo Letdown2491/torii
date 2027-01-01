@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use crate::outbox::DmSend;
 use crate::scope::{Member, Saved, View, matches_nothing};
 use crate::serve::Ticket;
+use crate::util::Locked as _;
 use crate::{AppState, LiveEvent};
 
 const AUTH_WINDOW_SECS: u64 = 600;
@@ -141,9 +142,65 @@ fn check_query(sub: &str, filters: &[&Filter]) -> Result<(), String> {
     Ok(())
 }
 
+/// The last few clients each member signed in from, kept in memory for
+/// their Overview (#7): "I added torii and see nothing" is nearly always a
+/// client that never signed in.
+#[derive(Default)]
+pub struct RecentClients(
+    std::sync::Mutex<HashMap<PublicKey, std::collections::VecDeque<RecentClient>>>,
+);
+
+#[derive(Clone, serde::Serialize)]
+pub struct RecentClient {
+    /// When it signed in, in seconds.
+    pub at: u64,
+    /// Its User-Agent, as it sent it; empty if it sent none.
+    pub agent: String,
+}
+
+impl RecentClients {
+    const KEEP: usize = 5;
+
+    /// A member signed in from `agent`. The same client again moves to the
+    /// front rather than filling the list.
+    fn note(&self, pk: PublicKey, agent: &str) {
+        let mut m = self.0.locked();
+        let list = m.entry(pk).or_default();
+        list.retain(|c| c.agent != agent);
+        list.push_front(RecentClient {
+            at: Timestamp::now().as_secs(),
+            agent: agent.to_string(),
+        });
+        list.truncate(Self::KEEP);
+    }
+
+    /// `pk`'s, newest first.
+    pub fn of(&self, pk: &PublicKey) -> Vec<RecentClient> {
+        self.0
+            .locked()
+            .get(pk)
+            .map(|l| l.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// A client's User-Agent, made safe to keep and show: printable, and short.
+pub fn agent_of(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect()
+}
+
 struct Session {
     /// The client's address, for public mode's rates.
     client: std::net::IpAddr,
+    /// Its User-Agent, for the member's recent clients.
+    agent: String,
     challenge: String,
     /// Every key this connection authenticated as, in order.
     authed: Vec<PublicKey>,
@@ -191,11 +248,13 @@ pub async fn serve(
     state: Arc<AppState>,
     ticket: Option<Arc<Ticket>>,
     client: std::net::IpAddr,
+    agent: String,
 ) {
     let mut challenge = [0u8; 16];
     getrandom(&mut challenge);
     let mut s = Session {
         client,
+        agent,
         challenge: hex::encode(challenge),
         authed: Vec::new(),
         auth_tries: 0,
@@ -514,6 +573,9 @@ fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<String> {
     }
     if ok.is_ok() && !s.authed.contains(&ev.pubkey) {
         s.authed.push(ev.pubkey);
+        if state.view.access().admit(ev.pubkey).is_some() {
+            state.clients.note(ev.pubkey, &s.agent);
+        }
     }
     vec![json!(["OK", ev.id, ok.is_ok(), ok.err().unwrap_or_default()]).to_string()]
 }

@@ -40,8 +40,7 @@ fn browser_available() -> bool {
 /// Run the browser as `keys`, signing what the page asks it to.
 async fn browse(t: &Torii, role: &str, keys: &Keys) -> Value {
     let mut cmd = tokio::process::Command::new("node");
-    cmd.arg(format!("{}/dashboard_ui.mjs", js_dir()))
-        .args([t.http_url().as_str(), role, pk(keys).as_str()]);
+    cmd.arg(format!("{}/dashboard_ui.mjs", js_dir())).args([t.http_url().as_str(), role, pk(keys).as_str()]);
     if let Ok(dir) = std::env::var("TORII_UI_SHOTS") {
         std::fs::create_dir_all(&dir).unwrap();
         cmd.arg(dir);

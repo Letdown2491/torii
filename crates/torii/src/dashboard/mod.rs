@@ -659,6 +659,8 @@ struct KindCount {
 #[serde(rename_all = "camelCase")]
 struct StatsResponse {
     name: String,
+    /// The signed-in account's last few clients on the relay.
+    clients: Vec<crate::conn::RecentClient>,
     owner: String,
     service_url: String,
     onion: String,
@@ -748,6 +750,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         members: cfg.member_keys().len(),
         ..Default::default()
     };
+    out.clients = d.app.clients.of(&pk);
     out.warmup = d.app.warmup.view(d.app.ingest_stats.ingested());
     let view = d.app.view.clone();
     if Role::of(&cfg, &pk) < Role::Owner {

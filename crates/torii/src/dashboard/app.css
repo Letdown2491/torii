@@ -381,3 +381,15 @@ button.gchip:hover{border-color:var(--shu);color:var(--ink)}
 .mem .mname{font-family:var(--sans);font-size:12.5px;color:var(--ink);flex:none;max-width:14rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mem .mname+.id{color:var(--faint);min-width:0;overflow:hidden;text-overflow:ellipsis}
 #pane-relays .paneh+.cap{margin-top:.5rem}
+.clients{margin-top:.45rem;font-size:12px}
+.clients .k{display:block;font-family:var(--sans);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin-bottom:.2rem}
+.cli{display:flex;justify-content:space-between;gap:.8rem;padding:.15rem 0}
+.cli .v{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+.cli .dim{flex:none;color:var(--faint)}
+.signwait{position:fixed;left:50%;bottom:1.2rem;transform:translateX(-50%);z-index:60;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:.5rem 1rem;font-size:12px;color:var(--ink-2);box-shadow:0 6px 20px rgba(0,0,0,.25)}
+/* Touch screens: controls a finger can hit (#10). */
+@media (pointer:coarse){
+  .btn,.toptab,.settab,.idopt{min-height:40px}
+  .rm,.rrm,.evx,.idel{min-width:36px;min-height:36px}
+  .tgl{transform:scale(1.15)}
+}

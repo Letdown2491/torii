@@ -25,6 +25,7 @@
         <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span><span class="idsigner" id="idsigner"></span></div>
         <button class="idopt" role="menuitem" id="opt_settings" hidden>Settings</button>
         <button class="idopt" role="menuitem" id="opt_data">Import / Export</button>
+        <button class="idopt" role="menuitem" id="opt_disconnect" hidden>Disconnect signer</button>
         <button class="idopt" role="menuitem" id="opt_logout">Log out</button>
       </div>
     </div>
@@ -62,7 +63,7 @@
       <div class="block connect"><h3>Connect a client <span class="sub">use torii from your nostr apps</span></h3>
         <ol class="steps">
           <li>Add this address as a relay in your client (Damus, Amethyst, Primal, Coracle, noStrudel…):<div class="addrlist" id="addresses"></div></li>
-          <li>Sign in with the same key when the client asks. torii only serves members who have signed in (NIP-42).</li>
+          <li>Sign in with the same key when the client asks. torii only serves members who have signed in (NIP-42).<div class="clients" id="clients"></div></li>
           <li id="connect-relays">Optionally, list torii in your relays on the <button class="qlink" type="button" data-goto="relays">Relays</button> tab, so your notes also reach it from other devices.</li>
         </ol>
       </div>
@@ -346,6 +347,8 @@
       </div>
     </div>
   </section>
+
+  <div class="signwait" id="signwait" role="status" hidden>Waiting for your signer to approve…</div>
 
   <footer>
     <svg class="m" viewBox="0 0 40 34" aria-hidden="true"><rect x="1" y="3" width="38" height="4.4" rx="1.4"/><rect x="6.5" y="10.5" width="27" height="3.2" rx="1"/><rect x="9.5" y="5" width="4.2" height="27" rx="1"/><rect x="26.3" y="5" width="4.2" height="27" rx="1"/></svg>
