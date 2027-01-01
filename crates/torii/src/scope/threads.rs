@@ -59,9 +59,12 @@ impl View {
             }
             set.insert(*id);
         }
-        if set.len() != before {
+        let changed = set.len() != before;
+        drop(all);
+        if changed {
             self.threads_dirty
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.forget_stats(Some(&member));
         }
         if capped {
             tracing::info!(

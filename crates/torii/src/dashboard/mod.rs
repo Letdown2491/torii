@@ -840,9 +840,10 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
 
 impl Dash {
     /// Stored events per ingested kind, plus gift wraps (shown as DMs).
+    /// Counted without the cache's lock held, so a slow count doesn't hold
+    /// up every other stats request; two at once may both count.
     fn kind_counts(&self, cfg: &Config) -> (Vec<KindCount>, usize) {
-        let mut cache = self.kind_counts.locked();
-        if let Some((at, kinds, total)) = &*cache
+        if let Some((at, kinds, total)) = &*self.kind_counts.locked()
             && at.elapsed() < KIND_COUNT_TTL
         {
             return (kinds.clone(), *total);
@@ -862,7 +863,7 @@ impl Dash {
                 .collect()
         });
         let total = kinds.iter().map(|k| k.count).sum();
-        *cache = Some((Instant::now(), kinds.clone(), total));
+        *self.kind_counts.locked() = Some((Instant::now(), kinds.clone(), total));
         (kinds, total)
     }
 }

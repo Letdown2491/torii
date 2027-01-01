@@ -132,8 +132,12 @@ fn pass_under(
             "gc: read the first {LIST_SCAN_CAP} member lists only; some listed events may age out"
         );
     }
-    let windows = cfg.retention_windows();
     let now = Timestamp::now().as_secs();
+    let expired = view.sweep_expired(now)?;
+    if expired > 0 {
+        tracing::info!("gc: deleted {expired} expired events (NIP-40)");
+    }
+    let windows = cfg.retention_windows();
     let mut deleted = 0;
     for (kind, days) in &windows {
         let cutoff = Timestamp::from(now.saturating_sub(days * DAY));
@@ -385,6 +389,95 @@ mod tests {
             json.contains(&kept.id.to_hex()) && !json.contains(&gone.id.to_hex()),
             "{json}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expired_events_are_swept_whoever_wrote_them() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let member = Keys::generate();
+        let store = torii_store::Store::open(&dir, 1 << 26).unwrap();
+        let view = View::new(store, Access::new([member.public_key()]), 500, false);
+        let now = Timestamp::now().as_secs();
+        let note = |k: &Keys, expires: Option<u64>| {
+            let tags: Vec<Tag> = expires
+                .map(|t| Tag::expiration(Timestamp::from(t)))
+                .into_iter()
+                .collect();
+            EventBuilder::new(Kind::TextNote, "hi")
+                .tags(tags)
+                .finalize(k)
+                .unwrap()
+        };
+        let evs = [
+            note(&Keys::generate(), Some(now + 100)),
+            note(&member, Some(now + 100)),
+            note(&member, Some(now + 10_000)),
+            note(&member, None),
+        ];
+        for ev in &evs {
+            assert!(view.ingest(ev));
+        }
+        assert_eq!(
+            view.sweep_expired(now).unwrap(),
+            0,
+            "nothing has expired yet"
+        );
+        assert_eq!(view.count_kind(1), 4);
+        assert_eq!(view.sweep_expired(now + 200).unwrap(), 2);
+        assert!(!view.has(&evs[0].id) && !view.has(&evs[1].id));
+        assert!(view.has(&evs[2].id) && view.has(&evs[3].id));
+        assert_eq!(
+            view.sweep_expired(now + 200).unwrap(),
+            0,
+            "a second sweep found more"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A deletion request that carries an expiration is what keeps what it
+    /// deleted from being stored again, so the sweep leaves it.
+    #[test]
+    fn expired_deletions_stay_and_keep_their_events_out() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-tomb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let alice = Keys::generate();
+        let store = torii_store::Store::open(&dir, 1 << 26).unwrap();
+        let view = View::new(store, Access::new([alice.public_key()]), 500, false);
+        let now = Timestamp::now().as_secs();
+        let note = EventBuilder::new(Kind::TextNote, "oops")
+            .finalize(&alice)
+            .unwrap();
+        let article = EventBuilder::new(Kind::from(30023), "draft")
+            .tag(Tag::identifier("post"))
+            .finalize(&alice)
+            .unwrap();
+        let coord = format!("30023:{}:post", alice.public_key().to_hex());
+        let expires = Tag::expiration(Timestamp::from(now + 100));
+        let by_id = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([Tag::event(note.id), expires.clone()])
+            .finalize(&alice)
+            .unwrap();
+        let by_address = EventBuilder::new(Kind::EventDeletion, "")
+            .tags([Tag::parse(["a", coord.as_str()]).unwrap(), expires])
+            .finalize(&alice)
+            .unwrap();
+        for ev in [&note, &article, &by_id, &by_address] {
+            assert!(view.ingest(ev));
+        }
+        assert!(!view.has(&note.id) && !view.has(&article.id));
+        assert_eq!(
+            view.sweep_expired(now + 200).unwrap(),
+            0,
+            "a deletion was swept"
+        );
+        assert!(view.has(&by_id.id) && view.has(&by_address.id));
+        // Brought back by a re-broadcast or an import: still refused.
+        view.ingest(&note);
+        view.ingest(&article);
+        assert!(!view.has(&note.id), "a deleted note came back");
+        assert!(!view.has(&article.id), "a deleted article came back");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

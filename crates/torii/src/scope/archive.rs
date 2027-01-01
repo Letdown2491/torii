@@ -2,26 +2,53 @@
 //! export, and profile cards.
 
 use super::*;
-use crate::util::Shared as _;
+use crate::util::{Locked as _, Shared as _};
+
+/// How long a member's dashboard numbers are reused. The page asks every
+/// few seconds, and the filtered inbox count reads each inbox event's body.
+const STATS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl View {
     /// A member's own numbers for the dashboard: follows, events they wrote,
     /// and their inbox as their view shows it and before the WoT filter.
+    /// Reused for [`STATS_TTL`], or until the member's filter changes.
     pub fn member_stats(&self, m: &Member) -> MemberStats {
+        let me = m.pubkey();
+        if let Some((at, s)) = self.stats.locked().get(&me)
+            && at.elapsed() < STATS_TTL
+        {
+            return *s;
+        }
+        let s = self.count_member_stats(m);
+        let mut all = self.stats.locked();
+        all.retain(|_, (at, _)| at.elapsed() < STATS_TTL);
+        all.insert(me, (std::time::Instant::now(), s));
+        s
+    }
+
+    /// Forget cached dashboard numbers, when what they count changed.
+    pub(super) fn forget_stats(&self, member: Option<&PublicKey>) {
+        let mut all = self.stats.locked();
+        match member {
+            Some(pk) => {
+                all.remove(pk);
+            }
+            None => all.clear(),
+        }
+    }
+
+    fn count_member_stats(&self, m: &Member) -> MemberStats {
         let me = m.pubkey();
         let following = self
             .follows
             .reading()
             .get(&me)
             .map_or(0, |(_, f)| f.iter().filter(|p| **p != me).count());
-        let notes = or_log(
-            "count",
-            self.store.count(&Filter::new().author(me), |_, _| true),
-        );
+        let notes = or_log("count", self.store.count(&Filter::new().author(me)));
         let inbox = Filter::new()
             .kinds(kinds::INBOX.iter().map(|k| Kind::from(*k)))
             .pubkey(me);
-        let inbox_total = or_log("count", self.store.count(&inbox, |_, _| true));
+        let inbox_total = or_log("count", self.store.count(&inbox));
         let shown = if self.wot_inbox() {
             or_log("count", self.count(std::slice::from_ref(m), &inbox)).0
         } else {
