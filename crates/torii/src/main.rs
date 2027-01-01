@@ -101,6 +101,8 @@ pub struct AppState {
     /// The listeners, moved live when their addresses change. Set once
     /// they're bound.
     pub listeners: std::sync::OnceLock<Arc<listen::Listeners>>,
+    /// Public mode's per-address rates for readers who aren't members.
+    pub public_rate: conn::PublicRate,
     /// A `map_size_gb` or `data_dir` change being applied; one at a time.
     storage_change: Arc<std::sync::Mutex<()>>,
     /// What the last storage change said, for the owner's dashboard: why it
@@ -197,6 +199,7 @@ impl AppState {
     fn apply(&self, cfg: &Config) {
         self.view.set_members(cfg.member_keys());
         self.view.set_max_limit(cfg.max_query_limit);
+        self.view.set_public(cfg.public_members());
         self.own.reconfigure(cfg);
         self.gate
             .reconfigure(cfg.max_conns_per_ip as usize, cfg.proxies.clone());
@@ -389,7 +392,7 @@ async fn root(
             .max_message_size(MAX_MESSAGE_BYTES)
             .max_frame_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
-                conn::serve(socket, state, ticket).await;
+                conn::serve(socket, state, ticket, client).await;
             });
     }
     let wants_nip11 = headers
@@ -398,14 +401,23 @@ async fn root(
         .is_some_and(|a| a.contains("application/nostr+json"));
     if wants_nip11 {
         let cfg = state.config();
+        // In public mode anyone may read members' public events and send
+        // them replies, so reads aren't behind AUTH; writes are still
+        // restricted to what's addressed to members.
+        let public = state.view.public_mode();
+        let description = if public && cfg.relay_info.description.is_empty() {
+            "A personal relay: it serves its members' public notes, and takes replies and mentions for them."
+        } else {
+            cfg.relay_info.description.as_str()
+        };
         let mut info = json!({
             "name": cfg.relay_info.name,
-            "description": cfg.relay_info.description,
+            "description": description,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
             "supported_nips": [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86],
             "limitation": {
-                "auth_required": true,
+                "auth_required": !public,
                 "restricted_writes": true,
                 "max_limit": state.view.max_limit(),
                 "default_limit": state.view.max_limit(),
@@ -632,6 +644,7 @@ async fn run() -> anyhow::Result<()> {
     );
     view.load_follows();
     view.load_mutes();
+    view.set_public(cfg.public_members());
     let view = Arc::new(view);
     let discovery = cfg.discovery_relays();
     let personal = Arc::new(personal::Personal::load(&cfg.data_dir));
@@ -700,6 +713,7 @@ async fn run() -> anyhow::Result<()> {
         gate: gate.clone(),
         nip98: nip98::Nip98::default(),
         listeners: std::sync::OnceLock::new(),
+        public_rate: conn::PublicRate::default(),
         storage_change: Arc::default(),
         storage_notes: Arc::default(),
         reputation: Arc::new(profile::Reputation::load(

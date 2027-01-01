@@ -72,6 +72,21 @@ contact = ""
 # [[members]]
 # pubkey = "npub1trustedfriend..."
 # ingest = false
+#
+# With public mode on (see [public] below), public = true lets anyone read
+# this member's public events and send them replies, as a NIP-65 relay would.
+# public = true
+
+[public]
+# Public mode, off by default. On, torii is also a public outbox and inbox for
+# each member who sets public = true: anyone may read their public events
+# (never DMs, drafts or app data), and people in their web of trust may send
+# them replies, mentions, reactions, reposts and zaps, as with Haven. A
+# stranger's direct reply to one of their notes gets in too. Gift wraps need
+# the sender signed in as someone the recipient trusts. Everything else, your
+# follows' feeds included, stays behind sign-in. Readers who don't sign in
+# are rate-limited per address. See deploy/PUBLIC-DEPLOYMENT.md.
+enabled = false
 
 [retention]
 # Kind-tiered age pruning. Only *regular* kinds are pruned by age; replaceable
