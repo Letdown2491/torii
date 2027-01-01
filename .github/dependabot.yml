@@ -28,6 +28,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Held to what axum 0.8 uses, so each stack is compiled once. Lift these
+    # when axum moves.
+    ignore:
+      - dependency-name: tokio-tungstenite
+        versions: [">=0.30"]
+      - dependency-name: sha2
+        versions: [">=0.11"]
   # The dashboard's type check and browser test (TypeScript, Playwright).
   - package-ecosystem: npm
     directory: /tests/blackbox/js
