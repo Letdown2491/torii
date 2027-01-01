@@ -594,7 +594,8 @@ pub async fn file_import(
     let stats = d.app.ingest_stats.clone();
     let counts = tokio::task::spawn_blocking(move || {
         let mut c = ImportCounts::default();
-        let mut load = |lines: &[u8], keep: &dyn Fn(&Event) -> bool| {
+        // Whether to go on: false once the import is cut short.
+        let mut load = |lines: &[u8], keep: &dyn Fn(&Event) -> bool| -> bool {
             let mut at = 0;
             let mut stream = serde_json::Deserializer::from_slice(lines).into_iter::<Event>();
             while let Some(ev) = stream.next() {
@@ -642,16 +643,17 @@ pub async fn file_import(
                     }
                 }
             }
+            !c.truncated
         };
         if super::unzip::is_zip(&body) {
             // A Haven backup: one JSON-lines file per relay (see haven_keeps).
             let r = super::unzip::for_each(
                 &body,
                 |n| HAVEN_RELAYS.iter().any(|r| n == format!("{r}.jsonl")),
-                HAVEN_ENTRY_MAX,
+                HAVEN_LIMITS,
                 |name, lines| {
                     let relay = name.trim_end_matches(".jsonl");
-                    load(lines, &|ev| haven_keeps(relay, ev, pk));
+                    load(lines, &|ev| haven_keeps(relay, ev, pk))
                 },
             );
             if let Err(e) = r {
@@ -675,8 +677,13 @@ pub async fn file_import(
 /// Haven's relays whose backups torii reads. Its `blossom.jsonl` is a blob
 /// index, not events worth keeping.
 const HAVEN_RELAYS: [&str; 4] = ["outbox", "private", "chat", "inbox"];
-/// The most one inflated backup file may take.
-const HAVEN_ENTRY_MAX: usize = 512 << 20;
+/// How far one Haven backup may inflate: each file, and all of them. A
+/// backup's JSON lines compress several times over, and the event cap
+/// (`MAX_IMPORT_EVENTS`) stops well before these in any real one.
+const HAVEN_LIMITS: super::unzip::Limits = super::unzip::Limits {
+    entry: 256 << 20,
+    total: 512 << 20,
+};
 
 fn is_zero(n: &usize) -> bool {
     *n == 0

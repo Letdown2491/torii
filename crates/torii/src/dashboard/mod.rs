@@ -98,6 +98,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         // anything, and anything else gets a 405.
         .route("/api/qr", post(qr))
         .route("/api/login", post(auth::login))
+        .route("/api/login/challenge", get(auth::login_challenge))
         .route("/api/logout", post(auth::logout))
         .route("/api/session", get(session))
         .route("/api/profile", get(profile))
@@ -1004,9 +1005,10 @@ async fn network(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = d.require(&headers, Role::Owner) {
-        return r;
-    }
+    let cfg = match d.require(&headers, Role::Owner) {
+        Ok((cfg, _)) => cfg,
+        Err(r) => return r,
+    };
     let env_file = std::env::var("TORII_ENV_FILE").unwrap_or_default();
     if method == Method::POST {
         #[derive(Deserialize)]
@@ -1040,16 +1042,33 @@ async fn network(
             "note": "run `docker compose up -d` on the host to apply the new binding",
         }));
     }
+    // Under Docker the host side of the port mapping decides; anywhere else
+    // torii's own listen_addr does.
     let bind = std::env::var("TORII_BIND")
         .ok()
         .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| "127.0.0.1".into());
-    let mode = match bind.as_str() {
-        "127.0.0.1" | "localhost" | "::1" => "localhost",
-        "0.0.0.0" | "::" => "lan",
+        .unwrap_or_else(|| listen_host(&cfg.listen_addr));
+    let mode = match bind.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => "localhost",
+        Ok(ip) if ip.is_unspecified() => "lan",
+        _ if bind.eq_ignore_ascii_case("localhost") => "localhost",
         _ => "custom",
     };
     json_ok(json!({"bind": bind, "mode": mode, "canApply": !env_file.is_empty()}))
+}
+
+/// The host part of a listen address: `0.0.0.0` of `0.0.0.0:3334`, `::1`
+/// of `[::1]:3334`.
+fn listen_host(addr: &str) -> String {
+    let addr = addr.trim();
+    match addr.parse::<std::net::SocketAddr>() {
+        Ok(a) => a.ip().to_string(),
+        Err(_) => addr
+            .rsplit_once(':')
+            .map_or(addr, |(h, _)| h)
+            .trim_matches(['[', ']'])
+            .to_string(),
+    }
 }
 
 /// Set KEY=value in a dotenv file, keeping the rest of it.

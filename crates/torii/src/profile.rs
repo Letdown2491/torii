@@ -312,24 +312,33 @@ impl Reputation {
     }
 
     /// Save to `path` from now on, starting now.
-    pub fn relocate(&self, path: PathBuf) {
+    pub fn relocate(&self, path: PathBuf) -> std::io::Result<()> {
         *self.path.locked() = path;
         self.inner.locked().dirty = true;
-        self.save();
+        self.write()
     }
 
     pub fn save(&self) {
+        let _ = self.write();
+    }
+
+    fn write(&self) -> std::io::Result<()> {
         let bytes = {
             let mut r = self.inner.locked();
             if !r.dirty {
-                return;
+                return Ok(());
             }
             r.dirty = false;
             serde_json::to_vec(&r.m)
         };
-        if let Ok(b) = bytes {
-            let _ = crate::personal::save_atomic(&self.path.locked(), &b);
+        let r = bytes
+            .map_err(std::io::Error::other)
+            .and_then(|b| crate::personal::save_atomic(&self.path.locked(), &b));
+        if r.is_err() {
+            // Try again at the next save.
+            self.inner.locked().dirty = true;
         }
+        r
     }
 }
 

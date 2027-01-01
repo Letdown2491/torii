@@ -66,7 +66,7 @@ By default the dashboard shares the relay's address, so your proxy serves it pub
 
 ```toml
 [dashboard]
-listen_addr = "127.0.0.1:3335"
+listen_addr = "127.0.0.1:3336"
 ```
 
 The dashboard then listens on its own private address, which you reach over an SSH tunnel or Tailscale, while the relay stays public. `/healthz` stays on the relay's port for monitoring. Alternatively, restrict `/api/*` to your own addresses at the proxy (see the commented block in the Caddyfile), but a separate listener is cleaner.
@@ -101,7 +101,7 @@ trusted_proxies = ["127.0.0.1", "::1"]
 max_conns_per_ip = 32
 
 [dashboard]
-listen_addr = "127.0.0.1:3335"
+listen_addr = "127.0.0.1:3336"
 ```
 
 ## Check before you open the firewall

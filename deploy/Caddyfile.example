@@ -55,7 +55,7 @@ relay.example.com {
 
 	# ---- optional: keep the dashboard control plane private ----
 	# Strongest option: don't proxy the dashboard at all. Set dashboard.listen_addr
-	# in config.toml (e.g. 127.0.0.1:3335) so the dashboard binds to a private
+	# in config.toml (e.g. 127.0.0.1:3336) so the dashboard binds to a private
 	# address and never touches this public site; reach it over SSH/Tailscale.
 	# /healthz stays on the relay port. If you'd rather keep it on this site, the
 	# relay (websocket + NIP-11) lives at "/" and MUST stay public, while the

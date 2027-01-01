@@ -23,7 +23,11 @@
 //! (`[tor] onion_listen`), Tor's `HiddenServiceExportCircuitID haproxy`
 //! starts each connection with a PROXY protocol header naming its circuit,
 //! and each circuit is counted as an address of its own, so one visitor
-//! can't evict the others.
+//! can't evict the others. Only Tor's word counts: the header must name a
+//! circuit (Tor's fc00:dead:beef:4dad::/64, or UNKNOWN), and it is believed
+//! only from loopback, a trusted proxy, or a host `TORII_ONION_FROM` names
+//! (the Docker sidecar). From anyone else the connection is counted under
+//! its own address.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -130,6 +134,10 @@ pub async fn serve(
             tokio::spawn(async move {
                 let mut tcp = tcp;
                 let client = match tokio::time::timeout(PROXY_WAIT, proxy_header(&mut tcp)).await {
+                    Ok(Ok(_)) if !onion_peer(&gate, peer.ip()).await => {
+                        warn_untrusted_onion_peer(peer.ip());
+                        peer
+                    }
                     Ok(Ok(client)) => client.map_or(peer, |ip| SocketAddr::new(ip, 0)),
                     Ok(Err(e)) => {
                         tracing::warn!("http: onion connection from {peer} dropped: {e}");
@@ -216,6 +224,9 @@ async fn proxy_header(tcp: &mut tokio::net::TcpStream) -> Result<Option<IpAddr>,
     parse_proxy_header(&line[..line.len() - 2])
 }
 
+/// The circuit a PROXY header from Tor names. Tor only ever sends `TCP6`
+/// with a source in fc00:dead:beef:4dad::/64, or `UNKNOWN`; a header that
+/// names any other address is someone else's, and is refused.
 fn parse_proxy_header(line: &[u8]) -> Result<Option<IpAddr>, String> {
     let line = std::str::from_utf8(line).map_err(|_| "PROXY header isn't text")?;
     let mut parts = line.split(' ');
@@ -224,11 +235,60 @@ fn parse_proxy_header(line: &[u8]) -> Result<Option<IpAddr>, String> {
     }
     match (parts.next(), parts.next()) {
         (Some("UNKNOWN"), _) => Ok(None),
-        (Some("TCP4" | "TCP6"), Some(src)) => src
-            .parse::<IpAddr>()
-            .map(Some)
-            .map_err(|_| "bad address in PROXY header".into()),
+        (Some("TCP4" | "TCP6"), Some(src)) => match src.parse::<IpAddr>() {
+            Ok(IpAddr::V6(v6)) if v6.segments()[..4] == TOR_CIRCUITS => Ok(Some(IpAddr::V6(v6))),
+            Ok(ip) => Err(format!(
+                "the PROXY header names {ip}, which isn't a Tor circuit"
+            )),
+            Err(_) => Err("bad address in PROXY header".into()),
+        },
         _ => Err("bad PROXY header".into()),
+    }
+}
+
+/// How long the addresses `TORII_ONION_FROM` names are kept before they are
+/// looked up again.
+const ONION_FROM_TTL: Duration = Duration::from_secs(60);
+
+/// Whether `peer` may tell torii which circuit a connection is on: loopback
+/// (Tor on the same machine), a trusted proxy, or a host `TORII_ONION_FROM`
+/// names (a comma-separated list of names or addresses; the Docker setup
+/// names the Tor sidecar).
+async fn onion_peer(gate: &Gate, peer: IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    if peer.is_loopback() || gate.trusts(peer) {
+        return true;
+    }
+    static CACHE: Mutex<Option<(Instant, Vec<IpAddr>)>> = Mutex::new(None);
+    if let Some((at, ips)) = &*CACHE.locked()
+        && at.elapsed() < ONION_FROM_TTL
+    {
+        return ips.contains(&peer);
+    }
+    let names = std::env::var("TORII_ONION_FROM").unwrap_or_default();
+    let mut ips = Vec::new();
+    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if let Ok(ip) = name.parse::<IpAddr>() {
+            ips.push(ip.to_canonical());
+        } else if let Ok(found) = tokio::net::lookup_host((name, 0)).await {
+            ips.extend(found.map(|a| a.ip().to_canonical()));
+        }
+    }
+    let ok = ips.contains(&peer);
+    *CACHE.locked() = Some((Instant::now(), ips));
+    ok
+}
+
+/// Say, at most once a minute, that a PROXY header came from somewhere
+/// torii doesn't take it from.
+fn warn_untrusted_onion_peer(peer: IpAddr) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.locked();
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+        *last = Some(Instant::now());
+        tracing::warn!(
+            "http: onion connection from {peer}, which isn't loopback, a trusted proxy or a host TORII_ONION_FROM names; its PROXY header is ignored and it counts as {peer}"
+        );
     }
 }
 
@@ -602,19 +662,34 @@ mod tests {
             parse_proxy_header(b"PROXY TCP6 fc00:dead:beef:4dad::0:1 ::1 1 80"),
             Ok(Some(ip("fc00:dead:beef:4dad::0:1")))
         );
-        assert_eq!(
-            parse_proxy_header(b"PROXY TCP4 203.0.113.5 10.0.0.2 5000 3335"),
-            Ok(Some(ip("203.0.113.5")))
-        );
         assert_eq!(parse_proxy_header(b"PROXY UNKNOWN"), Ok(None));
         for bad in [
             &b"GET / HTTP/1.1"[..],
+            // Only Tor's circuit addresses: never one that would pass for
+            // loopback, or for a real client's address.
+            b"PROXY TCP4 203.0.113.5 10.0.0.2 5000 3335",
+            b"PROXY TCP4 127.0.0.1 127.0.0.1 5000 3335",
+            b"PROXY TCP6 ::1 ::1 5000 3335",
+            b"PROXY TCP6 2001:db8::1 ::1 5000 3335",
             b"PROXY TCP6 nonsense",
             b"PROXY",
             b"",
         ] {
             assert!(parse_proxy_header(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_tor_may_name_the_circuit() {
+        let g = Gate::new(1, 100, crate::net::Proxies::parse(&["10.0.0.0/8".into()]));
+        assert!(onion_peer(&g, ip("127.0.0.1")).await);
+        assert!(onion_peer(&g, ip("::1")).await);
+        assert!(onion_peer(&g, ip("10.1.2.3")).await, "a trusted proxy");
+        assert!(
+            !onion_peer(&g, ip("172.20.0.5")).await,
+            "a neighbour on a shared network"
+        );
+        assert!(!onion_peer(&g, ip("203.0.113.5")).await);
     }
 
     #[test]

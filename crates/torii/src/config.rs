@@ -263,6 +263,27 @@ pub struct Public {
     pub domain: String,
 }
 
+/// The most `map_size_gb` or `global_max_gb` may be: 64 TiB, about what a
+/// 64-bit machine can map.
+pub const MAX_GB: u64 = 1 << 16;
+
+/// `gb` GiB in bytes, saturating rather than wrapping.
+fn gib(gb: u64) -> u64 {
+    gb.saturating_mul(1 << 30)
+}
+
+/// Whether two listen addresses would fight over one socket.
+fn addresses_clash(a: &str, b: &str) -> bool {
+    use std::net::SocketAddr;
+    match (a.parse::<SocketAddr>(), b.parse::<SocketAddr>()) {
+        (Ok(a), Ok(b)) => {
+            a.port() == b.port()
+                && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+        }
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
 /// Where the bundled proxy (docker-compose.yml's `public` profile) reaches
 /// torii from: its fixed address on the `torii-edge` network.
 pub const BUNDLED_PROXY: &str = "172.31.254.2";
@@ -347,11 +368,32 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_text(&text, path)
+    }
+
+    /// Parse and check a config's text, as [`Self::load`] does for the file
+    /// at `path`.
+    pub fn from_text(text: &str, path: &Path) -> Result<Self> {
         let mut unknown = Vec::new();
-        let de = toml::Deserializer::parse(&text).context("parsing config")?;
+        let de = toml::Deserializer::parse(text).context("parsing config")?;
         let mut cfg: Config = serde_ignored::deserialize(de, |key| unknown.push(key.to_string()))
             .context("parsing config")?;
         cfg.path = path.to_path_buf();
+        cfg.check_listeners()?;
+        // Sizes are in GiB; far past what any machine maps, their bytes
+        // would overflow.
+        if cfg.map_size_gb > MAX_GB as usize {
+            anyhow::bail!(
+                "map_size_gb {} is more than torii can map (at most {MAX_GB})",
+                cfg.map_size_gb
+            );
+        }
+        if cfg.retention.global_max_gb > MAX_GB {
+            anyhow::bail!(
+                "[retention] global_max_gb {} is more than any store can hold (at most {MAX_GB}; 0 means no cap)",
+                cfg.retention.global_max_gb
+            );
+        }
         let w = &mut cfg.warnings;
         for key in unknown {
             w.push(format!(
@@ -372,18 +414,6 @@ impl Config {
             anyhow::bail!(
                 "[dashboard] owner `{}` isn't a valid public key (npub or hex); fix it, or remove it to make the first member the owner",
                 cfg.dashboard.owner
-            );
-        }
-        if !cfg.dashboard.listen_addr.is_empty() && cfg.dashboard.listen_addr == cfg.listen_addr {
-            anyhow::bail!(
-                "[dashboard] listen_addr is the relay's own listen_addr ({}); leave it empty to serve the dashboard on the relay's port, or pick another",
-                cfg.listen_addr
-            );
-        }
-        let m = cfg.metrics.listen_addr.trim();
-        if !m.is_empty() && (m == cfg.listen_addr || m == cfg.dashboard.listen_addr.trim()) {
-            anyhow::bail!(
-                "[metrics] listen_addr ({m}) is already the relay's or the dashboard's; metrics need an address of their own"
             );
         }
         cfg.trusted_proxies.retain(|p| {
@@ -484,7 +514,45 @@ impl Config {
 
     /// Bytes `[retention] global_max_gb` allows; 0 means no cap.
     pub fn global_max_bytes(&self) -> u64 {
-        self.retention.global_max_gb << 30
+        gib(self.retention.global_max_gb)
+    }
+
+    /// The store's map size, `map_size_gb`, in bytes.
+    pub fn map_bytes(&self) -> usize {
+        usize::try_from(gib(self.map_size_gb as u64)).unwrap_or(usize::MAX)
+    }
+
+    /// Refuse two listeners on one address: the second bind would fail, at
+    /// startup or live. Addresses on one port clash when their hosts are
+    /// the same or either is a wildcard (0.0.0.0, ::).
+    fn check_listeners(&self) -> Result<()> {
+        let onion = self.tor.onion_listen();
+        let named = [
+            ("listen_addr", Some(self.listen_addr.as_str())),
+            ("[tor] onion_listen", onion.as_deref()),
+            (
+                "[dashboard] listen_addr",
+                Some(self.dashboard.listen_addr.as_str()),
+            ),
+            (
+                "[metrics] listen_addr",
+                Some(self.metrics.listen_addr.as_str()),
+            ),
+        ];
+        let named: Vec<(&str, &str)> = named
+            .into_iter()
+            .filter_map(|(n, a)| Some((n, a?.trim())).filter(|(_, a)| !a.is_empty()))
+            .collect();
+        for (i, (a_name, a)) in named.iter().enumerate() {
+            for (b_name, b) in &named[i + 1..] {
+                if addresses_clash(a, b) {
+                    anyhow::bail!(
+                        "{b_name} ({b}) clashes with {a_name} ({a}); each listener needs an address of its own (leave [dashboard] listen_addr empty to serve the dashboard on the relay's port)"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Where retention starts pruning by size: `global_max_gb`, but never
@@ -713,7 +781,7 @@ pub fn edit(path: &Path, f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing config")?;
     f(&mut doc)?;
     let out = doc.to_string();
-    let _: Config = toml::from_str(&out).context("the edited config doesn't parse")?;
+    Config::from_text(&out, path).context("the edited config doesn't load")?;
     write_file(path, out.as_bytes())
 }
 
@@ -1065,6 +1133,68 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{e:#}").contains("listen_addr"), "{e:#}");
+    }
+
+    #[test]
+    fn two_listeners_on_one_address_refuse_to_load() {
+        for (name, text) in [
+            (
+                "onion-dash",
+                "[tor]\nonion_listen = \"127.0.0.1:3335\"\n[dashboard]\nlisten_addr = \"127.0.0.1:3335\"\n",
+            ),
+            (
+                "relay-onion",
+                "listen_addr = \"0.0.0.0:3334\"\n[tor]\nonion_listen = \"127.0.0.1:3334\"\n",
+            ),
+            (
+                "onion-metrics",
+                "[tor]\nonion_listen = \"[::1]:9000\"\n[metrics]\nlisten_addr = \"[::]:9000\"\n",
+            ),
+        ] {
+            let e = load_text(name, text).unwrap_err();
+            assert!(format!("{e:#}").contains("clashes"), "{name}: {e:#}");
+        }
+        // The documented layout: relay, onion and dashboard apart.
+        load_text(
+            "apart",
+            "listen_addr = \"127.0.0.1:3334\"\n[tor]\nonion_listen = \"127.0.0.1:3335\"\n[dashboard]\nlisten_addr = \"127.0.0.1:3336\"\n[metrics]\nlisten_addr = \"127.0.0.2:3335\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sizes_that_would_wrap_refuse_to_load() {
+        // 2^34 + 1 GiB shifted into bytes wraps to 1 GiB.
+        for (name, text) in [
+            ("cap", "[retention]\nglobal_max_gb = 17179869185\n"),
+            ("map", "map_size_gb = 17179869185\n"),
+        ] {
+            let e = load_text(name, text).unwrap_err();
+            assert!(format!("{e:#}").contains("at most"), "{name}: {e:#}");
+        }
+        let cfg = load_text(
+            "big",
+            "map_size_gb = 65536\n[retention]\nglobal_max_gb = 65536\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.global_max_bytes(), 1 << 46);
+        assert_eq!(cfg.map_bytes() as u64, 1 << 46);
+    }
+
+    #[test]
+    fn an_edit_that_would_not_load_is_refused() {
+        let dir = std::env::temp_dir().join(format!("torii-config-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let before = "listen_addr = \"127.0.0.1:3334\"\n";
+        std::fs::write(&path, before).unwrap();
+        let r = edit(&path, |doc| {
+            table(doc, "dashboard")["listen_addr"] = toml_edit::value("127.0.0.1:3334");
+            Ok(())
+        });
+        assert!(r.is_err(), "a clashing edit was written");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

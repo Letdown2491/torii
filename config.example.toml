@@ -133,8 +133,10 @@ socks5 = "127.0.0.1:9050"
 # connections and crowd the others out. Give your hidden service its own port
 # here, with `HiddenServiceExportCircuitID haproxy` in torrc, and Tor tells
 # torii which circuit each connection came on: each counts against
-# max_conns_per_ip on its own. Only Tor should reach this port. The Docker setup
-# does this for you (TORII_ONION_LISTEN in docker-compose.yml).
+# max_conns_per_ip on its own. Only Tor should reach this port, and torii takes
+# the header only from loopback, a trusted proxy, or the hosts TORII_ONION_FROM
+# names (comma-separated). The Docker setup does all this for you
+# (TORII_ONION_LISTEN and TORII_ONION_FROM in docker-compose.yml).
 #   torrc:   HiddenServicePort 80 127.0.0.1:3335
 #            HiddenServiceExportCircuitID haproxy
 # onion_listen = "127.0.0.1:3335"
@@ -213,8 +215,9 @@ max_authors_per_req = 50
 # On a public instance, bind the dashboard to its own private address so the
 # relay is public but the login/settings control plane is not. Reach it over
 # SSH/Tailscale; the relay port keeps serving the wire protocol + /healthz.
-# Must differ from the top-level listen_addr above.
-# listen_addr = "127.0.0.1:3335"
+# Must differ from every other address torii listens on (the relay's, the onion
+# listener's and the metrics'); a config that repeats one doesn't load.
+# listen_addr = "127.0.0.1:3336"
 
 [metrics]
 # Prometheus metrics at http://<listen_addr>/metrics: connections,
