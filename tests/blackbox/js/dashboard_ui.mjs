@@ -113,6 +113,20 @@ async function act(page, acts) {
     await page.locator('#qtoggles [data-quick="pause"]').click();
     await page.waitForFunction(() => !document.querySelector('#qtoggles [data-quick="pause"]').closest('.qt').classList.contains('on'), null, { timeout: 15000 }).catch(() => {});
     acts.resumed = await page.locator('#qtoggles .qt.on', { has: page.locator('[data-quick="pause"]') }).count() === 0;
+    // Public mode on from its tile, then the card collapses from the tile's
+    // link, and public mode goes off again.
+    if (!(await page.locator('#pub_domain').isVisible())) await page.click('#qtoggles [data-pubcard]');
+    await page.fill('#pub_domain', 'public.example.com');
+    await page.click('#qtoggles [data-quick="public"]');
+    await page.waitForFunction(() => document.querySelector('#qtoggles [data-quick="public"]').closest('.qt').classList.contains('on'), null, { timeout: 15000 }).catch(() => {});
+    acts.publicOn = await page.locator('#qtoggles .qt.on', { has: page.locator('[data-quick="public"]') }).count() === 1;
+    await page.waitForTimeout(1500);
+    await page.click('#qtoggles [data-pubcard]');
+    await page.waitForTimeout(300);
+    acts.publicCollapsed = await page.locator('#pubcard').isHidden();
+    await page.click('#qtoggles [data-quick="public"]');
+    await page.waitForFunction(() => !document.querySelector('#qtoggles [data-quick="public"]').closest('.qt').classList.contains('on'), null, { timeout: 15000 }).catch(() => {});
+    acts.publicOff = await page.locator('#qtoggles .qt.on', { has: page.locator('[data-quick="public"]') }).count() === 0;
   }
   // The owner saves settings as they are.
   if (await menuOpen(page, 'opt_settings')) {

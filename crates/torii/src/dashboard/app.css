@@ -204,6 +204,7 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .qnote{grid-column:1/-1;color:var(--dim);font-size:11px}
 .qlink{all:unset;cursor:pointer;color:var(--dim);font-size:11px;text-decoration:underline;text-underline-offset:2px}
 .qlink:hover{color:var(--ink-2)}
+.qlink.qwarn{color:var(--shu-ink)}
 .qlink:focus-visible{outline:2px solid var(--shu);outline-offset:2px;border-radius:2px}
 .tgl{flex:none;width:34px;height:19px;border-radius:99px;background:var(--panel-2);border:1px solid var(--line);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
 .tgl::after{content:"";position:absolute;top:1.5px;left:1.5px;width:14px;height:14px;border-radius:99px;background:var(--dim);transition:transform .15s,background .15s}

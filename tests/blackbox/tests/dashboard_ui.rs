@@ -112,6 +112,9 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert_eq!(acts["publicSetup"], true, "\"set up\" didn't open the public card: {acts}");
     assert_eq!(acts["paused"], true, "the pause tile didn't turn on: {acts}");
     assert_eq!(acts["resumed"], true, "the pause tile didn't turn off: {acts}");
+    assert_eq!(acts["publicOn"], true, "public mode didn't turn on from its tile: {acts}");
+    assert_eq!(acts["publicCollapsed"], true, "the public card didn't collapse: {acts}");
+    assert_eq!(acts["publicOff"], true, "public mode didn't turn off from its tile: {acts}");
     assert_eq!(acts["cardGone"], true, "the deleted note's card stayed: {acts}");
     assert_eq!(acts["deleted"], 1, "the server didn't delete the note: {acts}");
 

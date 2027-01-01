@@ -204,7 +204,7 @@ function renderQuick(d){
   $('qtoggles').hidden=!owner; if(!owner) return;
   $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,yes,no])=>{ const v=!!on(d);
     const stateText=k==='public'&&v&&pub&&pub.domain?'Serving at wss://'+pub.domain:(v?yes:no);
-    const link=tab?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:`<button class="qlink" type="button" data-pubcard aria-expanded="${pubOpen}">${pubOpen?'hide details':pub&&pub.domain?'details':'set up'}</button>`;
+    const link=tab?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:`<button class="qlink${!pubOpen&&pubListsNeedWork()?' qwarn':''}" type="button" data-pubcard aria-expanded="${pubOpen}">${pubOpen?'hide details':pubListsNeedWork()?'fix relay lists':pub&&pub.domain?'details':'set up'}</button>`;
     return `<div class="qt${v?' on':''}${k==='pause'?' warn':''}"><div class="qth"><span class="ql" id="ql_${k}">${esc(label)}</span><span class="tgl${v?' on':''}" role="switch" tabindex="0" aria-checked="${v}" aria-labelledby="ql_${k}" data-quick="${k}" title="${esc(stateText)}"></span></div>${link}</div>`; }).join('')
     +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
 }
@@ -223,6 +223,9 @@ async function flipQuick(t){
 }
 // The owner's public card opens and closes from the Public mode tile, and
 // remembers which it was.
+// Whether the member's relay lists disagree with what torii serves: missing
+// it while their notes are public, or still naming it once they aren't.
+function pubListsNeedWork(){ return !!(pub&&pub.url)&&(pub.enabled&&pub.me?(!pub.inRelays||!pub.inDms):(pub.inRelays||pub.inDms)); }
 function setPubOpen(open){ pubOpen=open; try{ localStorage.setItem('torii.pubOpen',open?'1':''); }catch(e){} if(pub) renderPublic(); renderQuick(null); }
 function showPubcard(){ setPubOpen(true); const c=$('pubcard'); c.scrollIntoView({behavior:'smooth',block:'center'}); const f=$('pub_domain'); if(f) f.focus(); }
 $('qtoggles').addEventListener('click',e=>{
@@ -243,10 +246,8 @@ function pubSay(msg,bad){ const n=$('pubnote'); n.textContent=msg||''; n.style.c
 function renderPublic(){
   const owner=role==='owner';
   let h='';
-  // The owner's card waits behind the Public mode tile's link, unless their
-  // relay lists need fixing.
-  const listsNeedWork=!!pub.url&&(pub.enabled&&pub.me?(!pub.inRelays||!pub.inDms):(pub.inRelays||pub.inDms));
-  if(owner&&!pubOpen&&!listsNeedWork){ $('pubbody').innerHTML=''; $('pubcard').hidden=true; return; }
+  // The owner's card waits behind the Public mode tile's link.
+  if(owner&&!pubOpen){ $('pubbody').innerHTML=''; $('pubcard').hidden=true; return; }
   if(owner){
     h+=`<div class="pubrow"><label class="lab" for="pub_domain" style="margin:0">Domain</label>`
       +`<input class="field" id="pub_domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
