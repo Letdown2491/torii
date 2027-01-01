@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.42.0 (unreleased)
+## v0.42.0 (2027-01-01)
 
-A feature release: torii can now serve members' public notes the way Haven does, import from Haven, honour requests to vanish and mute lists, apply every setting live, log and export metrics like a server should, and answer COUNT and negentropy from its indexes without reading event bodies. The dashboard was redesigned after a full review, and works on phones.
+A feature release: torii can now serve members' public notes the way Haven does, import from Haven, honour requests to vanish and mute lists, count zaps of every kind, apply every setting live, log and export metrics like a server should, and answer COUNT and negentropy from its indexes without reading event bodies. The dashboard was redesigned after a full review, and works on phones.
 
 **What to do.**
 
