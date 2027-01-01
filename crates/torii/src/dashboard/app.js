@@ -523,10 +523,15 @@ async function signWait(p){
   try{ return await p; } finally{ if(--signPending===0) $('signwait').hidden=true; }
 }
 // Sign the NIP-98 login request with S and start the dashboard. Throws with
-// the server's reason when it refuses.
+// the server's reason when it refuses. The event carries a one-time
+// challenge torii issues to this browser, so it can't be signed ahead of
+// time or used anywhere else.
 async function loginWith(S){
   const url=location.origin+'/api/login';
-  const evt={kind:27235,created_at:Math.floor(Date.now()/1000),tags:[['u',url],['method','POST']],content:''};
+  const c=await fetch('/api/login/challenge',{cache:'no-store'});
+  if(!c.ok){ const e=new Error((await c.text())||'sign-in unavailable'); e.server=true; throw e; }
+  const {challenge}=await c.json();
+  const evt={kind:27235,created_at:Math.floor(Date.now()/1000),tags:[['u',url],['method','POST'],['challenge',challenge]],content:''};
   const signed=await S.signEvent(evt);
   const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
   if(!r.ok){ const e=new Error((await r.text())||'sign-in rejected'); e.server=true; throw e; }

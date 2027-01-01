@@ -30,6 +30,8 @@ pub struct Dash {
     base: String,
     http: reqwest::Client,
     pub cookie: Option<String>,
+    /// The cookie torii ties sign-in challenges to, once it has set one.
+    pub login_cookie: Option<String>,
     /// The `Origin` header a browser would send: the dashboard's own, unless
     /// a test plays another page.
     pub origin: Option<String>,
@@ -41,17 +43,44 @@ impl Dash {
             base: t.http_url(),
             http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
             cookie: None,
+            login_cookie: None,
             origin: Some(t.http_url()),
         }
     }
 
-    /// A NIP-98 sign-in event for `POST /api/login` on this torii.
-    pub fn login_event(&self, keys: &Keys) -> String {
-        self.login_event_with(keys, 27235, &format!("{}/api/login", self.base), "POST", now())
+    /// A NIP-98 sign-in event for `POST /api/login` on this torii, with a
+    /// fresh challenge.
+    pub async fn login_event(&mut self, keys: &Keys) -> String {
+        let url = format!("{}/api/login", self.base);
+        self.login_event_with(keys, 27235, &url, "POST", now()).await
     }
 
-    pub fn login_event_with(&self, keys: &Keys, kind: u16, url: &str, method: &str, created_at: u64) -> String {
-        serde_json::to_string(&event_at(keys, kind, "", &[&["u", url], &["method", method]], created_at)).unwrap()
+    /// A sign-in event with a fresh challenge, the rest as given.
+    pub async fn login_event_with(&mut self, keys: &Keys, kind: u16, url: &str, method: &str, created_at: u64) -> String {
+        let challenge = self.challenge().await;
+        Self::login_event_raw(keys, kind, url, method, created_at, Some(&challenge))
+    }
+
+    /// A sign-in event carrying `challenge`, or none.
+    pub fn login_event_raw(keys: &Keys, kind: u16, url: &str, method: &str, created_at: u64, challenge: Option<&str>) -> String {
+        let (u, m) = (["u", url], ["method", method]);
+        let c = challenge.map(|ch| ["challenge", ch]);
+        let mut tags: Vec<&[&str]> = vec![&u, &m];
+        if let Some(c) = &c {
+            tags.push(c);
+        }
+        serde_json::to_string(&event_at(keys, kind, "", &tags, created_at)).unwrap()
+    }
+
+    /// Ask for a sign-in challenge, as the page does first, keeping the
+    /// cookie it is tied to.
+    pub async fn challenge(&mut self) -> String {
+        let r = self.get("/api/login/challenge").await;
+        assert_eq!(r.status, 200, "no sign-in challenge: {}", r.text);
+        if let Some(c) = r.header("set-cookie").split(';').next().filter(|c| !c.is_empty()) {
+            self.login_cookie = Some(c.to_string());
+        }
+        r.json()["challenge"].as_str().expect("a challenge").to_string()
     }
 
     /// POST a sign-in body; a 200 keeps the session cookie.
@@ -69,7 +98,7 @@ impl Dash {
     /// Sign in as `keys`, asserting it worked.
     pub async fn signed_in(t: &Torii, keys: &Keys) -> Self {
         let mut d = Self::new(t);
-        let body = d.login_event(keys);
+        let body = d.login_event(keys).await;
         let r = d.post_login(body).await;
         assert_eq!(r.status, 200, "sign-in failed: {}", r.text);
         d
@@ -102,8 +131,9 @@ impl Dash {
     }
 
     async fn send(&self, mut req: reqwest::RequestBuilder) -> Resp {
-        if let Some(c) = &self.cookie {
-            req = req.header("Cookie", c);
+        let cookies: Vec<&str> = [&self.cookie, &self.login_cookie].into_iter().flatten().map(String::as_str).collect();
+        if !cookies.is_empty() {
+            req = req.header("Cookie", cookies.join("; "));
         }
         if let Some(o) = &self.origin {
             req = req.header("Origin", o);

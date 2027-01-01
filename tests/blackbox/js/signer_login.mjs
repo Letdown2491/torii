@@ -29,9 +29,12 @@ await signer.session.switched;
 out.relays = signer.session.relayUrls;
 
 async function signIn(s) {
-  const evt = { kind: 27235, created_at: Math.floor(Date.now() / 1000), tags: [['u', base + '/api/login'], ['method', 'POST']], content: '' };
+  const c = await fetch(base + '/api/login/challenge');
+  const login = (c.headers.get('set-cookie') || '').split(';')[0];
+  const { challenge } = await c.json();
+  const evt = { kind: 27235, created_at: Math.floor(Date.now() / 1000), tags: [['u', base + '/api/login'], ['method', 'POST'], ['challenge', challenge]], content: '' };
   const signed = await s.signEvent(evt);
-  const r = await fetch(base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(signed) });
+  const r = await fetch(base + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json', cookie: login }, body: JSON.stringify(signed) });
   const cookie = (r.headers.get('set-cookie') || '').split(';')[0];
   const session = cookie ? await (await fetch(base + '/api/session', { headers: { cookie } })).json() : null;
   return { status: r.status, role: session && session.role, sessionPubkey: session && session.pubkey };

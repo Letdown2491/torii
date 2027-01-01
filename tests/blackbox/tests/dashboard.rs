@@ -76,7 +76,7 @@ async fn sign_in_maps_keys_to_roles() {
 
     for (keys, role) in [(&owner, "owner"), (&member, "member")] {
         let mut d = Dash::new(&t);
-        let body = d.login_event(keys);
+        let body = d.login_event(keys).await;
         let r = d.post_login(body).await;
         assert_eq!(r.status, 200, "{role} refused: {}", r.text);
         assert_eq!(r.json()["role"], role);
@@ -90,7 +90,7 @@ async fn sign_in_maps_keys_to_roles() {
     }
 
     let mut d = Dash::new(&t);
-    let body = d.login_event(&stranger);
+    let body = d.login_event(&stranger).await;
     let r = d.post_login(body).await;
     assert_eq!(r.status, 403, "a stranger signed in: {}", r.text);
     assert!(d.cookie.is_none());
@@ -112,17 +112,22 @@ async fn sign_in_refuses_bad_events() {
     let login = format!("{}/api/login", t.http_url());
     let wrong_path = format!("{}/api/logout", t.http_url());
 
-    let mut tampered: Value = serde_json::from_str(&d.login_event(&owner)).unwrap();
+    let mut tampered: Value = serde_json::from_str(&d.login_event(&owner).await).unwrap();
+    let theirs = Dash::new(&t).challenge().await;
     tampered["content"] = json!("tampered");
     let cases = [
-        ("a stale event", d.login_event_with(&owner, 27235, &login, "POST", now() - 300)),
-        ("an event from the future", d.login_event_with(&owner, 27235, &login, "POST", now() + 300)),
-        ("another host", d.login_event_with(&owner, 27235, "http://evil.test/api/login", "POST", now())),
-        ("another endpoint", d.login_event_with(&owner, 27235, &wrong_path, "POST", now())),
-        ("the wrong method", d.login_event_with(&owner, 27235, &login, "GET", now())),
-        ("the wrong kind", d.login_event_with(&owner, 1, &login, "POST", now())),
+        ("a stale event", d.login_event_with(&owner, 27235, &login, "POST", now() - 300).await),
+        ("an event from the future", d.login_event_with(&owner, 27235, &login, "POST", now() + 300).await),
+        ("another host", d.login_event_with(&owner, 27235, "http://evil.test/api/login", "POST", now()).await),
+        ("another endpoint", d.login_event_with(&owner, 27235, &wrong_path, "POST", now()).await),
+        ("the wrong method", d.login_event_with(&owner, 27235, &login, "GET", now()).await),
+        ("the wrong kind", d.login_event_with(&owner, 1, &login, "POST", now()).await),
         ("a tampered event", tampered.to_string()),
         ("garbage", "not json".to_string()),
+        // Every sign-in carries a challenge torii issued to this browser.
+        ("no challenge", Dash::login_event_raw(&owner, 27235, &login, "POST", now(), None)),
+        ("a made-up challenge", Dash::login_event_raw(&owner, 27235, &login, "POST", now(), Some(&"ab".repeat(32)))),
+        ("another browser's challenge", Dash::login_event_raw(&owner, 27235, &login, "POST", now(), Some(&theirs))),
     ];
     let refusals = cases.len();
     for (what, body) in cases {
@@ -134,9 +139,15 @@ async fn sign_in_refuses_bad_events() {
     let log = t.wait_log(refused, refusals).await;
     assert_eq!(log.matches(refused).count(), refusals, "{log}");
 
-    let good = d.login_event(&owner);
+    let challenge = d.challenge().await;
+    let good = Dash::login_event_raw(&owner, 27235, &login, "POST", now(), Some(&challenge));
     assert_eq!(d.post_login(good.clone()).await.status, 200, "a good event was refused");
     assert_eq!(d.post_login(good).await.status, 401, "a sign-in event was accepted twice");
+    // A new event can't reuse the challenge either.
+    let again = Dash::login_event_raw(&owner, 27235, &login, "POST", now() - 1, Some(&challenge));
+    let r = d.post_login(again).await;
+    assert_eq!(r.status, 401, "a challenge was used twice");
+    assert!(r.text.contains("challenge"), "{}", r.text);
 
     let r = d.get("/api/login").await;
     assert_eq!(r.status, 405, "GET /api/login: {}", r.status);
@@ -153,12 +164,12 @@ async fn sign_in_is_rate_limited() {
     let r = d.post_login("{}".into()).await;
     assert_eq!(r.status, 429, "the 21st failed sign-in in a minute got {}", r.status);
     // A stranger's well-signed event is refused too until the window passes.
-    let stranger = d.login_event(&Keys::generate());
+    let stranger = d.login_event(&Keys::generate()).await;
     assert_eq!(d.post_login(stranger).await.status, 429);
     // But a member still gets in: many clients can share one address (every
     // onion visitor comes from the Tor sidecar's), and one of them mustn't
     // lock the rest out.
-    let good = d.login_event(&owner);
+    let good = d.login_event(&owner).await;
     let r = d.post_login(good).await;
     assert_eq!(r.status, 200, "a member was locked out by others' failures: {}", r.text);
 }
@@ -255,6 +266,15 @@ async fn the_network_panel_is_read_only_without_an_env_file() {
     assert!(n["bind"].is_string() && n["mode"].is_string(), "{n}");
     assert_eq!(o.post("/api/network", &json!({"bind": "not an ip"})).await.status, 400);
     assert_eq!(o.post("/api/network", &json!({"bind": "0.0.0.0"})).await.status, 400);
+
+    // Outside Docker it shows the relay's own listen_addr.
+    assert_eq!((n["bind"].as_str(), n["mode"].as_str()), (Some("127.0.0.1"), Some("localhost")), "{n}");
+    let port = t.http_url().rsplit_once(':').unwrap().1.to_string();
+    t.edit_config(|c| c.replace(&format!("listen_addr = \"127.0.0.1:{port}\""), &format!("listen_addr = \"0.0.0.0:{port}\"")));
+    let moved = format!("now listening on 0.0.0.0:{port}");
+    assert!(t.wait_log(&moved, 1).await.contains(&moved), "the relay didn't move");
+    let n = o.get("/api/network").await.json();
+    assert_eq!((n["bind"].as_str(), n["mode"].as_str()), (Some("0.0.0.0"), Some("lan")), "{n}");
 }
 
 #[tokio::test]
@@ -303,8 +323,8 @@ async fn settings_save_apply_live_and_persist() {
 async fn a_sign_in_signed_for_another_site_is_refused_whatever_the_host_header() {
     let owner = Keys::generate();
     let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
-    let d = Dash::new(&t);
-    let body = d.login_event_with(&owner, 27235, "http://evil.example/api/login", "POST", now());
+    let mut d = Dash::new(&t);
+    let body = d.login_event_with(&owner, 27235, "http://evil.example/api/login", "POST", now()).await;
     let r = reqwest::Client::new()
         .post(format!("{}/api/login", t.http_url()))
         .header("Host", "evil.example")
@@ -474,7 +494,7 @@ async fn the_https_session_cookie_is_host_only() {
     let t = Torii::start(ToriiConfig::members(&[&owner]).setting(r#"service_url = "wss://relay.test""#)).await;
     let mut d = Dash::new(&t);
     d.origin = Some("https://relay.test".into());
-    let body = d.login_event_with(&owner, 27235, "https://relay.test/api/login", "POST", now());
+    let body = d.login_event_with(&owner, 27235, "https://relay.test/api/login", "POST", now()).await;
     let r = d.post_login(body).await;
     assert_eq!(r.status, 200, "{}", r.text);
     let cookie = r.header("set-cookie");
