@@ -362,6 +362,9 @@ pub struct PageQuery {
 struct EventCard {
     id: String,
     pubkey: String,
+    /// The author's profile name, when torii holds their profile.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
     kind: u16,
     content: String,
     at: u64,
@@ -433,12 +436,22 @@ pub async fn events(
     } else {
         d.app.personal.blasts(&pk)
     };
+    // Who wrote each notification, by name where torii has their profile.
+    let names = if inbox {
+        let mut keys: Vec<PublicKey> = evs.iter().map(|e| e.pubkey).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        tokio::task::block_in_place(|| d.app.view.profile_cards(&keys))
+    } else {
+        Default::default()
+    };
     let items: Vec<EventCard> = evs
         .into_iter()
         .map(|ev| {
             let id = ev.id.to_hex();
             let rec = blasts.get(&id);
             EventCard {
+                name: display_name(names.get(&ev.pubkey)),
                 pubkey: ev.pubkey.to_hex(),
                 kind: ev.kind.as_u16(),
                 content: ev.content.chars().take(400).collect(),

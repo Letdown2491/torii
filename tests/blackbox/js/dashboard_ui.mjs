@@ -1,0 +1,135 @@
+// Drive the dashboard in a real browser (Chromium, through Playwright) as
+// one account: sign in with a NIP-07 extension, open every tab, and report
+// what the page logged as errors.
+//
+//   node dashboard_ui.mjs <torii base URL> <role> <pubkey hex> [screenshot dir]
+//
+// The extension asks the test to sign: it prints `SIGN <event json>` and
+// reads the signed event back on stdin. Prints `RESULT <json>` at the end:
+// {role, tabs, settings, errors}. With a screenshot dir, it saves each view
+// at desktop and phone widths, for reviewing the design.
+import { createInterface } from 'node:readline';
+import { chromium } from 'playwright-core';
+
+const [base, expectRole, pubkey, shots] = process.argv.slice(2);
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+async function sign(ev) {
+  console.log('SIGN ' + JSON.stringify(ev));
+  const { value } = await lines.next();
+  return JSON.parse(value);
+}
+
+const errors = [];
+const out = { role: null, signer: '', tabs: [], settings: [], actions: {}, errors };
+const browser = await chromium.launch();
+try {
+  for (const [label, viewport] of [['desktop', { width: 1280, height: 860 }], ['phone', { width: 390, height: 844 }]]) {
+    if (label === 'phone' && !shots) break;
+    const ctx = await browser.newContext({ viewport, deviceScaleFactor: label === 'phone' ? 2 : 1 });
+    await ctx.exposeBinding('__toriiTestSign', (_src, ev) => sign(ev));
+    await ctx.addInitScript((pk) => {
+      window.nostr = {
+        getPublicKey: async () => pk,
+        signEvent: (ev) => window.__toriiTestSign(ev),
+      };
+    }, pubkey);
+    const page = await ctx.newPage();
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(`${label} console: ${m.text()}`); });
+    page.on('pageerror', (e) => errors.push(`${label} page error: ${e.message}`));
+    page.on('response', (r) => {
+      // 401 before sign-in is how the page learns it must sign in.
+      if (r.status() >= 400 && !(r.status() === 401 && out.role === null)) errors.push(`${label} ${r.status()} ${r.request().method()} ${r.url().replace(base, '')}`);
+    });
+    const shot = async (name) => {
+      if (shots) await page.screenshot({ path: `${shots}/${expectRole}-${label}-${name}.png`, fullPage: true });
+    };
+
+    await page.goto(base + '/');
+    await page.locator('#signin').waitFor({ state: 'visible', timeout: 10000 });
+    await shot('00-signin');
+    await page.click('#signin');
+    await page.locator('#toptabs').waitFor({ state: 'visible', timeout: 10000 });
+    out.role = await page.evaluate(async () => (await (await fetch('/api/session')).json()).role);
+    await page.waitForTimeout(1500);
+    if (label === 'desktop') out.signer = await page.textContent('#idsigner');
+
+    const tabs = await page.$$eval('#toptabs [data-top]', (bs) => bs.filter((b) => !b.hidden && b.offsetParent !== null).map((b) => b.dataset.top));
+    for (const t of tabs) {
+      await page.click(`#toptabs [data-top="${t}"]`);
+      await page.waitForTimeout(900);
+      if (label === 'desktop') out.tabs.push(t);
+      await shot(`10-${t}`);
+    }
+    // Settings and Import / Export sit in the account menu.
+    const menu = async (id) => {
+      await page.click('#avatar');
+      const opt = page.locator('#' + id);
+      if (!(await opt.isVisible())) { await page.keyboard.press('Escape'); return false; }
+      await opt.click();
+      await page.waitForTimeout(900);
+      return true;
+    };
+    if (await menu('opt_settings')) {
+      const sets = await page.$$eval('#settabs [data-tab]', (bs) => bs.filter((b) => !b.hidden).map((b) => b.dataset.tab));
+      for (const s of sets) {
+        await page.click(`#settabs [data-tab="${s}"]`);
+        await page.waitForTimeout(500);
+        if (label === 'desktop') out.settings.push(s);
+        await shot(`20-settings-${s}`);
+      }
+    }
+    if (await menu('opt_data')) await shot('30-data');
+    if (label === 'desktop') await act(page, out.actions);
+    await ctx.close();
+  }
+} catch (e) {
+  errors.push('driver: ' + (e && e.stack || e));
+} finally {
+  await browser.close();
+}
+console.log('RESULT ' + JSON.stringify(out));
+process.exit(0);
+
+// What an account does with the page, each reporting what the page said.
+async function act(page, acts) {
+  const note = (sel) => page.locator(sel).textContent();
+  // A relay list, signed through the extension.
+  await page.click('#toptabs [data-top="relays"]');
+  await page.fill('#addrelay', 'wss://relay.example.com');
+  await page.click('#addrelaybtn');
+  await page.click('#relaysave');
+  await page.waitForFunction(() => /published|Error/.test(document.querySelector('#relaynote').textContent), null, { timeout: 30000 });
+  acts.relays = await note('#relaynote');
+  // The owner saves settings as they are.
+  if (await menuOpen(page, 'opt_settings')) {
+    await page.click('#save');
+    await page.waitForFunction(() => document.querySelector('#savenote').textContent !== '', null, { timeout: 10000 });
+    acts.settings = await note('#savenote');
+  }
+  // An export downloads.
+  if (await menuOpen(page, 'opt_data')) {
+    const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#exp_btn')]);
+    acts.export = dl.suggestedFilename();
+  }
+  // Deleting a note from the Archive signs a deletion and drops the card.
+  await page.click('#toptabs [data-top="outbox"]');
+  const card = page.locator('#outbox-list .inboxrow', { hasText: 'hello from the owner' });
+  if (await card.count().catch(() => 0) === 0) await card.first().waitFor({ timeout: 10000 }).catch(() => {});
+  if (await card.count()) {
+    page.once('dialog', (d) => d.accept());
+    await card.first().locator('[data-del]').click();
+    await card.first().waitFor({ state: 'detached', timeout: 10000 }).catch(() => {});
+    acts.deleted = await card.count() === 0;
+  }
+  acts.deleteNote = await note('#outbox-count');
+  if (shots) await page.screenshot({ path: `${shots}/${expectRole}-desktop-40-deleted.png`, fullPage: true });
+}
+
+async function menuOpen(page, id) {
+  await page.click('#avatar');
+  const opt = page.locator('#' + id);
+  if (!(await opt.isVisible())) { await page.keyboard.press('Escape'); return false; }
+  await opt.click();
+  await page.waitForTimeout(600);
+  return true;
+}

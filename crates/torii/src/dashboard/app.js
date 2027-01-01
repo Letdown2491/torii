@@ -33,6 +33,8 @@ async function tick(){
   $('cfgwarn-text').innerHTML=cw.map(esc).join('<br>');
   // Operational widgets (fleet, kinds, sparkline) are the owner's Sources tab;
   // a scoped member payload carries none of that data, so skip them.
+  // Members' stats carry no relay-wide numbers, so the chart is the owner's.
+  document.querySelector('.ing.ov').hidden=!!d.scoped;
   if(!d.scoped){ renderSpark(d); renderTable(d); renderKinds(d); }
 }
 // The first pass after setup: what torii is doing while the dashboard is
@@ -105,13 +107,15 @@ function makeDropdown(btnId,menuId){
 // the Settings and Data panes the account menu opens
 function showTop(name){
   document.querySelectorAll('.toppane').forEach(p=>p.hidden=p.id!=='pane-'+name);
-  document.querySelectorAll('.toptab').forEach(t=>{ const on=t.dataset.top===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',on); });
-  if(name==='settings') showTab('relays');
+  document.querySelectorAll('.toptab').forEach(t=>{ const on=t.dataset.top===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',String(on)); });
+  if(name==='settings') showTab('aggregator');
+  if(name==='relays') TABLOADERS.relays();
   if(name==='inbox') loadInbox();
   if(name==='outbox') loadOutbox();
   if(name==='trust') TABLOADERS.trust();
 }
 document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
+document.addEventListener('click',e=>{ const g=e.target.closest('[data-goto]'); if(g) showTop(g.dataset.goto); });
 $('emptycta').onclick=()=>showTop('settings');
 // liveness dot only: goes amber if we haven't had a successful sync in >2 intervals
 setInterval(()=>{ $('avatar').classList.toggle('stale', !lastSync || Date.now()-lastSync>11000); },2000);
@@ -121,6 +125,8 @@ function renderSpark(d){
   // read more honestly than a line, and one tall bar looks intentional, not broken.
   const s=d.series&&d.series.length?d.series:[0];
   const mx=Math.max(1,...s),now=s[s.length-1]||0,peak=Math.max(0,...s);
+  // Nothing in the last half hour: the numbers say so, without an empty chart.
+  document.querySelectorAll('.ing.ov').forEach(el=>el.classList.toggle('quiet',peak===0));
   document.querySelectorAll('.ingnow-v').forEach(el=>el.textContent=fmt(now));
   document.querySelectorAll('.ingnow-peak').forEach(el=>el.textContent=fmt(peak));
   const w=1000,h=100,pad=6,n=s.length,slot=(w-2*pad)/n,bw=Math.max(1,slot-3);
@@ -141,8 +147,8 @@ function dbCell(d){
   if(!d.mapBytes) return ['db size',bytes(d.dbBytes),false,tip];
   const pct=Math.round(100*d.usedBytes/d.mapBytes);
   const full=pct>=80;
-  const v=bytes(d.dbBytes)+` <small style="color:${full?'var(--shu-ink)':'var(--dim)'};font-weight:${full?600:400}">· ${pct}% of map</small>`;
-  return ['db size',v,false,tip+(full?' It is nearly full: raise map_size_gb, or lower the cap so retention prunes sooner.':'')];
+  const v=bytes(d.dbBytes)+` <small style="color:${full?'var(--shu-ink)':'var(--dim)'};font-weight:${full?600:400}">${pct}%</small>`;
+  return ['db size · of map',v,false,tip+(full?' It is nearly full: raise map_size_gb, or lower the cap so retention prunes sooner.':'')];
 }
 function renderOverview(d){
   // Members get their own scoped numbers; the owner gets the relay aggregate.
@@ -165,6 +171,7 @@ function renderOverview(d){
 // Quick toggles: what torii is doing right now, each linking to its section
 // in Settings. Members see the states; only the owner may change them, and
 // a change applies live, as a settings save does.
+/** @type {[string,string,string,(d:any)=>boolean,string][]} */
 const QUICK=[
   ['tor','Route over Tor','aggregator',d=>d.tor,'Connect to other relays only through Tor.'],
   ['wot','Web-of-trust inbox','advanced',d=>d.wotInbox,"Hold back inbox events from outside each member's web of trust."],
@@ -173,6 +180,8 @@ const QUICK=[
 let quickNote='',quickBusy=false;
 function renderQuick(d){
   const owner=!d.scoped;
+  // The switches are the relay's, so only the owner sees them.
+  $('qtoggles').hidden=!owner; if(!owner) return;
   $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,tip])=>{ const v=!!on(d);
     return `<div class="qt"><span class="tgl${v?' on':''}" role="switch" tabindex="${owner?0:-1}" aria-checked="${v}"${owner?'':' aria-disabled="true"'} aria-label="${esc(label)}" data-quick="${k}" title="${esc(tip)}"></span><span class="ql">${esc(label)}</span>${owner?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:''}</div>`; }).join('')
     +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
@@ -210,7 +219,7 @@ function renderPublic(){
     h+=`<div class="pubrow"><span class="tgl${pub.enabled?' on':''}" id="pub_on" role="switch" tabindex="0" aria-checked="${pub.enabled}" aria-label="Public mode"></span><span>Public mode</span>`
       +`<input class="field" id="pub_domain" aria-label="Public domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
       +`<button class="btn" id="pub_check"${pub.domain?'':' disabled'}>Check</button></div>`
-      +`<p class="hint">On, anyone may read the public notes of members who opt in below, and people they trust may reply to them. DMs, drafts and everyone else's notes stay private. ${pub.docker?'Start the bundled proxy once with <code>docker compose --profile public up -d</code>, point the domain here, and forward ports 80 and 443.':'Put a TLS proxy in front, as deploy/PUBLIC-DEPLOYMENT.md describes.'}</p>`;
+      +`<p class="hint">When it's on, anyone may read the public notes of members who opt in below, and people they trust may reply to them. DMs, drafts and everyone else's notes stay private. ${pub.docker?'Start the bundled proxy once with <code>docker compose --profile public up -d</code>, point the domain here, and forward ports 80 and 443.':'Put a TLS proxy in front, as deploy/PUBLIC-DEPLOYMENT.md describes.'}</p>`;
     if(pubChecks) h+=`<ul class="pubchecks">${pubChecks.map(s=>`<li class="${s.ok===true?'ok':s.ok===false?'bad':'skip'}"><b>${esc(s.step)}</b> ${esc(s.detail||(s.ok===null?'not checked':''))}</li>`).join('')}</ul>`;
   }
   if(pub.enabled&&pub.url){
@@ -382,9 +391,18 @@ function applyIdentity(r,pubkey){
     $('avfb').style.background='hsl('+hue+' 50% 42%)';
     $('avfb').textContent=pubkey.slice(0,2).toUpperCase();
     $('avfb').hidden=false; $('avimg').hidden=true;
-    $('idname').textContent=(r==='owner'?'Owner':'Member · read-only');
+    $('idname').textContent=(r==='owner'?'Owner':'Member');
+    showSigner();
     $('idnpub').textContent=pubkey.slice(0,8)+'…'+pubkey.slice(-4);
   } else { id.hidden=true; $('toptabs').hidden=true; }
+}
+// Which signer this session signs with (#9): a remote signer connected
+// here, or the browser's NIP-07 extension.
+function showSigner(){
+  const S=window.toriiSigner, el=$('idsigner');
+  if(!el) return;
+  el.textContent=S?'signed in with a remote signer (NIP-46)':hasExtension()?'signed in with a browser extension (NIP-07)':'no signer on this page: signing needs one';
+  el.classList.toggle('warn',!S&&!hasExtension());
 }
 async function loadProfile(){
   if(!myPub) return;
@@ -557,7 +575,7 @@ $('opt_logout').onclick=signOut;
 // ---- import / export ----
 $('exp_btn').onclick=()=>{
   const scope=document.querySelector('input[name=expscope]:checked').value;
-  window.location='/api/export?scope='+scope+'&dms='+($('exp_dms').checked?'1':'0');
+  location.href='/api/export?scope='+scope+'&dms='+($('exp_dms').checked?'1':'0');
 };
 $('imp_btn').onclick=async function(){
   const f=$('imp_file').files[0];
@@ -580,7 +598,6 @@ $('imp_btn').onclick=async function(){
   this.disabled=false;
 };
 $('signin').onclick=signIn;
-$('signout').onclick=signOut;
 boot();
 
 // controls
@@ -594,17 +611,17 @@ document.querySelectorAll('button.act').forEach(b=>b.addEventListener('click',as
 // settings sub-tabs (Relays / Aggregator / Retention / Network / Advanced)
 const TABLOADERS={};
 function showTab(name){
-  document.querySelectorAll('.settab').forEach(t=>{ const on=t.dataset.tab===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',on); });
+  document.querySelectorAll('.settab').forEach(t=>{ const on=t.dataset.tab===name; t.classList.toggle('active',on); t.setAttribute('aria-selected',String(on)); });
   document.querySelectorAll('.setpane').forEach(p=>p.hidden=p.dataset.pane!==name);
   (TABLOADERS[name]||(()=>{}))();
 }
 document.querySelectorAll('.settab').forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
 
 // ---- aggregator tab ----
-function memRow(m){const pk=esc(m.pubkey);return `<div class="mem" data-pk="${pk}"><span class="tgl${m.ingest?' on':''}" data-t role="switch" tabindex="0" aria-checked="${m.ingest?'true':'false'}" title="ingest this member's follows into the feed"></span><span class="id">${pk}</span><button class="rm" title="remove member">✕</button></div>`;}
+function memRow(m,name){const pk=esc(m.pubkey);return `<div class="mem" data-pk="${pk}"><span class="tgl${m.ingest?' on':''}" data-t role="switch" tabindex="0" aria-checked="${m.ingest?'true':'false'}" title="fetch the accounts this member follows"></span>${name?`<span class="mname">${esc(name)}</span>`:''}<span class="id" title="${pk}">${pk}</span><button class="rm" title="remove member">✕</button></div>`;}
 TABLOADERS.aggregator=async function(){
   let c; try{ const r=await fetch('/api/config'); if(!r.ok){ if(r.status===401)showLogin(); return; } c=await r.json(); }catch(e){ return; }
-  $('members').innerHTML=(c.members||[]).map(memRow).join('');
+  $('members').innerHTML=(c.members||[]).map(m=>memRow(m,(c.names||{})[m.pubkey])).join('');
   const on=new Set(c.kinds||[]);
   const grouped=new Set(KGROUPS.flatMap(g=>g.kinds)); // shown as one group toggle, never individually
   // Every default kind keeps its toggle when switched off.
@@ -615,17 +632,17 @@ TABLOADERS.aggregator=async function(){
   $('r_notes').value=rt.notes;$('r_media').value=rt.media;$('r_long').value=rt.longform;$('r_default').value=rt.defaultDays;$('r_gb').value=rt.globalGB;$('r_gc').value=rt.gcMinutes;
   $('r_notes_f').checked=!!rt.notesForever;$('r_media_f').checked=!!rt.mediaForever;$('r_long_f').checked=!!rt.longForever;
   syncKeepForever();
-  $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_en').setAttribute('aria-checked',!!c.tor.enabled);$('tor_socks').value=c.tor.socks5||'';
+  $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_en').setAttribute('aria-checked',String(!!c.tor.enabled));$('tor_socks').value=c.tor.socks5||'';
   $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
   const a=c.advanced||{};
   $('adv_refresh').value=a.refreshMinutes;$('adv_lookback').value=a.initialLookbackHours;$('adv_pagesize').value=a.backfillPageSize;$('adv_maxpages').value=a.backfillMaxPages;
   $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;
-  $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',!!a.negentropySync);
-  $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',!!a.avoidDeadRelays);
-  $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',!!a.wotInbox);
-  $('adv_thread').classList.toggle('on',a.threadCompletion);$('adv_thread').setAttribute('aria-checked',!!a.threadCompletion);
-  $('adv_comments').classList.toggle('on',a.commentBackfill);$('adv_comments').setAttribute('aria-checked',!!a.commentBackfill);
-  $('adv_pause').classList.toggle('on',a.paused);$('adv_pause').setAttribute('aria-checked',!!a.paused);
+  $('adv_neg').classList.toggle('on',a.negentropySync);$('adv_neg').setAttribute('aria-checked',String(!!a.negentropySync));
+  $('adv_dead').classList.toggle('on',a.avoidDeadRelays);$('adv_dead').setAttribute('aria-checked',String(!!a.avoidDeadRelays));
+  $('adv_wot').classList.toggle('on',a.wotInbox);$('adv_wot').setAttribute('aria-checked',String(!!a.wotInbox));
+  $('adv_thread').classList.toggle('on',a.threadCompletion);$('adv_thread').setAttribute('aria-checked',String(!!a.threadCompletion));
+  $('adv_comments').classList.toggle('on',a.commentBackfill);$('adv_comments').setAttribute('aria-checked',String(!!a.commentBackfill));
+  $('adv_pause').classList.toggle('on',a.paused);$('adv_pause').setAttribute('aria-checked',String(!!a.paused));
   $('wotsize').textContent=a.wotInbox?(c.wotSize?('· '+fmt(c.wotSize)+' accounts'):'· loading…'):'';
   $('savenote').textContent='';
   $('savenote2').textContent='';
@@ -735,7 +752,7 @@ async function evLoadAll(view){
   if(capped) $(view+'-count').textContent+=' · showing newest 400k only';
 }
 function evCard(m,view){
-  const who=view==='outbox'?'you':(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4));
+  const who=view==='outbox'?'you':(m.name&&m.name.trim()?m.name:(m.pubkey.slice(0,8)+'…'+m.pubkey.slice(-4)));
   const hasDetail=m.delivery&&m.delivery.length;
   const deliv=m.delivered
     ?(hasDetail
@@ -748,15 +765,23 @@ function evCard(m,view){
   const detail=hasDetail
     ?`<div class="bdetail" id="bd-${esc(m.id)}" hidden>${m.delivery.map(r=>`<div class="brow"><span class="bok ${r.ok?'y':'n'}">${r.ok?'✓':'✗'}</span><span class="burl" title="${esc(r.url)}">${esc(r.url)}</span></div>`).join('')}</div>`
     :'';
-  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(m.content)}</div>`:''}${detail}</div>`;
+  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(evText(m))}</div>`:''}${detail}</div>`;
+}
+// What a card shows of an event: a profile's name and about, not its JSON.
+function evText(m){
+  if(m.kind!==0) return m.content;
+  try{ const p=JSON.parse(m.content); const n=p.display_name||p.name||''; return [n&&('Profile: '+n),p.about].filter(Boolean).join(' · ')||'Profile update'; }catch(e){ return m.content; }
 }
 function evNote(view,msg){ const el=$(view+'-count'); if(el){ el.textContent=msg; el.style.color='var(--shu-ink)'; setTimeout(()=>{el.style.color='';},3500); } }
 async function deleteEvent(id){
   if(!signer()){ evNote('outbox','a signer is required to delete'); return; }
   if(!confirm('Delete this event? A signed NIP-09 deletion will be published to your write relays.')) return;
   let signed; try{ signed=await signer().signEvent({kind:5,created_at:Math.floor(Date.now()/1000),tags:[['e',id]],content:''}); }catch(e){ return; }
-  try{ const r=await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ evNote('outbox','delete failed'); return; } }catch(e){ evNote('outbox','delete failed'); return; }
-  evFetch('outbox',false);
+  // torii deletes its copy at once; telling the relays can take a while, so
+  // the card goes now and the relays' answer follows.
+  const st=EVLIST.outbox; st.items=st.items.filter(m=>m.id!==id); evRender('outbox');
+  let j; try{ const r=await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ evNote('outbox','delete failed: '+await errText(r)); evFetch('outbox',false); return; } j=await r.json(); }catch(e){ evNote('outbox','delete failed'); evFetch('outbox',false); return; }
+  evNote('outbox','deleted · told '+j.published+' of '+(j.published+j.failed)+' relays');
 }
 async function dismissInbox(id){
   try{ const r=await fetch('/api/inbox/dismiss',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id})}); if(!r.ok){ evNote('inbox','remove failed'); return; } }catch(e){ evNote('inbox','remove failed'); return; }
@@ -916,8 +941,9 @@ async function loadNetwork(){
   $('bind_custom').value = n.mode==='custom' ? n.bind : '';
   $('netnote').textContent = n.canApply
     ? 'Changing this rewrites .env; run `docker compose up -d` on the host to apply.'
-    : 'Read-only here, set listen_addr in config.toml and restart to change the bind.';
-  $('netsave').disabled = !n.canApply;
+    : 'Set listen_addr in config.toml to change this. torii applies it within a few seconds, with no restart, and clients already connected stay connected.';
+  $('netsave').hidden = !n.canApply;
+  document.querySelectorAll('input[name=bind]').forEach(r=>r.disabled=!n.canApply);
 }
 document.querySelectorAll('input[name=bind]').forEach(r=>r.addEventListener('change',()=>{
   $('bind_custom').hidden = document.querySelector('input[name=bind]:checked')?.value!=='custom';
@@ -933,7 +959,7 @@ $('netsave').onclick=async()=>{
   }catch(e){ $('netnote').textContent='Error saving'; $('netnote').style.color='var(--shu-ink)'; }
 };
 $('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
-function flip(el){el.classList.toggle('on');el.setAttribute('aria-checked',el.classList.contains('on'));}
+function flip(el){el.classList.toggle('on');el.setAttribute('aria-checked',String(el.classList.contains('on')));}
 $('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)flip(t);});
 $('kindtoggles').addEventListener('click',e=>{const k=e.target.closest('.kt');if(k)flip(k);});
 // keyboard operability for the custom switch/checkbox spans

@@ -916,7 +916,17 @@ async fn settings(
         Err(r) => return r,
     };
     if method != Method::POST {
-        return json_ok(settings::Settings::of(&cfg, d.app.view.wot_size(&pk)));
+        let keys: Vec<PublicKey> = cfg
+            .members
+            .iter()
+            .filter_map(|m| PublicKey::parse(&m.pubkey).ok())
+            .collect();
+        let cards = tokio::task::block_in_place(|| d.app.view.profile_cards(&keys));
+        let form = settings::Settings::of(&cfg, d.app.view.wot_size(&pk)).with_names(|k| {
+            let pk = PublicKey::parse(k).ok()?;
+            cards.get(&pk).and_then(crate::util::profile_name)
+        });
+        return json_ok(form);
     }
     if body.len() > 256 << 10 {
         return text_error(StatusCode::BAD_REQUEST, "bad request: body too large");

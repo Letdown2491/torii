@@ -15,13 +15,14 @@
       <button class="toptab active" role="tab" aria-selected="true" data-top="overview">Overview</button>
       <button class="toptab" role="tab" aria-selected="false" data-top="inbox" id="toptab-inbox">Notifications</button>
       <button class="toptab" role="tab" aria-selected="false" data-top="outbox" id="toptab-outbox">Archive</button>
+      <button class="toptab" role="tab" aria-selected="false" data-top="relays" id="toptab-relays">Relays</button>
       <button class="toptab" role="tab" aria-selected="false" data-top="sources" id="toptab-sources">Sources</button>
       <button class="toptab" role="tab" aria-selected="false" data-top="trust" id="toptab-trust" hidden>WoT</button>
     </nav>
     <div class="ident" id="ident" hidden>
       <button class="avatar" id="avatar" title="account" aria-haspopup="true" aria-expanded="false"><img class="avimg" id="avimg" alt="" hidden><span class="avfb" id="avfb"></span></button>
       <div class="idmenu" id="idmenu" role="menu" aria-label="Account" hidden>
-        <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span></div>
+        <div class="idhead"><b id="idname">-</b><span class="idnpub" id="idnpub"></span><span class="idsigner" id="idsigner"></span></div>
         <button class="idopt" role="menuitem" id="opt_settings" hidden>Settings</button>
         <button class="idopt" role="menuitem" id="opt_data">Import / Export</button>
         <button class="idopt" role="menuitem" id="opt_logout">Log out</button>
@@ -34,13 +35,6 @@
     <button class="btn p" id="emptycta">Open Settings</button>
   </div>
 
-  <div class="empty warmup" id="warmup" hidden role="status">
-    <div class="wu">
-      <span><b>torii is warming up.</b> The dashboard fills in as it goes, usually within a few minutes.</span>
-      <ol class="wusteps" id="warmup-steps"></ol>
-      <div class="impbar"><div class="impfill" id="warmup-fill"></div></div>
-    </div>
-  </div>
   <div class="empty" id="cfgwarn" hidden><b>Check config.toml.</b> <span id="cfgwarn-text"></span></div>
   <div class="empty" id="upgraded" hidden>
     <span id="upgraded-text"></span>
@@ -48,6 +42,13 @@
   </div>
 
   <section class="toppane" id="pane-overview">
+    <div class="empty warmup" id="warmup" hidden role="status">
+      <div class="wu">
+        <span><b>torii is warming up.</b> The dashboard fills in as it goes, usually within a few minutes.</span>
+        <ol class="wusteps" id="warmup-steps"></ol>
+        <div class="impbar"><div class="impfill" id="warmup-fill"></div></div>
+      </div>
+    </div>
     <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
     <section class="rail" id="orail"></section>
     <section class="qtoggles" id="qtoggles" aria-label="Quick toggles"></section>
@@ -58,8 +59,14 @@
       <div class="spark"></div>
     </div>
     <div class="grid2">
+      <div class="block connect"><h3>Connect a client <span class="sub">use torii from your nostr apps</span></h3>
+        <ol class="steps">
+          <li>Add this address as a relay in your client (Damus, Amethyst, Primal, Coracle, noStrudel…):<div class="addrlist" id="addresses"></div></li>
+          <li>Sign in with the same key when the client asks. torii only serves members who have signed in (NIP-42).</li>
+          <li id="connect-relays">Optionally, list torii in your relays on the <button class="qlink" type="button" data-goto="relays">Relays</button> tab, so your notes also reach it from other devices.</li>
+        </ol>
+      </div>
       <div class="block"><h3>Relay <span class="sub">NIP-11</span></h3><div class="n11" id="nip11"><span class="hint">loading…</span></div></div>
-      <div class="block"><h3>Addresses <span class="sub">point your client here</span></h3><div class="addrlist" id="addresses"></div></div>
     </div>
   </section>
 
@@ -75,7 +82,7 @@
 
   <h3 class="paneh">Source relays <span class="sub" id="relaycount"></span></h3>
   <div class="tblwrap"><table>
-    <thead><tr><th data-sort="url" aria-sort="none"><button class="sortbtn" type="button">relay</button></th><th data-sort="authors" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">authors</button></th><th data-sort="events" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">events</button></th><th data-sort="eoseMs" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">EOSE</button></th><th style="text-align:right">last</th><th style="text-align:right" title="relays that support negentropy (NIP-77) set-reconciliation">negentropy</th></tr></thead>
+    <thead><tr><th data-sort="url" aria-sort="none"><button class="sortbtn" type="button">relay</button></th><th data-sort="authors" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">authors</button></th><th data-sort="events" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">events</button></th><th data-sort="eoseMs" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">EOSE</button></th><th style="text-align:right">last</th><th style="text-align:right" title="whether the relay supports negentropy (NIP-77) set reconciliation">NIP-77</th></tr></thead>
     <tbody id="rows"></tbody>
   </table></div>
 
@@ -106,11 +113,11 @@
         <div class="addrow"><input class="field" id="n46uri" aria-label="Remote signer address" placeholder="bunker://…" autocomplete="off"><button class="btn p" id="n46go">Connect</button></div>
       </div>
       <label class="n46remember"><input type="checkbox" id="n46remember"> Remember this browser for 30 days</label>
-      <p class="fine">A remote-signer session can ask your signer to sign and decrypt for this dashboard. It ends when you close the tab, unless you tick the box; you can also revoke it in your signer at any time.</p>
+      <p class="fine">A remote signer stays connected until you close the tab, or for 30 days if you tick the box. You can revoke it in your signer at any time.</p>
     </div>
     <p class="loginmsg" id="loginmsg"></p>
     <p class="fine" id="setupmsg" hidden>Add your npub under <code>[[members]]</code> in <code>config.toml</code> and restart to claim this relay. The first member becomes the owner.</p>
-    <p class="fine" id="signinfine">Sign in with a NIP-07 browser extension (nos2x, Alby, …) or a NIP-46 remote signer (Amber, a bunker). Your key never reaches torii. Only members of this relay can sign in.</p>
+    <p class="fine" id="signinfine">Your key never reaches torii. Only members of this relay can sign in.</p>
   </div>
 </div>
 
@@ -190,31 +197,33 @@
     </div>
   </section>
 
+  <section class="toppane" id="pane-relays" hidden>
+  <div class="narrow">
+    <h3 class="paneh">Your relays <span class="sub">NIP-65 · your inbox &amp; outbox</span></h3>
+    <p class="cap"><b>Outbox</b> (write), where torii publishes your notes and where your followers read you. <b>Inbox</b> (read), where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
+    <div class="relayhead"><span class="rurl">relay</span><span class="rcol">outbox</span><span class="rcol">inbox</span><span class="rsp"></span></div>
+    <div id="relaylist"></div>
+    <div class="addrow"><input class="field" id="addrelay" aria-label="Relay to add" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
+    <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
+
+    <h3 class="paneh gap">DM relays <span class="sub">NIP-17 · kind:10050</span></h3>
+    <p class="cap">Where you receive encrypted DMs (NIP-17). torii collects them from here and delivers your outgoing DMs to each recipient's list. Separate from your read/write relays above.</p>
+    <div id="dmrelaylist"></div>
+    <div class="addrow"><input class="field" id="adddmrelay" aria-label="DM relay to add" placeholder="wss://relay.example.com"><button class="btn" id="adddmrelaybtn">Add</button></div>
+    <div class="panefoot"><span class="savenote" id="dmrelaynote"></span><button class="btn p" id="dmrelaysave">Sign &amp; publish</button></div>
+  </div>
+  </section>
+
   <section class="toppane" id="pane-settings" hidden>
   <div class="setmain">
     <nav class="settabs" id="settabs" role="tablist" aria-label="Settings">
-      <button class="settab active" role="tab" aria-selected="true" data-tab="relays">Relays</button>
-      <button class="settab" role="tab" aria-selected="false" data-tab="aggregator">Aggregator</button>
+      <button class="settab active" role="tab" aria-selected="true" data-tab="aggregator">Aggregator</button>
       <button class="settab" role="tab" aria-selected="false" data-tab="retention">Retention</button>
       <button class="settab" role="tab" aria-selected="false" data-tab="network">Network</button>
       <button class="settab" role="tab" aria-selected="false" data-tab="advanced">Advanced</button>
     </nav>
     <div class="setpanes">
-      <section class="setpane" data-pane="relays">
-        <h3 class="paneh">Your relays <span class="sub">NIP-65 · your inbox &amp; outbox</span></h3>
-        <p class="cap"><b>Outbox</b> (write), where torii publishes your notes and where your followers read you. <b>Inbox</b> (read), where people send you replies, mentions, and DMs. Saving signs a new list with your key and publishes it to your outbox relays + indexers so the network learns where to reach you.</p>
-        <div class="relayhead"><span class="rurl">relay</span><span class="rcol">outbox</span><span class="rcol">inbox</span><span class="rsp"></span></div>
-        <div id="relaylist"></div>
-        <div class="addrow"><input class="field" id="addrelay" aria-label="Relay to add" placeholder="wss://relay.example.com"><button class="btn" id="addrelaybtn">Add</button></div>
-        <div class="panefoot"><span class="savenote" id="relaynote"></span><button class="btn p" id="relaysave">Sign &amp; publish</button></div>
-
-        <h3 class="paneh" style="margin-top:2rem">DM relays <span class="sub">NIP-17 · kind:10050</span></h3>
-        <p class="cap">Where you receive encrypted DMs (NIP-17). torii collects them from here and delivers your outgoing DMs to each recipient's list. Separate from your read/write relays above.</p>
-        <div id="dmrelaylist"></div>
-        <div class="addrow"><input class="field" id="adddmrelay" aria-label="DM relay to add" placeholder="wss://relay.example.com"><button class="btn" id="adddmrelaybtn">Add</button></div>
-        <div class="panefoot"><span class="savenote" id="dmrelaynote"></span><button class="btn p" id="dmrelaysave">Sign &amp; publish</button></div>
-      </section>
-      <section class="setpane" data-pane="aggregator" hidden>
+      <section class="setpane" data-pane="aggregator">
         <h3 class="paneh">Aggregator <span class="sub">what torii pulls in</span></h3>
         <div class="sect"><div class="st">members <span class="hint">npubs allowed to read (NIP-42)</span></div>
           <div id="members"></div>
@@ -264,8 +273,7 @@
         <div class="sect"><div class="st">dashboard access <span class="hint">nostr sign-in</span></div>
           <span class="lab">relay owner (full control)</span>
           <div class="id" id="ownerid" style="font-size:11px;word-break:break-all;margin:.2rem 0 .6rem">-</div>
-          <p class="hint" style="line-height:1.5">The owner is the first member added. Other members can sign in but see this dashboard read-only. Change the owner by setting <code>owner</code> under <code>[dashboard]</code> in config.toml.</p>
-          <button class="btn" id="signout">Sign out</button>
+          <p class="hint" style="line-height:1.5">The owner is the first member listed, unless <code>owner</code> under <code>[dashboard]</code> in config.toml names another. Members sign in to manage their own relays, archive, imports and notifications; only the owner changes the relay's settings.</p>
         </div>
       </section>
       <section class="setpane" data-pane="advanced" hidden>

@@ -351,3 +351,33 @@ select.field option{background:var(--panel-2);color:var(--ink)}
 button.gchip:hover{border-color:var(--shu);color:var(--ink)}
 .gchip.off{cursor:default;opacity:.75}
 .gmore{font-size:12px;color:var(--dim);margin-left:.2rem}
+
+/* 0.42 layout review */
+/* Phones: logo and avatar on one row, the tabs on their own row below,
+   scrolling sideways if they must, so the page never does (#10). */
+@media (max-width:640px){
+  header{flex-wrap:wrap;row-gap:.6rem;padding:1.1rem 0 .9rem}
+  .ident{margin-left:auto}
+  .toptabs{order:3;flex:1 0 100%;margin:0;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .toptabs::-webkit-scrollbar{display:none}
+  .toptab{flex:none;padding:.45rem .7rem}
+  .settab{flex:none}
+  .wrap{overflow-x:clip}
+  .addrline .v{min-width:0;overflow:hidden;text-overflow:ellipsis}
+}
+.idsigner{font-family:var(--sans);font-size:10.5px;color:var(--dim);margin-top:.2rem}
+.idsigner.warn{color:var(--shu-ink)}
+.pubcard{margin:1.6rem 0 0;padding:1rem 1.1rem;background:var(--panel);border:1px solid var(--hair);border-radius:10px}
+.pubcard .hint{line-height:1.55}
+.ing.ov.quiet .spark{display:none}
+.block.ing.ov{margin-top:2rem}
+.paneh.gap{margin-top:2.4rem}
+#pane-sources .paneh{margin-top:2rem;margin-bottom:.7rem}
+#pane-sources .paneh:first-child{margin-top:0}
+.narrow{max-width:760px}
+.connect .steps{margin:.4rem 0 0;padding-left:1.2rem;font-size:12.5px;line-height:1.55;color:var(--ink-2)}
+.connect .steps li{margin:.15rem 0 .7rem}
+.connect .addrlist{margin-top:.45rem}
+.mem .mname{font-family:var(--sans);font-size:12.5px;color:var(--ink);flex:none;max-width:14rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mem .mname+.id{color:var(--faint);min-width:0;overflow:hidden;text-overflow:ellipsis}
+#pane-relays .paneh+.cap{margin-top:.5rem}

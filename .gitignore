@@ -11,3 +11,6 @@ soak-*.csv
 
 # Rust build output
 /target/
+
+# The browser tests' Node packages
+/tests/blackbox/js/node_modules/

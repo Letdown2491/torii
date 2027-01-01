@@ -12,6 +12,7 @@
 (function(){
 'use strict';
 // [name, path, filter for `me`, needs sign-in]
+/** @type {[string,string,(me:string)=>object,boolean][]} */
 const RELAYS=[
   ['outbox','',me=>({authors:[me]}),false],
   ['private','/private',me=>({authors:[me]}),true],

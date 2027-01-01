@@ -78,6 +78,10 @@ pub struct Settings {
     /// What torii ingests when no kinds are set, so the page can offer a
     /// toggle for each even when it's off. Sent, never read.
     default_kinds: Vec<u16>,
+    /// Members' profile names by hex key, where torii holds their profile.
+    /// Sent, never read.
+    #[serde(skip_deserializing)]
+    names: std::collections::BTreeMap<String, String>,
 }
 
 /// The form's three retention tiers, by the kinds each covers.
@@ -102,6 +106,16 @@ fn kind_list(ks: &[u16]) -> Item {
 }
 
 impl Settings {
+    /// Name the members the form lists, from `name(hex key)`.
+    pub fn with_names(mut self, name: impl Fn(&str) -> Option<String>) -> Self {
+        for m in self.members.iter().flatten() {
+            if let Some(n) = name(&m.pubkey) {
+                self.names.insert(m.pubkey.clone(), n);
+            }
+        }
+        self
+    }
+
     /// The form for `cfg`, as the page shows it.
     pub fn of(cfg: &Config, wot_size: usize) -> Self {
         let (i, r) = (&cfg.ingest, &cfg.retention);
@@ -157,6 +171,7 @@ impl Settings {
             }),
             wot_size,
             default_kinds: DEFAULT_INGEST.to_vec(),
+            names: Default::default(),
         }
     }
 

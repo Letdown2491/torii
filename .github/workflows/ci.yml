@@ -77,10 +77,22 @@ jobs:
       # websockets and HTTP only. Fake upstream relays run on 127.0.0.2, which
       # torii only dials with TORII_TEST_ALLOW_LOOPBACK_RELAYS=1 (the harness
       # sets it).
+      # The dashboard's JavaScript, type-checked without a build step, and
+      # the Chromium its browser test drives. TypeScript and Playwright are
+      # pinned in tests/blackbox/js/package-lock.json; neither ships.
+      - name: Dashboard type check and browser
+        working-directory: tests/blackbox/js
+        run: |
+          npm ci
+          npm run typecheck
+          npx playwright-core install --with-deps chromium
+
       - name: Black-box suite
         working-directory: tests/blackbox
         env:
           TORII_BIN: ${{ github.workspace }}/target/release/torii
+          # The browser test fails instead of skipping if Chromium is missing.
+          TORII_UI_TESTS: "1"
         run: cargo test --locked
 
   # A short benchmark (bench/), torii alone: fails on a large regression

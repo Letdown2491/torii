@@ -224,6 +224,7 @@ class Relays {
 // ---- the session with one remote signer ----
 class Session {
   // remote: the signer's pubkey, or null until a nostrconnect:// reply names it.
+  /** @param {{sk: Uint8Array, relays: string[], remote?: string|null, user?: string, secret?: string, onAuthUrl?: (url: string) => void, remember?: boolean, expires?: number}} o */
   constructor({ sk, relays, remote, user, secret, onAuthUrl, remember, expires }) {
     this.sk = sk; this.pub = hex(schnorr.getPublicKey(sk));
     this.remember = !!remember; this.expires = expires || null;
@@ -401,6 +402,7 @@ window.toriiNip46 = {
   // bunker URI carries nothing about the client, unlike nostrconnect://.
   // `remember` keeps the session in this browser for 30 days; otherwise it
   // ends with the tab.
+  /** @param {string} uri @param {{onAuthUrl?: (url: string) => void, meta?: {name?: string, url?: string, image?: string}, remember?: boolean}} [opts] */
   async fromBunker(uri, { onAuthUrl, meta, remember } = {}) {
     let u;
     try { u = new URL(String(uri).trim()); } catch (e) { throw new Error('not a bunker:// URI'); }
@@ -416,6 +418,7 @@ window.toriiNip46 = {
   },
   // Make a nostrconnect:// URI for a signer to scan or open. `ready` settles
   // once the signer answers it and says which account it signs for.
+  /** @param {{relays?: string[], name?: string, url?: string, image?: string, onAuthUrl?: (url: string) => void, remember?: boolean}} [opts] */
   nostrConnect({ relays, name = 'torii', url = '', image = '', onAuthUrl, remember } = {}) {
     const secret = hex(rand(16));
     const s = new Session({ sk: utils.randomSecretKey(), relays: relayList(relays), secret, onAuthUrl, remember });
@@ -426,7 +429,7 @@ window.toriiNip46 = {
     if (image) q.set('image', image);
     const uri = 'nostrconnect://' + s.pub + '?' + q.toString();
     let cancel;
-    const ready = new Promise((resolve, reject) => {
+    const ready = new Promise(/** @param {(v?: void) => void} resolve */ (resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('no signer answered in time')), CONNECT_TIMEOUT);
       s.waiting = { resolve: () => { clearTimeout(timer); resolve(); } };
       cancel = () => { clearTimeout(timer); reject(new Error('cancelled')); };
