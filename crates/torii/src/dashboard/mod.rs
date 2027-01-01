@@ -961,7 +961,10 @@ fn save(d: &Dash, cfg: &Config, change: impl FnOnce(&mut toml_edit::DocumentMut)
         Ok(()) => json_ok(json!({"status": "applied", "note": "applied live"})),
         Err(e) => json_ok(json!({
             "status": "saved",
-            "note": format!("saved, but live-apply failed ({e}); restart to apply"),
+            "note": format!(
+                "saved to the config file, but it can't be applied ({e}), so torii keeps \
+                 its previous settings: fix the file and save again"
+            ),
         })),
     }
 }

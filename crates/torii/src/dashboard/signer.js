@@ -11,8 +11,9 @@
 
 const NIP46_KIND = 24133;
 // What the dashboard asks a signer for: NIP-98 sign-in, relay lists, DM relays,
-// deletions, follows, and decrypting private lists.
-const PERMS = 'sign_event:27235,sign_event:10002,sign_event:10050,sign_event:5,sign_event:3,nip44_decrypt,nip04_decrypt';
+// deletions, follows, signing in to a Haven to import from it (22242), and
+// decrypting private lists.
+const PERMS = 'sign_event:27235,sign_event:10002,sign_event:10050,sign_event:5,sign_event:3,sign_event:22242,nip44_decrypt,nip04_decrypt';
 const STORE_KEY = 'torii.nip46';
 // A remembered session (localStorage) ends after this long; otherwise the
 // session lives in sessionStorage and ends with the tab.
@@ -277,7 +278,9 @@ class Session {
       this.pending.set(id, { resolve, reject, timer });
     });
     if (!(await this.relays.publish(ev))) {
-      const p = this.pending.get(id); this.pending.delete(id); clearTimeout(p.timer);
+      const p = this.pending.get(id);
+      if (!p) throw new Error('the signer was disconnected');
+      this.pending.delete(id); clearTimeout(p.timer);
       throw new Error("couldn't reach the signer's relays");
     }
     return answer;
@@ -304,7 +307,12 @@ class Session {
   async logout() {
     try { await this.request('logout', [], LOGOUT_TIMEOUT); } catch (e) {}
   }
-  close() { this.relays.close(); for (const p of this.pending.values()) clearTimeout(p.timer); this.pending.clear(); }
+  // Requests still waiting fail, so nothing that awaits them hangs.
+  close() {
+    this.relays.close();
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('the signer was disconnected')); }
+    this.pending.clear();
+  }
 }
 
 // The NIP-07 interface over a connected session.

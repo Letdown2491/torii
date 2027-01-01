@@ -139,6 +139,7 @@ pub async fn relays(
             "failed": failed.len(),
             "ok": ok,
             "failedRelays": failed,
+            "private": d.app.outbox.names_private_address(&ev),
         }));
     }
     let view = d.app.view.clone();
@@ -187,7 +188,11 @@ pub async fn dm_relays(
         let write = d.app.outbox.write_relays(pk).await;
         let (ok, failed) = d.app.outbox.publish_to(&ev, write, true).await;
         d.app.wake.resolve.notify_one();
-        return json_ok(json!({"published": ok.len(), "failed": failed.len()}));
+        return json_ok(json!({
+            "published": ok.len(),
+            "failed": failed.len(),
+            "private": d.app.outbox.names_private_address(&ev),
+        }));
     }
     let view = d.app.view.clone();
     let list = tokio::task::block_in_place(|| view.latest(pk, Kind::from(10050)));
@@ -559,11 +564,13 @@ pub async fn file_import(
     State(d): State<Arc<Dash>>,
     method: Method,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     if method != Method::POST {
         return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
+    // Who's asking comes first: the body, up to FILE_IMPORT_MAX, is read
+    // only for a member with no other import running.
     let (_, m) = match d.member(&headers) {
         Ok(x) => x,
         Err(r) => return r,
@@ -572,22 +579,48 @@ pub async fn file_import(
     if !d.file_imports.locked().insert(pk) {
         return text_error(StatusCode::CONFLICT, "an import is already running");
     }
+    // Cleared however this ends, a dropped upload included.
+    let _running = Running(&d.file_imports, pk);
+    let body = match axum::body::to_bytes(body, FILE_IMPORT_MAX).await {
+        Ok(b) => b,
+        Err(_) => {
+            return text_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the file is too large, or the upload was cut off",
+            );
+        }
+    };
     let view = d.app.view.clone();
     let stats = d.app.ingest_stats.clone();
     let counts = tokio::task::spawn_blocking(move || {
         let mut c = ImportCounts::default();
         let mut load = |lines: &[u8], keep: &dyn Fn(&Event) -> bool| {
-            let stream = serde_json::Deserializer::from_slice(lines).into_iter::<Event>();
-            for ev in stream {
+            let mut at = 0;
+            let mut stream = serde_json::Deserializer::from_slice(lines).into_iter::<Event>();
+            while let Some(ev) = stream.next() {
                 if c.imported + c.duplicate + c.invalid + c.failed + c.skipped >= MAX_IMPORT_EVENTS
                 {
                     c.truncated = true;
                     break;
                 }
-                // A broken stream can't be resynced past this point.
+                // A line that isn't an event: count it, and carry on from the
+                // next line that starts one.
                 let Ok(ev) = ev else {
                     c.invalid += 1;
-                    break;
+                    // byte_offset is the end of the last good event: the
+                    // broken one starts at the next non-space byte.
+                    let end = at + stream.byte_offset();
+                    let bad = lines[end..]
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .map_or(lines.len(), |i| end + i);
+                    let from = bad + 1;
+                    let Some(next) = next_object(lines, from) else {
+                        break;
+                    };
+                    at = next;
+                    stream = serde_json::Deserializer::from_slice(&lines[at..]).into_iter();
+                    continue;
                 };
                 if !keep(&ev) {
                     c.skipped += 1;
@@ -630,7 +663,6 @@ pub async fn file_import(
         c
     })
     .await;
-    d.file_imports.locked().remove(&pk);
     match counts {
         Ok(c) => json_ok(c),
         Err(e) => text_error(
@@ -663,6 +695,26 @@ fn haven_keeps(relay: &str, ev: &Event, me: PublicKey) -> bool {
         "inbox" => tags_me(),
         _ => false,
     }
+}
+
+/// A member's file import in progress, forgotten when dropped.
+struct Running<'a>(
+    &'a std::sync::Mutex<std::collections::HashSet<PublicKey>>,
+    PublicKey,
+);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.locked().remove(&self.1);
+    }
+}
+
+/// Where the next line starting with `{` begins, at or after `from`.
+fn next_object(lines: &[u8], from: usize) -> Option<usize> {
+    let rest = lines.get(from..)?;
+    rest.windows(2)
+        .position(|w| w == b"\n{")
+        .map(|i| from + i + 1)
 }
 
 /// What a file import did. `truncated` when it stopped at the event cap;
