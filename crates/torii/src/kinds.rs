@@ -94,6 +94,9 @@ pub const MUTE_LIST: u16 = 10000;
 /// content lists, and the mute list.
 pub const PRIVATE_LISTS: [u16; 8] = [10001, 10003, 30001, 30003, 30004, 30005, 30006, MUTE_LIST];
 
+/// NIP-62's request to vanish.
+pub const VANISH: u16 = 62;
+
 /// What torii ingests when `[ingest] kinds` is empty.
 pub const DEFAULT_INGEST: [u16; 19] = [
     0, 3, 10002, // profiles, follow lists, relay lists

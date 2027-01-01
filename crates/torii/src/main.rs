@@ -403,7 +403,7 @@ async fn root(
             "description": cfg.relay_info.description,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
-            "supported_nips": [1, 9, 11, 40, 42, 45, 67, 70, 77, 86],
+            "supported_nips": [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86],
             "limitation": {
                 "auth_required": true,
                 "restricted_writes": true,
@@ -562,9 +562,13 @@ fn move_data_dir(
     }
     personal.relocate(to);
     reputation.relocate(to.join(profile::REPUTATION_FILE));
+    view.relocate_vanished(to.join(VANISHED_FILE));
     let _ = personal::save_atomic(&personal.trust_path(), &view.trust_json());
     Ok(())
 }
+
+/// The requests to vanish torii honours (see scope/vanish.rs).
+const VANISHED_FILE: &str = "vanished.json";
 
 fn main() -> anyhow::Result<()> {
     limit_arenas();
@@ -647,6 +651,13 @@ async fn run() -> anyhow::Result<()> {
         personal::set_aside(&personal.threads_path(), "not the expected JSON");
     }
     let own = Arc::new(own::OwnHosts::new(&cfg));
+    let vanished = cfg.data_dir.join(VANISHED_FILE);
+    if !view.setup_vanish(scope::VanishSetup {
+        path: vanished.clone(),
+        own: own.clone(),
+    }) {
+        personal::set_aside(&vanished, "not the expected JSON");
+    }
     let outbox = Arc::new(outbox::Outbox::new(
         view.clone(),
         personal.clone(),
