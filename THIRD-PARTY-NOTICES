@@ -1017,7 +1017,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: hyper-rustls 0.27.10 rustls-native-certs 0.8.5 rustls 0.23.48
+Used by: hyper-rustls 0.27.10 rustls-native-certs 0.8.5 rustls 0.23.49
 --------------------------------------------------------------------------------
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -2160,7 +2160,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: hyper-util 0.1.21
+Used by: hyper-util 0.1.22
 --------------------------------------------------------------------------------
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -2210,7 +2210,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: libc 0.2.191
+Used by: libc 0.2.192
 --------------------------------------------------------------------------------
 Copyright (c) The Rust Project Developers
 
@@ -2329,7 +2329,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 MIT License (MIT)
-Used by: rand 0.10.4 rand 0.8.8 rand 0.9.5 rand_chacha 0.9.0 rand_core 0.6.4 rand_core 0.9.5
+Used by: rand 0.10.5 rand 0.8.8 rand 0.9.5 rand_chacha 0.9.0 rand_core 0.6.4 rand_core 0.9.5
 --------------------------------------------------------------------------------
 Copyright 2018 Developers of the Rand project
 Copyright (c) 2014 The Rust Project Developers
@@ -2726,7 +2726,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: tokio 1.54.1
+Used by: tokio 1.54.2
 --------------------------------------------------------------------------------
 MIT License
 
