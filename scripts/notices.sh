@@ -43,7 +43,7 @@ bundled "LMDB (in lmdb-master-sys): The OpenLDAP Public License 2.8" "$lmdb/lmdb
 bundled "AWS-LC (in aws-lc-sys)" "$awslc/aws-lc/LICENSE"
 bundled "Fiat Cryptography (in AWS-LC)" "$awslc/aws-lc/third_party/fiat/LICENSE"
 bundled "libsecp256k1 (in secp256k1-sys)" "$secp/depend/secp256k1/COPYING"
-bundled "noble-secp256k1 3.2.0 (served by the dashboard as part of /assets/signer.js)" \
+bundled "noble-secp256k1 3.3.0 (served by the dashboard as part of /assets/signer.js)" \
   crates/torii/src/dashboard/vendor/noble-secp256k1.LICENSE
 
 if [ "${1:-}" = --check ]; then

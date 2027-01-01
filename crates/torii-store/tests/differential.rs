@@ -457,11 +457,14 @@ fn refuses_another_schema() {
                 .open(dir.path())
                 .unwrap()
         };
-        let mut w = env.write_txn().unwrap();
-        let meta: heed::Database<heed::types::Bytes, heed::types::Bytes> =
-            env.open_database(&w, Some("meta")).unwrap().unwrap();
-        meta.put(&mut w, b"schema", &99u32.to_be_bytes()).unwrap();
-        w.commit().unwrap();
+        let w = env.write_txn().unwrap();
+        env.create_databases_and_commit(w, |o, w| -> heed::Result<_> {
+            let meta: heed::Database<heed::types::Bytes, heed::types::Bytes> =
+                o.create_database(w, Some("meta"))?;
+            meta.put(w, b"schema", &99u32.to_be_bytes())?;
+            Ok(heed::CommitOrAbort::<_, ()>::Commit(()))
+        })
+        .unwrap();
         env.prepare_for_closing().wait();
     }
     assert!(matches!(

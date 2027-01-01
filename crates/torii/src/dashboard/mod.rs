@@ -277,7 +277,7 @@ static SIGNER_JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         .replace("export const __TEST", "const __TEST")
         .replace("export { etc,", "void { etc,");
     format!(
-        "/*! noble-secp256k1 3.2.0, https://github.com/paulmillr/noble-secp256k1
+        "/*! noble-secp256k1 3.3.0, https://github.com/paulmillr/noble-secp256k1
 {}*/
 (function () {{
 'use strict';
