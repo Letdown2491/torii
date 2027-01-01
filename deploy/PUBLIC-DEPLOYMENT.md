@@ -8,6 +8,16 @@ Access doesn't change unless you turn on public mode. Reads, counts and writes s
 
 With `[public] enabled` on, torii is also a public outbox and inbox for each member who sets `public = true`: anyone may read their public events, and accounts in their web of trust may send them replies. Readers who don't sign in may stay connected, so the connection cap in step 5 matters more, and they are held to 120 REQs and 30 EVENTs a minute per address (per /64 for IPv6), four filters a REQ and 100 events a filter. NIP-11 then says `auth_required: false`. The README's "Public mode" section has the details.
 
+## With Docker: the bundled proxy
+
+The Docker setup ships Caddy, preconfigured, under the `public` profile, so steps 1 to 4 below are done for you:
+
+1. Point your domain's A (and AAAA) record at the machine, and forward ports 80 and 443 to it.
+2. Start the proxy once: `docker compose --profile public up -d`.
+3. On the dashboard's Overview, turn on **Public mode** and type the domain. torii sets `service_url`, trusts the proxy's forwarded addresses, and checks each step, saying which is missing.
+
+Caddy asks torii which domain to serve (`/tls-ask`) and gets a certificate for that name only, so changing the domain later needs no restart. torii's own port stays on localhost. Keep the connection cap (step 5) and the dashboard advice (step 6) in mind; the rest of this guide is for running without Docker.
+
 ## Steps
 
 ### 1. Listen on localhost only

@@ -254,6 +254,52 @@ pub struct Public {
     /// The operator's switch for the whole relay.
     #[serde(default)]
     pub enabled: bool,
+    /// The public domain, as the dashboard's switch sets it: torii is
+    /// `wss://<domain>`, and the bundled proxy gets a certificate for it.
+    #[serde(default)]
+    pub domain: String,
+}
+
+/// Where the bundled proxy (docker-compose.yml's `public` profile) reaches
+/// torii from: its fixed address on the `torii-edge` network.
+pub const BUNDLED_PROXY: &str = "172.31.254.2";
+
+/// A domain as the owner typed it, cleaned to a bare lowercase host name:
+/// any scheme, path and trailing dot dropped. An IP address or a name
+/// without a dot is refused, since no certificate can be issued for it.
+pub fn clean_domain(s: &str) -> Result<String, String> {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.split_once("://").map_or(s.as_str(), |(_, rest)| rest);
+    let host = s
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let bad = || format!("{host:?} isn't a domain name, such as relay.example.com");
+    if host.parse::<std::net::IpAddr>().is_ok() || host.contains(':') {
+        return Err(format!(
+            "{host:?} is an address; use a domain name, such as relay.example.com"
+        ));
+    }
+    if host.len() > 253 || !host.contains('.') {
+        return Err(bad());
+    }
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !host.split('.').all(label_ok)
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(bad());
+    }
+    Ok(host.to_string())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -707,6 +753,32 @@ pub fn set_members(doc: &mut toml_edit::DocumentMut, members: &[(PublicKey, Opti
     doc.insert("members", toml_edit::Item::ArrayOfTables(list));
 }
 
+/// Set `key` in member `pk`'s `[[members]]` table; false if they have none.
+pub fn set_member_flag(
+    doc: &mut toml_edit::DocumentMut,
+    pk: &PublicKey,
+    key: &str,
+    on: bool,
+) -> bool {
+    let Some(list) = doc
+        .get_mut("members")
+        .and_then(|i| i.as_array_of_tables_mut())
+    else {
+        return false;
+    };
+    for t in list.iter_mut() {
+        let this = t
+            .get("pubkey")
+            .and_then(|v| v.as_str())
+            .and_then(|s| PublicKey::parse(s).ok());
+        if this == Some(*pk) {
+            t[key] = toml_edit::value(on);
+            return true;
+        }
+    }
+    false
+}
+
 /// The table at `key` in `doc`, created if missing or not a table.
 pub fn table<'a>(doc: &'a mut toml_edit::DocumentMut, key: &str) -> &'a mut toml_edit::Table {
     if !doc.get(key).is_some_and(toml_edit::Item::is_table) {
@@ -719,6 +791,31 @@ pub fn table<'a>(doc: &'a mut toml_edit::DocumentMut, key: &str) -> &'a mut toml
 mod tests {
     use super::*;
     use nostr::prelude::ToBech32;
+
+    #[test]
+    fn domains_are_cleaned_or_refused() {
+        for (typed, want) in [
+            ("relay.example.com", "relay.example.com"),
+            (" wss://Relay.Example.com/ ", "relay.example.com"),
+            ("https://relay.example.com/path?x#y", "relay.example.com"),
+            ("relay.example.com.", "relay.example.com"),
+        ] {
+            assert_eq!(clean_domain(typed).as_deref(), Ok(want), "{typed}");
+        }
+        for typed in [
+            "",
+            "localhost",
+            "192.0.2.1",
+            "[::1]",
+            "relay.example.com:443",
+            "-a.example.com",
+            "a..b",
+            "a_b.example.com",
+            "1.2.3.4.5",
+        ] {
+            assert!(clean_domain(typed).is_err(), "{typed} was taken");
+        }
+    }
 
     #[test]
     fn saving_members_keeps_their_settings() {

@@ -6,7 +6,9 @@
 pub mod auth;
 mod import;
 mod member;
+mod public;
 mod settings;
+mod unzip;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -89,6 +91,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/assets/app.js", get(app_js))
         .route("/assets/app.css", get(app_css))
         .route("/assets/circle.js", get(circle_js))
+        .route("/assets/haven.js", get(haven_js))
         .route("/assets/icon.svg", get(icon_svg))
         .route("/licenses", get(licenses))
         // Each route takes only its own methods: a GET can't change
@@ -104,6 +107,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/config", get(settings).post(settings))
         .route("/api/quick", post(quick))
         .route("/api/network", get(network).post(network))
+        .route("/api/public", get(public::public).post(public::public))
+        .route("/api/public/check", get(public::check))
         .route("/api/relays", get(member::relays).post(member::relays))
         .route(
             "/api/dmrelays",
@@ -186,7 +191,8 @@ async fn same_origin_writes(
     next.run(req).await
 }
 
-/// Is the body JSON, by its Content-Type?
+/// Is the body JSON, by its Content-Type, or a Haven backup's ZIP? None of
+/// these is a type a cross-site form can send without a preflight.
 fn is_json(h: &HeaderMap) -> bool {
     h.get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -195,6 +201,7 @@ fn is_json(h: &HeaderMap) -> bool {
             let t = t.trim();
             t.eq_ignore_ascii_case("application/json")
                 || t.eq_ignore_ascii_case("application/x-ndjson")
+                || t.eq_ignore_ascii_case("application/zip")
         })
 }
 
@@ -289,6 +296,10 @@ async fn signer_js() -> Response {
 
 async fn app_js() -> Response {
     asset("text/javascript; charset=utf-8", include_str!("app.js"))
+}
+
+async fn haven_js() -> Response {
+    asset("text/javascript; charset=utf-8", include_str!("haven.js"))
 }
 
 async fn circle_js() -> Response {
@@ -413,6 +424,8 @@ impl Dash {
         }
     }
 }
+
+pub use public::tls_ask;
 
 /// `/healthz`: up or not, and nothing else.
 /// 200 while torii serves. A move from 0.38 that stopped partway is named
