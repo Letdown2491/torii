@@ -274,6 +274,8 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .inboxrow .ipk{font-family:var(--mono,monospace)}
 .inboxrow .ik{text-transform:uppercase;letter-spacing:.06em;font-size:9.5px;color:var(--shu)}
 .inboxrow .idel{font-size:10px;color:var(--dim)}
+.inboxrow .iamt{font-size:11px;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.zaptotal{margin:.1rem 0 .8rem;font-size:12.5px;color:var(--ink-2)}
 .inboxrow button.idel{background:none;border:none;font:inherit;padding:0;cursor:pointer}
 .inboxrow button.idel:hover{color:var(--shu)}
 .bdetail{margin-top:.45rem;display:flex;flex-direction:column;gap:.22rem;padding-left:.1rem}

@@ -241,6 +241,26 @@ async fn a_zap_receipt_counts_as_its_signers() {
 }
 
 #[tokio::test]
+async fn ecash_zaps_count_as_their_senders() {
+    let w = world().await;
+    let a_hex = pk(&w.a);
+    let mut anon = w.t.connect().await;
+    // A nutzap and a Scruple zap are signed by whoever sent them, so the
+    // web of trust judges the sender: F, whom A follows, gets in.
+    let proof = r#"{"amount":21,"id":"00","secret":"s","C":"02"}"#;
+    let nutzap = event(&w.f, 9321, "", &[&["p", &a_hex], &["proof", proof]]);
+    let (ok, why) = anon.publish(&nutzap).await.unwrap();
+    assert!(ok, "a follow's nutzap: {why}");
+    let scruple = event(&w.f, 9322, "", &[&["p", &a_hex], &["amount", "1000"]]);
+    let (ok, why) = anon.publish(&scruple).await.unwrap();
+    assert!(ok, "a follow's Scruple zap: {why}");
+    // A stranger's zap for A, on none of A's notes, doesn't.
+    let stranger = event(&w.s, 9322, "", &[&["p", &a_hex], &["amount", "1000"]]);
+    let (ok, why) = anon.publish(&stranger).await.unwrap();
+    assert!(!ok && why.starts_with("blocked:"), "a stranger's Scruple zap: {ok} {why}");
+}
+
+#[tokio::test]
 async fn a_muted_senders_event_is_answered_as_if_taken_and_dropped() {
     let w = world().await;
     let a_hex = pk(&w.a);

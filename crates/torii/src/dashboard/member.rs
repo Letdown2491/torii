@@ -4,7 +4,7 @@
 //! member's browser extension, and torii checks them before storing and
 //! sending them on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -377,6 +377,12 @@ struct EventCard {
     delivered: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery: Option<Vec<crate::personal::BlastRelay>>,
+    /// What a zap in the inbox brought, as it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount: Option<crate::zaps::Amount>,
+    /// What the member's own event was zapped, by unit.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    zapped: Vec<crate::zaps::Amount>,
 }
 
 /// One page of the member's inbox or outbox. The inbox drops dismissed items
@@ -450,12 +456,36 @@ pub async fn events(
     } else {
         Default::default()
     };
+    // What each of the member's own events on the page was zapped.
+    let mut zapped: HashMap<EventId, Vec<crate::zaps::Amount>> = HashMap::new();
+    if !inbox && !evs.is_empty() {
+        let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
+        let zaps = tokio::task::block_in_place(|| view.member_zaps(&m, None, &ids, ZAPS_PER_PAGE));
+        for z in zaps.unwrap_or_default() {
+            let Some(a) = crate::zaps::amount(&z) else {
+                continue;
+            };
+            // The note a zap is for: its first e tag the page holds.
+            let on = z.tags.iter().find_map(|t| {
+                let s = t.as_slice();
+                (s.len() >= 2 && s[0] == "e")
+                    .then(|| EventId::from_hex(&s[1]).ok())
+                    .flatten()
+                    .filter(|id| ids.contains(id))
+            });
+            if let Some(id) = on {
+                zapped.entry(id).or_default().push(a);
+            }
+        }
+    }
     let items: Vec<EventCard> = evs
         .into_iter()
         .map(|ev| {
             let id = ev.id.to_hex();
             let rec = blasts.get(&id);
             EventCard {
+                amount: inbox.then(|| crate::zaps::amount(&ev)).flatten(),
+                zapped: crate::zaps::totals(zapped.remove(&ev.id).unwrap_or_default()),
                 name: display_name(names.get(&ev.pubkey)),
                 pubkey: ev.pubkey.to_hex(),
                 kind: ev.kind.as_u16(),
@@ -470,6 +500,55 @@ pub async fn events(
         })
         .collect();
     json_ok(json!({"items": items, "nextBefore": next}))
+}
+
+/// The most zaps read for one page of the member's own events.
+const ZAPS_PER_PAGE: usize = 5_000;
+/// The most zaps one total reads.
+const ZAPS_PER_TOTAL: usize = 20_000;
+
+#[derive(Deserialize)]
+pub struct ZapsQuery {
+    #[serde(default)]
+    days: String,
+}
+
+/// What the member was zapped in the last `days` (7 unless 1 to 365), as
+/// their inbox shows it: one total per unit, never converted.
+pub async fn zaps(
+    State(d): State<Arc<Dash>>,
+    headers: HeaderMap,
+    Query(q): Query<ZapsQuery>,
+) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let days = match q.days.parse::<u64>() {
+        Ok(n) if (1..=365).contains(&n) => n,
+        _ => 7,
+    };
+    let since = Timestamp::from(Timestamp::now().as_secs().saturating_sub(days * 86_400));
+    let view = d.app.view.clone();
+    let zaps = match tokio::task::block_in_place(|| {
+        view.member_zaps(&m, Some(since), &[], ZAPS_PER_TOTAL)
+    }) {
+        Ok(z) => z,
+        Err(e) => {
+            return text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("store error: {e}"),
+            );
+        }
+    };
+    let capped = zaps.len() >= ZAPS_PER_TOTAL;
+    let amounts: Vec<_> = zaps.iter().filter_map(crate::zaps::amount).collect();
+    json_ok(json!({
+        "days": days,
+        "count": amounts.len(),
+        "totals": crate::zaps::totals(amounts),
+        "capped": capped,
+    }))
 }
 
 #[derive(Deserialize)]

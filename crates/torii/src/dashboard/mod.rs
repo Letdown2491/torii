@@ -126,6 +126,7 @@ pub fn router(app: Arc<AppState>) -> Router {
             post(member::private_lists).layer(DefaultBodyLimit::max(4 << 20)),
         )
         .route("/api/events", get(member::events))
+        .route("/api/zaps", get(member::zaps))
         .route("/api/inbox/dismiss", post(member::dismiss))
         .route("/api/export", get(member::export))
         .route("/api/import", get(import::import).post(import::import))

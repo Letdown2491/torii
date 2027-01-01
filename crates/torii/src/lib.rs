@@ -29,6 +29,7 @@ mod stats;
 mod thread;
 mod upgrade;
 mod util;
+mod zaps;
 
 #[cfg(fuzzing)]
 pub mod fuzz;

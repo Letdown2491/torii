@@ -2,6 +2,13 @@
 // /assets/signer.js (the NIP-46 client).
 const $=id=>document.getElementById(id);
 const fmt=n=>Number(n||0).toLocaleString();
+// A zap amount in its own unit: sats, XSL (from grains), or a mint's unit.
+function fmtAmount(a){
+  if(a.unit==='sat') return fmt(a.value)+(a.value===1?' sat':' sats');
+  if(a.unit==='xsl'){ const w=Math.floor(a.value/1e8), f=String(a.value%1e8).padStart(8,'0').replace(/0+$/,''); return fmt(w)+(f?'.'+f:'')+' XSL'; }
+  return fmt(a.value)+' '+a.unit;
+}
+const fmtAmounts=as=>as.map(fmtAmount).join(' · ');
 // Writes go as JSON: torii refuses any other body (see same_origin_writes).
 const JSONH={'content-type':'application/json'};
 // The server's reason for a failed request: errors are plain text (or JSON
@@ -846,7 +853,11 @@ function evCard(m,view){
   const detail=hasDetail
     ?`<div class="bdetail" id="bd-${esc(m.id)}" hidden>${m.delivery.map(r=>`<div class="brow"><span class="bok ${r.ok?'y':'n'}">${r.ok?'✓':'✗'}</span><span class="burl" title="${esc(r.url)}">${esc(r.url)}</span></div>`).join('')}</div>`
     :'';
-  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(evText(m))}</div>`:''}${detail}</div>`;
+  // eCash amounts are the sender's word: torii can't redeem the tokens.
+  const ecash=m.kind===9321||m.kind===9322;
+  const amt=m.amount?`<span class="iamt"${ecash?' title="as sent: only your wallet can check eCash"':''}>⚡ ${esc(fmtAmount(m.amount))}</span>`
+    :(m.zapped&&m.zapped.length?`<span class="iamt" title="zapped on this note">⚡ ${esc(fmtAmounts(m.zapped))}</span>`:'');
+  return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${amt}${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(evText(m))}</div>`:''}${detail}</div>`;
 }
 // What a card shows of an event: a profile's name and about, not its JSON.
 function evText(m){
@@ -881,7 +892,17 @@ function evRender(view){
   $(view+'-count').textContent=st.loadingAll?`loading full archive… ${st.items.length} so far`:(st.items.length?`${items.length}${q?' of '+st.items.length:''} loaded`:'');
   $(view+'-more').hidden=st.done||!!q||st.loadingAll;
 }
-function loadInbox(){ evFetch('inbox',false); }
+function loadInbox(){ evFetch('inbox',false); loadZapTotal(); }
+// What the member was zapped this week, above their notifications.
+async function loadZapTotal(){
+  const el=$('inbox-zaps'); if(!el) return;
+  try{
+    const r=await fetch('/api/zaps?days=7'); if(!r.ok) throw 0;
+    const j=await r.json();
+    el.hidden=!j.count;
+    el.textContent=j.count?`⚡ ${fmtAmounts(j.totals)} from ${fmt(j.count)} zap${j.count===1?'':'s'} in the last 7 days${j.capped?' (the newest '+fmt(j.count)+' only)':''}`:'';
+  }catch(e){ el.hidden=true; }
+}
 function loadOutbox(){ evFetch('outbox',false); }
 // ---- WoT tab: web-of-trust filter review + allow/block overrides ----
 function trustShort(pk){ return pk.slice(0,10)+'…'+pk.slice(-6); }

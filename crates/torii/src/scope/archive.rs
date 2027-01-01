@@ -98,6 +98,37 @@ impl View {
         Ok((shown, next))
     }
 
+    /// Zaps of any kind addressed to a member, as their inbox shows them:
+    /// newer than `since`, or on the events `on`, without what the WoT
+    /// filter holds back. At most `cap`, newest first.
+    pub fn member_zaps(
+        &self,
+        m: &Member,
+        since: Option<Timestamp>,
+        on: &[EventId],
+        cap: usize,
+    ) -> Result<Vec<Event>> {
+        let mut f = Filter::new()
+            .pubkey(m.pubkey())
+            .kinds([kinds::ZAP_RECEIPT, kinds::NUTZAP, kinds::SCRUPLE_ZAP].map(Kind::from));
+        if let Some(s) = since {
+            f = f.since(s);
+        }
+        if !on.is_empty() {
+            f = f.events(on.iter().copied());
+        }
+        let zaps = self.store.query(&f, cap, |_, _| true)?;
+        Ok(zaps
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    self.inbox_verdict(m, ev),
+                    InboxVerdict::Shown | InboxVerdict::Reply
+                )
+            })
+            .collect())
+    }
+
     /// A member's own bookmark, pin and curation lists, raw, so the dashboard
     /// can decrypt their private entries.
     pub fn member_lists(&self, m: &Member, kinds: &[u16]) -> Result<Vec<Event>> {
