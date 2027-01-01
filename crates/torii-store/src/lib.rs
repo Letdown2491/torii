@@ -28,7 +28,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use heed::types::Bytes;
-use heed::{CompactionOption, Database, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
+use heed::{
+    CommitOrAbort, CompactionOption, Database, EnvFlags, EnvOpenOptions, RwTxn, WithoutTls,
+};
+
+/// Read transactions carry no thread-local state, so they may cross threads.
+type Env = heed::Env<WithoutTls>;
+/// A table. heed checks, on every use, that it belongs to the environment
+/// of the transaction it's used with, so a handle kept across compaction's
+/// swap can't read the wrong file.
+type Db = Database<'static, Bytes, Bytes>;
+type RoTxn<'e> = heed::RoTxn<'e, WithoutTls>;
 use nostr::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -197,12 +207,12 @@ enum Ix {
 /// compaction.
 struct Inner {
     env: Env,
-    events: Database<Bytes, Bytes>,
-    created: Database<Bytes, Bytes>,
-    kinds: Database<Bytes, Bytes>,
-    authors: Database<Bytes, Bytes>,
-    author_kinds: Database<Bytes, Bytes>,
-    tags: Database<Bytes, Bytes>,
+    events: Db,
+    created: Db,
+    kinds: Db,
+    authors: Db,
+    author_kinds: Db,
+    tags: Db,
 }
 
 /// Create a store's folder. On btrfs, also turn off copy-on-write for the
@@ -242,36 +252,48 @@ impl Inner {
         // SAFETY: torii opens each store directory once per process, and
         // NO_READ_AHEAD only changes how the OS pages the map in.
         let env = unsafe {
-            let mut o = EnvOpenOptions::new();
+            let mut o = EnvOpenOptions::new().read_txn_without_tls();
             o.map_size(map_size).max_dbs(8).max_readers(1024);
             o.flags(EnvFlags::NO_READ_AHEAD);
             o.open(dir)?
         };
-        let mut w = env.write_txn()?;
-        let meta: Database<Bytes, Bytes> = env.create_database(&mut w, Some("meta"))?;
-        match meta.get(&w, b"schema")? {
-            None => meta.put(&mut w, b"schema", &SCHEMA.to_be_bytes())?,
-            Some(v) => {
-                let v = v
-                    .try_into()
-                    .map(u32::from_be_bytes)
-                    .map_err(|_| Error::Meta("schema version"))?;
-                if v != SCHEMA {
-                    return Err(Error::Schema(v));
+        let w = env.write_txn()?;
+        let tables = env
+            .create_databases_and_commit(w, |o, w| -> Result<_> {
+                let meta: Database<Bytes, Bytes> = o.create_database(w, Some("meta"))?;
+                match meta.get(w, b"schema")? {
+                    None => meta.put(w, b"schema", &SCHEMA.to_be_bytes())?,
+                    Some(v) => {
+                        let v = v
+                            .try_into()
+                            .map(u32::from_be_bytes)
+                            .map_err(|_| Error::Meta("schema version"))?;
+                        if v != SCHEMA {
+                            return Err(Error::Schema(v));
+                        }
+                    }
                 }
-            }
-        }
-        let store = Inner {
-            events: env.create_database(&mut w, Some("events"))?,
-            created: env.create_database(&mut w, Some("created"))?,
-            kinds: env.create_database(&mut w, Some("kinds"))?,
-            authors: env.create_database(&mut w, Some("authors"))?,
-            author_kinds: env.create_database(&mut w, Some("author_kinds"))?,
-            tags: env.create_database(&mut w, Some("tags"))?,
-            env: env.clone(),
-        };
-        w.commit()?;
-        Ok(store)
+                let t: [Database<Bytes, Bytes>; 6] = [
+                    o.create_database(w, Some("events"))?,
+                    o.create_database(w, Some("created"))?,
+                    o.create_database(w, Some("kinds"))?,
+                    o.create_database(w, Some("authors"))?,
+                    o.create_database(w, Some("author_kinds"))?,
+                    o.create_database(w, Some("tags"))?,
+                ];
+                Ok(CommitOrAbort::<_, ()>::Commit(t))
+            })?
+            .unwrap_commit();
+        let [events, created, kinds, authors, author_kinds, tags] = tables;
+        Ok(Inner {
+            events,
+            created,
+            kinds,
+            authors,
+            author_kinds,
+            tags,
+            env,
+        })
     }
 
     /// Close the environment and wait until heed has released it, so the
@@ -281,7 +303,7 @@ impl Inner {
         env.prepare_for_closing().wait();
     }
 
-    fn db(&self, ix: Ix) -> &Database<Bytes, Bytes> {
+    fn db(&self, ix: Ix) -> &Db {
         match ix {
             Ix::Created => &self.created,
             Ix::Kinds => &self.kinds,
@@ -842,9 +864,24 @@ impl Inner {
     }
 
     /// Bytes of pages in use; the rest of the file is free pages LMDB will
-    /// reuse but never return to the OS.
+    /// reuse but never return to the OS. The tables' pages only: the meta
+    /// table and LMDB's own catalogue are a page or two.
     fn used_bytes(&self) -> Result<u64> {
-        Ok(self.env.non_free_pages_size()?)
+        let r = self.env.read_txn()?;
+        let mut used = 0u64;
+        for db in [
+            &self.events,
+            &self.created,
+            &self.kinds,
+            &self.authors,
+            &self.author_kinds,
+            &self.tags,
+        ] {
+            let st = db.stat(&r)?;
+            let pages = st.branch_pages + st.leaf_pages + st.overflow_pages;
+            used += pages as u64 * u64::from(st.page_size);
+        }
+        Ok(used)
     }
 
     /// Size of the data file on disk.
@@ -865,7 +902,7 @@ impl Inner {
         create_store_dir(dir)?;
         let file = self
             .env
-            .copy_to_file(dir.join("data.mdb"), CompactionOption::Enabled)?;
+            .copy_to_path(dir.join("data.mdb"), CompactionOption::Enabled)?;
         file.sync_all()?;
         Ok(())
     }

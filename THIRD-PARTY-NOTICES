@@ -4,7 +4,7 @@ torii is MIT licensed (see LICENSE). It is built from the Rust crates below,
 some of which bundle C code, and its dashboard serves noble-secp256k1. Their
 licences ask that these notices go with every copy of torii.
 
-- MIT License: 156 crate(s)
+- MIT License: 155 crate(s)
 - Unicode License v3: 19 crate(s)
 - Creative Commons Zero v1.0 Universal: 7 crate(s)
 - Apache License 2.0: 5 crate(s)
@@ -13,7 +13,7 @@ licences ask that these notices go with every copy of torii.
 
 ================================================================================
 Apache License 2.0 (Apache-2.0)
-Used by: aws-lc-sys 0.47.0 dunce 1.0.5 lmdb-master-sys 0.2.6 ryu 1.0.23 sync_wrapper 1.0.3
+Used by: aws-lc-sys 0.48.0 dunce 1.0.5 lmdb-master-sys 0.2.6 ryu 1.0.24 sync_wrapper 1.0.3
 --------------------------------------------------------------------------------
 Apache License
 Version 2.0, January 2004
@@ -197,7 +197,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-Used by: aws-lc-sys 0.47.0
+Used by: aws-lc-sys 0.48.0
 --------------------------------------------------------------------------------
 Copyright (c) <year> <owner>. 
 
@@ -513,7 +513,7 @@ third-party/chromium/LICENSE.
 
 ================================================================================
 ISC License (ISC)
-Used by: aws-lc-rs 1.19.0 aws-lc-sys 0.47.0
+Used by: aws-lc-rs 1.20.0 aws-lc-sys 0.48.0
 --------------------------------------------------------------------------------
 ISC License
 
@@ -698,7 +698,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: cc 1.13.0 cfg-if 1.0.5 cmake 0.1.58 find-msvc-tools 0.1.17 jobserver 0.1.35 openssl-probe 0.2.2 pkg-config 0.3.34 socket2 0.6.5
+Used by: cc 1.16.0 cfg-if 1.0.5 cmake 0.1.58 find-msvc-tools 0.1.18 jobserver 0.1.36 openssl-probe 0.2.2 pkg-config 0.3.34 socket2 0.6.7
 --------------------------------------------------------------------------------
 Copyright (c) 2014 Alex Crichton
 
@@ -729,7 +729,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: mio 1.2.5
+Used by: mio 1.2.6
 --------------------------------------------------------------------------------
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -841,7 +841,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: bitflags 2.13.2 log 0.4.35
+Used by: bitflags 2.13.4 log 0.4.35
 --------------------------------------------------------------------------------
 Copyright (c) 2014 The Rust Project Developers
 
@@ -1017,7 +1017,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: hyper-rustls 0.27.10 rustls-native-certs 0.8.5 rustls 0.23.49
+Used by: hyper-rustls 0.27.11 rustls-native-certs 0.8.5 rustls 0.23.49
 --------------------------------------------------------------------------------
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -1048,7 +1048,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: httpdate 1.0.3
+Used by: httpdate 1.0.4
 --------------------------------------------------------------------------------
 Copyright (c) 2016 Pyfisch
 
@@ -1098,7 +1098,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: indexmap 2.14.2
+Used by: indexmap 2.15.0
 --------------------------------------------------------------------------------
 Copyright (c) 2016--2017
 
@@ -1160,7 +1160,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: reqwest 0.13.5
+Used by: reqwest 0.13.6
 --------------------------------------------------------------------------------
 Copyright (c) 2016-2026 Sean McArthur
 
@@ -1516,7 +1516,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: autocfg 1.5.1
+Used by: autocfg 1.5.2
 --------------------------------------------------------------------------------
 Copyright (c) 2018 Josh Stone
 
@@ -1547,7 +1547,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: smallvec 1.16.6
+Used by: smallvec 1.16.8
 --------------------------------------------------------------------------------
 Copyright (c) 2018 The Servo Project Developers
 
@@ -1850,7 +1850,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: tracing-core 0.1.36 tracing 0.1.44
+Used by: tracing-core 0.1.37 tracing 0.1.45
 --------------------------------------------------------------------------------
 Copyright (c) 2019 Tokio Contributors
 
@@ -1943,7 +1943,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: tower-http 0.6.11
+Used by: tower-http 0.7.1
 --------------------------------------------------------------------------------
 Copyright (c) 2019-2021 Tower Contributors
 
@@ -2067,7 +2067,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: cpufeatures 0.3.1
+Used by: cpufeatures 0.3.2
 --------------------------------------------------------------------------------
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
@@ -2160,7 +2160,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: hyper-util 0.1.22
+Used by: hyper-util 0.1.23
 --------------------------------------------------------------------------------
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -2185,7 +2185,7 @@ THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: serde_spanned 1.1.3 toml 1.2.3+spec-1.1.0 toml_datetime 1.1.3+spec-1.1.0 toml_edit 0.25.21+spec-1.1.0 toml_parser 1.1.7+spec-1.1.0 toml_writer 1.2.0+spec-1.1.0
+Used by: serde_spanned 1.1.3 toml 1.2.3+spec-1.1.0 toml_datetime 1.1.3+spec-1.1.0 toml_edit 0.25.22+spec-1.1.0 toml_parser 1.1.7+spec-1.1.0 toml_writer 1.2.0+spec-1.1.0
 --------------------------------------------------------------------------------
 Copyright (c) Individual contributors
 
@@ -2424,33 +2424,6 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: fs_extra 1.3.0
---------------------------------------------------------------------------------
-MIT License
-
-Copyright (c) 2017 Denis Kurilenko
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================================
-MIT License (MIT)
 Used by: synchronoise 1.0.1
 --------------------------------------------------------------------------------
 MIT License
@@ -2620,7 +2593,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: nostr 0.45.10
+Used by: nostr 0.45.12
 --------------------------------------------------------------------------------
 MIT License
 
@@ -2702,7 +2675,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: torii-store 0.41.0 heed-traits 0.20.0 heed-types 0.21.0 heed 0.21.0
+Used by: torii-store 0.41.0 heed-traits 0.20.0 heed-types 0.21.0 heed 0.23.1
 --------------------------------------------------------------------------------
 MIT License
 
@@ -2726,7 +2699,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: tokio 1.54.2
+Used by: tokio 1.55.1
 --------------------------------------------------------------------------------
 MIT License
 
@@ -2753,7 +2726,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: miniz_oxide 0.8.9
+Used by: miniz_oxide 0.9.1
 --------------------------------------------------------------------------------
 MIT License
 
@@ -2784,7 +2757,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: miniz_oxide 0.8.9
+Used by: miniz_oxide 0.9.1
 --------------------------------------------------------------------------------
 MIT License
 
@@ -2814,7 +2787,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: adler2 2.0.1 anyhow 1.0.105 atomic-waker 1.1.2 displaydoc 0.2.7 itoa 1.0.19 once_cell 1.21.4 pin-project-lite 0.2.19 proc-macro2 1.0.107 quote 1.0.47 serde 1.0.230 serde_core 1.0.230 serde_derive 1.0.230 serde_ignored 0.1.14 serde_json 1.0.157 serde_path_to_error 0.1.20 syn 2.0.119 syn 3.0.10 thiserror-impl 2.0.21 thiserror 2.0.21 unicode-ident 1.0.27 zmij 1.0.23
+Used by: adler2 2.0.1 anyhow 1.0.106 atomic-waker 1.1.2 displaydoc 0.2.7 itoa 1.0.19 once_cell 1.21.4 pin-project-lite 0.2.19 proc-macro2 1.0.113 quote 1.0.47 serde 1.0.230 serde_core 1.0.230 serde_derive 1.0.230 serde_ignored 0.1.14 serde_json 1.0.158 serde_path_to_error 0.1.20 syn 2.0.119 syn 3.0.15 thiserror-impl 2.0.30 thiserror 2.0.30 unicode-ident 1.0.27 zmij 1.0.23
 --------------------------------------------------------------------------------
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2867,7 +2840,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: siphasher 1.0.4
+Used by: siphasher 1.0.6
 --------------------------------------------------------------------------------
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2890,7 +2863,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: tracing-core 0.1.36
+Used by: tracing-core 0.1.37
 --------------------------------------------------------------------------------
 The MIT License (MIT)
 
@@ -3024,6 +2997,34 @@ THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
+Used by: data-encoding 2.12.0
+--------------------------------------------------------------------------------
+The MIT License (MIT)
+
+Copyright (c) 2015 Julien Cretin
+Copyright (c) 2017 Google Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
 Used by: shlex 2.0.1
 --------------------------------------------------------------------------------
 The MIT License (MIT)
@@ -3051,35 +3052,7 @@ THE SOFTWARE.
 
 ================================================================================
 MIT License (MIT)
-Used by: data-encoding 2.11.1
---------------------------------------------------------------------------------
-The MIT License (MIT)
-
-Copyright (c) 2015-2020 Julien Cretin
-Copyright (c) 2017-2020 Google Inc.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-================================================================================
-MIT License (MIT)
-Used by: aws-lc-sys 0.47.0
+Used by: aws-lc-sys 0.48.0
 --------------------------------------------------------------------------------
 The MIT License (MIT)
 
@@ -3787,7 +3760,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ================================================================================
-noble-secp256k1 3.2.0 (served by the dashboard as part of /assets/signer.js)
+noble-secp256k1 3.3.0 (served by the dashboard as part of /assets/signer.js)
 --------------------------------------------------------------------------------
 The MIT License (MIT)
 

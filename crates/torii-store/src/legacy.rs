@@ -27,7 +27,9 @@ use std::ops::Bound;
 use std::path::Path;
 
 use heed::types::Bytes;
-use heed::{Database, Env, EnvFlags, EnvOpenOptions};
+use heed::{CommitOrAbort, Database, EnvFlags, EnvOpenOptions, WithoutTls};
+
+type Env = heed::Env<WithoutTls>;
 use nostr::prelude::*;
 
 use crate::Result;
@@ -37,7 +39,7 @@ const TAGS: usize = 135;
 /// The 0.38 store, open read-only.
 pub struct Legacy {
     env: Env,
-    raw: Option<Database<Bytes, Bytes>>,
+    raw: Option<Database<'static, Bytes, Bytes>>,
 }
 
 /// One batch read from a [`Legacy`] store.
@@ -58,7 +60,7 @@ impl Legacy {
         // this process, nor changed by another while open. Only the upgrade
         // opens it, once, and 0.38 is no longer running against it.
         let env = unsafe {
-            let mut o = EnvOpenOptions::new();
+            let mut o = EnvOpenOptions::new().read_txn_without_tls();
             // Rounded up to whole MiB so it's a multiple of the page size.
             o.map_size(size.div_ceil(1 << 20) as usize * (1 << 20))
                 .max_dbs(16);
@@ -66,8 +68,12 @@ impl Legacy {
             o.open(dir)?
         };
         let r = env.read_txn()?;
-        let raw = env.open_database(&r, Some("raw"))?;
-        r.commit()?;
+        let raw = env
+            .open_databases_and_commit(r, |o, r| -> Result<_> {
+                let raw: Option<Database<Bytes, Bytes>> = o.open_database(r, Some("raw"))?;
+                Ok(CommitOrAbort::<_, ()>::Commit(raw))
+            })?
+            .unwrap_commit();
         Ok(Legacy { env, raw })
     }
 
