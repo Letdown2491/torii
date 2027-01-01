@@ -10,7 +10,7 @@ use nostr::prelude::*;
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
-use torii_store::{Cursor, Part, Saved, Store, expired};
+use torii_store::{Cursor, Entry, Limits, Part, Saved, Store, expired};
 
 const KINDS: [u16; 10] = [0, 1, 3, 5, 6, 7, 1059, 1111, 10002, 30023];
 const BASE: u64 = 1_700_000_000;
@@ -279,7 +279,7 @@ fn check(
         );
 
         assert_eq!(
-            store.count(&f, |_, _| true).unwrap(),
+            store.count(&f).unwrap(),
             model.query(&f, usize::MAX, |_| true).len(),
             "count {}",
             f.as_json()
@@ -324,16 +324,43 @@ fn check(
         });
         let keep = |e: &Event| some.contains(&e.pubkey) || picked.contains(&e.id);
         let (got, _) = store
-            .query_ids(&f, &parts, limit, usize::MAX, |e, _| keep(e))
+            .query_ids(&f, &parts, limit, Limits::NONE, |_| None, |e, _| keep(e))
             .unwrap();
         let got: Vec<EventId> = got
             .iter()
             .map(|(_, id)| EventId::from_byte_array(*id))
             .collect();
+        let want = model.query(&f, limit, keep);
+        assert_eq!(got, want, "query by parts {}", f.as_json());
+
+        // The same from the index where it shows enough: a judge that
+        // decides what it can from the entry, and now and then declines to,
+        // must agree with `keep` on the bodies.
+        let shy = rng.random_range(0..3u8);
+        let judge = |e: &Entry| {
+            if shy > 0 && e.id.as_bytes()[0] % 3 < shy - 1 {
+                return None;
+            }
+            if picked.contains(&e.id) {
+                return Some(true);
+            }
+            e.author.map(|a| some.contains(&a))
+        };
+        let (got, _) = store
+            .query_ids(&f, &parts, limit, Limits::NONE, judge, |e, _| keep(e))
+            .unwrap();
+        let got: Vec<EventId> = got
+            .iter()
+            .map(|(_, id)| EventId::from_byte_array(*id))
+            .collect();
+        assert_eq!(got, want, "query by parts, from the index {}", f.as_json());
+        let (n, cut) = store
+            .count_within(&f, &parts, Limits::NONE, judge, |e, _| keep(e))
+            .unwrap();
         assert_eq!(
-            got,
-            model.query(&f, limit, keep),
-            "query by parts {}",
+            (n, cut),
+            (model.query(&f, usize::MAX, keep).len(), false),
+            "count by parts, from the index {}",
             f.as_json()
         );
     }
@@ -444,6 +471,62 @@ fn compacted_copy_holds_the_same_events() {
         .collect();
     assert_eq!(live, copied);
     assert!(!live.is_empty());
+}
+
+/// Turn a store back into what 0.41 left: schema 1, without the indexes
+/// schema 2 added.
+fn make_schema_1(dir: &std::path::Path) {
+    let env = unsafe { heed::EnvOpenOptions::new().max_dbs(16).open(dir).unwrap() };
+    let w = env.write_txn().unwrap();
+    env.create_databases_and_commit(w, |o, w| -> heed::Result<_> {
+        type Db<'a> = heed::Database<'a, heed::types::Bytes, heed::types::Bytes>;
+        for name in ["expiry", "addr"] {
+            let db: Db = o.create_database(w, Some(name))?;
+            assert!(!db.is_empty(w)?, "no {name} entries to take away");
+            db.clear(w)?;
+        }
+        let meta: Db = o.create_database(w, Some("meta"))?;
+        meta.put(w, b"schema", &1u32.to_be_bytes())?;
+        Ok(heed::CommitOrAbort::<_, ()>::Commit(()))
+    })
+    .unwrap();
+    env.prepare_for_closing().wait();
+}
+
+#[test]
+fn a_schema_1_store_is_upgraded_and_keeps_working() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let keys: Vec<Keys> = (0..6).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = Model::default();
+    let mut evs: Vec<Event> = Vec::new();
+    let mut save_all = |store: &Store, model: &mut Model, evs: &mut Vec<Event>, n: usize| {
+        for _ in 0..n {
+            let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
+            let ev = random_event(&mut rng, &keys, &ids);
+            let mut got = store.save(&ev).unwrap();
+            if let Saved::Stored { replaced, .. } = &mut got {
+                replaced.sort_by_key(|e| e.id);
+            }
+            assert_eq!(got, model.save(&ev));
+            evs.push(ev);
+        }
+    };
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    save_all(&store, &mut model, &mut evs, 800);
+    store.close();
+
+    make_schema_1(dir.path());
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    let mut rng2 = StdRng::seed_from_u64(12);
+    check(&store, &model, &mut rng2, &keys, &evs, 300);
+    // Replacement and deletion by address go through the rebuilt index.
+    save_all(&store, &mut model, &mut evs, 700);
+    check(&store, &model, &mut rng2, &keys, &evs, 300);
+    store.close();
+    // Once upgraded, it opens as it is.
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    check(&store, &model, &mut rng2, &keys, &evs, 100);
 }
 
 #[test]

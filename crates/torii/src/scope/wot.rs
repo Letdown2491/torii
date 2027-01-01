@@ -92,6 +92,12 @@ impl View {
     /// Allow, block or clear `target` for `member`. False, changing nothing,
     /// when the list is full.
     pub fn set_trust(&self, member: PublicKey, target: PublicKey, mode: TrustMode) -> bool {
+        let done = self.change_trust(member, target, mode);
+        self.forget_stats(Some(&member));
+        done
+    }
+
+    fn change_trust(&self, member: PublicKey, target: PublicKey, mode: TrustMode) -> bool {
         let mut all = self.trust.writing();
         let t = all.entry(member).or_default();
         let (add, other) = match mode {
@@ -325,6 +331,8 @@ impl View {
         }
         covers.insert(member, cover);
         wot.insert(member, set);
+        drop((wot, covers));
+        self.forget_stats(Some(&member));
         true
     }
 
@@ -370,6 +378,7 @@ impl View {
     /// Turn the WoT inbox filter on or off (a settings change).
     pub fn set_wot_inbox(&self, on: bool) {
         self.wot_inbox.store(on, Ordering::Relaxed);
+        self.forget_stats(None);
     }
 
     /// How many accounts are in `pk`'s web of trust (0 until it loads).

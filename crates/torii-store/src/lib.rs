@@ -12,9 +12,16 @@
 //! (kind 3): a list of 800 follows would add 800 scattered keys, and no query
 //! needs them. A tag query still finds follow lists by walking the kind index.
 //!
-//! Every read checks the full filter against the body before returning it, so
-//! the indexes only decide which events are looked at, never which match.
-//! Expired events (NIP-40) are never returned.
+//! Every read that returns events checks the full filter against the body,
+//! so there the indexes only decide which events are looked at, never which
+//! match. Counts and id lists (COUNT, negentropy) may instead settle an event
+//! from its index entries, when they show everything the filter asks about;
+//! see [`Store::count_within`]. Expired events (NIP-40) are never returned or
+//! counted: an expiry index lets a count tell without the body.
+//!
+//! An address index (pubkey, kind, d tag) finds the current version of an
+//! addressable event without reading the author's other addresses of that
+//! kind.
 //!
 //! The store keeps NIP-01 replacement (one current version of a replaceable or
 //! addressable event) but no other policy: deletion requests, ephemeral kinds
@@ -47,8 +54,9 @@ mod stats;
 
 pub use stats::{Histogram, Snapshot, WriteStats};
 
-/// The on-disk layout this code reads and writes.
-pub const SCHEMA: u32 = 1;
+/// The on-disk layout this code reads and writes. Schema 1 (0.39 to 0.41)
+/// lacked the expiry and address indexes; opening one adds them.
+pub const SCHEMA: u32 = 2;
 
 /// Kinds whose tags are not indexed.
 const UNINDEXED_TAGS: [u16; 1] = [3];
@@ -169,6 +177,101 @@ impl Part {
     }
 }
 
+/// Caps on one walk of the indexes: the index entries its cursors may pass
+/// (kept or not), and the event bodies it may read. A walk that reaches
+/// either stops and says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub entries: usize,
+    pub bodies: usize,
+}
+
+impl Limits {
+    pub const NONE: Limits = Limits {
+        entries: usize::MAX,
+        bodies: usize::MAX,
+    };
+
+    /// At most `n` bodies, and any number of entries.
+    pub const fn bodies(n: usize) -> Limits {
+        Limits {
+            entries: usize::MAX,
+            bodies: n,
+        }
+    }
+}
+
+/// What an index entry shows of an event, for a caller that may be able to
+/// decide on it without reading the body (see [`Store::count_within`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub id: EventId,
+    pub created_at: Timestamp,
+    /// None where the indexes walked don't hold it: the time index holds
+    /// neither, and the tag index no author.
+    pub kind: Option<u16>,
+    pub author: Option<PublicKey>,
+}
+
+/// Decides on an event from its index entry, or None to read the body.
+type Judge<'j> = dyn FnMut(&Entry) -> Option<bool> + 'j;
+
+/// What a walk found: an event's time and id, and its body unless the
+/// index alone settled it.
+struct Found<'t> {
+    at: u64,
+    id: [u8; ID],
+    body: Option<(Event, &'t [u8])>,
+}
+
+/// An index entry a walk reached, with what the indexes holding it show.
+#[derive(Clone, Copy)]
+struct Seen {
+    ts: [u8; TS],
+    id: [u8; ID],
+    kind: Option<u16>,
+    author: Option<[u8; 32]>,
+    /// Found under a tag that meets the filter's tag condition.
+    tags_met: bool,
+}
+
+impl Seen {
+    /// Whether the event matches `f` (created at `at`), if the indexes
+    /// show enough to say. Expiry is checked apart.
+    fn settles(&self, f: &Filter, at: u64) -> Option<bool> {
+        if let Some(kinds) = nonempty(&f.kinds)
+            && !kinds.contains(&Kind::from(self.kind?))
+        {
+            return Some(false);
+        }
+        if let Some(authors) = nonempty(&f.authors)
+            && !authors.contains(&PublicKey::from_byte_array(self.author?))
+        {
+            return Some(false);
+        }
+        if f.since.is_some_and(|t| at < t.as_secs()) || f.until.is_some_and(|t| at > t.as_secs()) {
+            return Some(false);
+        }
+        if !f.generic_tags.is_empty() && !self.tags_met {
+            return None;
+        }
+        Some(true)
+    }
+}
+
+/// The kind and author an index entry shows, where its index holds them.
+fn index_facts(ix: Ix, key: &[u8], val: &[u8]) -> (Option<u16>, Option<[u8; 32]>) {
+    let kind = |b: &[u8]| b.try_into().ok().map(u16::from_be_bytes);
+    let author = |b: &[u8]| b.try_into().ok();
+    match ix {
+        Ix::Kinds => (kind(&key[..2]), author(val)),
+        Ix::Authors => (kind(val), author(&key[..32])),
+        Ix::AuthorKinds => (kind(&key[32..34]), author(&key[..32])),
+        Ix::Tags => (kind(val), None),
+        Ix::Created | Ix::Expiry | Ix::Addr => (None, None),
+    }
+}
+
 /// Where a [`Store::kind_page`] starts.
 #[derive(Debug, Clone, Copy)]
 pub enum Cursor {
@@ -190,6 +293,20 @@ impl Reader<'_> {
     pub fn get(&self, id: &EventId) -> Result<Option<Event>> {
         self.inner.get_in(self.txn, id.as_bytes())
     }
+
+    /// [`Store::query_json`] on this reader's snapshot, so the filters of
+    /// one REQ share a read transaction.
+    pub fn query_json(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        self.inner
+            .query_json(self.txn, filter, parts, limit, budget, keep)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +321,10 @@ enum Ix {
     AuthorKinds,
     /// letter mark value inv_ts id -> kind
     Tags,
+    /// id -> expiration (u64), for events with a NIP-40 expiration tag.
+    Expiry,
+    /// pubkey kind sha256(d) inv_ts id -> (), for addressable events.
+    Addr,
 }
 
 /// One open LMDB environment and its tables. [`Store`] swaps it during
@@ -216,6 +337,8 @@ struct Inner {
     authors: Db,
     author_kinds: Db,
     tags: Db,
+    expiry: Db,
+    addr: Db,
 }
 
 /// Create a store's folder. On btrfs, also turn off copy-on-write for the
@@ -256,7 +379,7 @@ impl Inner {
         // NO_READ_AHEAD only changes how the OS pages the map in.
         let env = unsafe {
             let mut o = EnvOpenOptions::new().read_txn_without_tls();
-            o.map_size(map_size).max_dbs(8).max_readers(1024);
+            o.map_size(map_size).max_dbs(16).max_readers(1024);
             o.flags(EnvFlags::NO_READ_AHEAD);
             o.open(dir)?
         };
@@ -264,30 +387,45 @@ impl Inner {
         let tables = env
             .create_databases_and_commit(w, |o, w| -> Result<_> {
                 let meta: Database<Bytes, Bytes> = o.create_database(w, Some("meta"))?;
-                match meta.get(w, b"schema")? {
-                    None => meta.put(w, b"schema", &SCHEMA.to_be_bytes())?,
-                    Some(v) => {
-                        let v = v
-                            .try_into()
-                            .map(u32::from_be_bytes)
-                            .map_err(|_| Error::Meta("schema version"))?;
-                        if v != SCHEMA {
-                            return Err(Error::Schema(v));
-                        }
-                    }
+                let on_disk = match meta.get(w, b"schema")? {
+                    None => SCHEMA,
+                    Some(v) => v
+                        .try_into()
+                        .map(u32::from_be_bytes)
+                        .map_err(|_| Error::Meta("schema version"))?,
+                };
+                // Schema 1 is schema 2 without two indexes, added below.
+                // Anything else is a layout this build doesn't know.
+                if on_disk != SCHEMA && on_disk != 1 {
+                    return Err(Error::Schema(on_disk));
                 }
-                let t: [Database<Bytes, Bytes>; 6] = [
+                let t: [Database<Bytes, Bytes>; 8] = [
                     o.create_database(w, Some("events"))?,
                     o.create_database(w, Some("created"))?,
                     o.create_database(w, Some("kinds"))?,
                     o.create_database(w, Some("authors"))?,
                     o.create_database(w, Some("author_kinds"))?,
                     o.create_database(w, Some("tags"))?,
+                    o.create_database(w, Some("expiry"))?,
+                    o.create_database(w, Some("addr"))?,
                 ];
+                if on_disk == 1 {
+                    upgrade_from_1(w, &t[0], &t[6], &t[7])?;
+                }
+                meta.put(w, b"schema", &SCHEMA.to_be_bytes())?;
                 Ok(CommitOrAbort::<_, ()>::Commit(t))
             })?
             .unwrap_commit();
-        let [events, created, kinds, authors, author_kinds, tags] = tables;
+        let [
+            events,
+            created,
+            kinds,
+            authors,
+            author_kinds,
+            tags,
+            expiry,
+            addr,
+        ] = tables;
         Ok(Inner {
             events,
             created,
@@ -295,6 +433,8 @@ impl Inner {
             authors,
             author_kinds,
             tags,
+            expiry,
+            addr,
             env,
         })
     }
@@ -313,6 +453,8 @@ impl Inner {
             Ix::Authors => &self.authors,
             Ix::AuthorKinds => &self.author_kinds,
             Ix::Tags => &self.tags,
+            Ix::Expiry => &self.expiry,
+            Ix::Addr => &self.addr,
         }
     }
 
@@ -359,14 +501,8 @@ impl Inner {
         }
         let mut replaced = Vec::new();
         if ev.kind.is_replaceable() || ev.kind.is_addressable() {
-            let mut prefix = ev.pubkey.to_bytes().to_vec();
-            prefix.extend_from_slice(&ev.kind.as_u16().to_be_bytes());
-            let mut ids = Vec::new();
-            for item in self.author_kinds.prefix_iter(w, &prefix)? {
-                let (key, _) = item?;
-                ids.push(tail_id(key));
-            }
             let d = d_tag(ev);
+            let ids = self.versions(w, &ev.pubkey, ev.kind.as_u16(), d)?;
             for old_id in ids {
                 let Some(old) = self.get_in(w, &old_id)? else {
                     continue;
@@ -399,6 +535,33 @@ impl Inner {
             self.db(ix).put(w, &key, &val)?;
         }
         Ok(())
+    }
+
+    /// The ids stored at the address (`pubkey`, `kind`, `d`) of a
+    /// replaceable or addressable kind. `d` is ignored for a replaceable
+    /// kind. Through the address index for an addressable kind, so an
+    /// author's other addresses of that kind aren't read; the caller still
+    /// checks the d tag of each, as two d tags could share a hash.
+    fn versions(
+        &self,
+        txn: &RoTxn,
+        pubkey: &PublicKey,
+        kind: u16,
+        d: &str,
+    ) -> Result<Vec<[u8; ID]>> {
+        let (db, prefix) = if Kind::from(kind).is_addressable() {
+            (&self.addr, addr_prefix(pubkey, kind, d).to_vec())
+        } else {
+            (
+                &self.author_kinds,
+                cat(&[&pubkey.to_bytes(), &kind.to_be_bytes()]),
+            )
+        };
+        let mut ids = Vec::new();
+        for item in db.prefix_iter(txn, &prefix)? {
+            ids.push(tail_id(item?.0));
+        }
+        Ok(ids)
     }
 
     /// The deletions (kind 5) whose `letter` tag is `value`, as stored.
@@ -487,13 +650,7 @@ impl Inner {
                         continue;
                     }
                     let d = d.unwrap_or("");
-                    let mut prefix = p.to_bytes().to_vec();
-                    prefix.extend_from_slice(&k.to_be_bytes());
-                    let mut ids = Vec::new();
-                    for item in self.author_kinds.prefix_iter(w, &prefix)? {
-                        ids.push(tail_id(item?.0));
-                    }
-                    for id in ids {
+                    for id in self.versions(w, &p, k, d)? {
                         if let Some(old) = self.get_in(w, &id)?
                             && old.created_at <= del.created_at
                             && (kind.is_replaceable() || d_tag(&old) == d)
@@ -599,8 +756,11 @@ impl Inner {
         if limit == 0 {
             return Ok(out);
         }
-        self.scan(filter, &[], usize::MAX, |ev, _, r| {
-            if keep(&ev, r) {
+        let r = self.env.read_txn()?;
+        self.scan(&r, filter, &[], Limits::NONE, None, |found, rd| {
+            if let Some((ev, _)) = found.body
+                && keep(&ev, rd)
+            {
                 out.push(ev);
             }
             out.len() < limit
@@ -612,6 +772,7 @@ impl Inner {
     /// be sent on without serializing it again.
     fn query_json(
         &self,
+        r: &RoTxn,
         filter: &Filter,
         parts: &[Part],
         limit: usize,
@@ -622,54 +783,68 @@ impl Inner {
         if limit == 0 {
             return Ok((out, false));
         }
-        let cut = self.scan(filter, parts, budget, |ev, raw, r| {
-            if keep(&ev, r)
-                && let Ok(json) = std::str::from_utf8(raw)
-            {
-                out.push(json.to_owned());
-            }
-            out.len() < limit
-        })?;
+        let cut = self.scan(
+            r,
+            filter,
+            parts,
+            Limits::bodies(budget),
+            None,
+            |found, rd| {
+                if let Some((ev, raw)) = found.body
+                    && keep(&ev, rd)
+                    && let Ok(json) = std::str::from_utf8(raw)
+                {
+                    out.push(json.to_owned());
+                }
+                out.len() < limit
+            },
+        )?;
         Ok((out, cut))
     }
 
-    /// (created_at, id) of up to `limit` events matching `filter` that `keep`
-    /// accepts, reading at most `budget` bodies. True with them if either
-    /// ran out, so there may be more.
+    /// (created_at, id) of up to `limit` events matching `filter` that
+    /// `judge` accepts from the index, or `keep` from the body. True with
+    /// them if there may be more: past the limit, or out of `limits`.
     fn query_ids(
         &self,
         filter: &Filter,
         parts: &[Part],
         limit: usize,
-        budget: usize,
+        limits: Limits,
+        judge: &mut Judge,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<IdAt>, bool)> {
+        let r = self.env.read_txn()?;
         let mut out: Vec<IdAt> = Vec::new();
         let mut full = false;
-        let cut = self.scan(filter, parts, budget, |ev, _, r| {
-            if keep(&ev, r) {
+        let cut = self.scan(&r, filter, parts, limits, Some(judge), |found, rd| {
+            if found.body.is_none_or(|(ev, _)| keep(&ev, rd)) {
                 if out.len() == limit {
                     full = true;
                     return false;
                 }
-                out.push((ev.created_at.as_secs(), ev.id.to_bytes()));
+                out.push((found.at, found.id));
             }
             true
         })?;
         Ok((out, cut || full))
     }
 
-    /// How many events match `filter` and `keep`.
+    /// How many events match `filter` that `judge` accepts from the index,
+    /// or `keep` from the body. True with the count if it ran out of
+    /// `limits`, so it is a lower bound.
     fn count(
         &self,
         filter: &Filter,
         parts: &[Part],
-        budget: usize,
+        limits: Limits,
+        judge: &mut Judge,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(usize, bool)> {
+        let r = self.env.read_txn()?;
         let mut n = 0;
-        let cut = self.scan(filter, parts, budget, |ev, _, r| {
-            if keep(&ev, r) {
+        let cut = self.scan(&r, filter, parts, limits, Some(judge), |found, rd| {
+            if found.body.is_none_or(|(ev, _)| keep(&ev, rd)) {
                 n += 1;
             }
             true
@@ -677,33 +852,56 @@ impl Inner {
         Ok((n, cut))
     }
 
-    /// Calls `visit` with each matching, unexpired event and its stored JSON,
-    /// newest first, until it returns false or `budget` bodies have been
-    /// read. True if the budget ran out first, so there may be more. With
-    /// `parts`, only their indexes are walked (see [`Part`]).
-    fn scan(
-        &self,
+    /// Whether the event stored under `id` has expired (NIP-40), from the
+    /// expiry index. `any` is false when the index is empty.
+    fn expired_by_index(&self, r: &RoTxn, id: &[u8], any: bool, now: u64) -> Result<bool> {
+        if !any {
+            return Ok(false);
+        }
+        Ok(self
+            .expiry
+            .get(r, id)?
+            .and_then(|v| v.try_into().ok())
+            .is_some_and(|b: [u8; 8]| u64::from_be_bytes(b) < now))
+    }
+
+    /// Hands `visit` each matching, unexpired event, newest first, until it
+    /// returns false or the walk runs out of `limits`: true if it did, so
+    /// there may be more. With `parts`, only their indexes are walked (see
+    /// [`Part`]).
+    ///
+    /// Without `judge`, every match comes with its body. With it, a match
+    /// the index alone can settle skips the body: when the index entry
+    /// shows all the filter asks about (its kinds, authors and time, and a
+    /// tag the entry was found under), the expiry index says it hasn't
+    /// expired, and `judge` decides from the entry. It comes without a
+    /// body if `judge` accepts it, and is passed over if `judge` refuses
+    /// it; when `judge` can't say (None), the body is read as usual.
+    fn scan<'t>(
+        &'t self,
+        r: &'t RoTxn<'t>,
         f: &Filter,
         parts: &[Part],
-        mut budget: usize,
-        mut visit: impl FnMut(Event, &[u8], &Reader) -> bool,
+        limits: Limits,
+        judge: Option<&mut Judge>,
+        mut visit: impl FnMut(Found<'t>, &Reader<'t>) -> bool,
     ) -> Result<bool> {
-        let r = self.env.read_txn()?;
         let reader = Reader {
             inner: self,
-            txn: &r,
+            txn: r,
         };
         let now = Timestamp::now().as_secs();
         let matches = |ev: &Event| matches(f, ev) && !expired(ev, now);
+        let mut bodies = limits.bodies;
 
         if let Some(ids) = nonempty(&f.ids) {
             let mut evs = Vec::new();
             for id in ids {
-                if budget == 0 {
+                if bodies == 0 {
                     return Ok(true);
                 }
-                budget -= 1;
-                if let Some((ev, raw)) = self.get_raw_in(&r, id.as_bytes())?
+                bodies -= 1;
+                if let Some((ev, raw)) = self.get_raw_in(r, id.as_bytes())?
                     && matches(&ev)
                 {
                     evs.push((ev, raw));
@@ -711,7 +909,12 @@ impl Inner {
             }
             evs.sort_by(|(a, _), (b, _)| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
             for (ev, raw) in evs {
-                if !visit(ev, raw, &reader) {
+                let found = Found {
+                    at: ev.created_at.as_secs(),
+                    id: ev.id.to_bytes(),
+                    body: Some((ev, raw)),
+                };
+                if !visit(found, &reader) {
                     break;
                 }
             }
@@ -725,6 +928,16 @@ impl Inner {
         }
         let whole = [Part::new(f.clone())];
         let parts = if parts.is_empty() { &whole[..] } else { parts };
+        // A search needs the content: nothing is settled by the index.
+        let mut judge = judge.filter(|_| f.search.is_none());
+        let any_expiring = judge.is_some() && !self.expiry.is_empty(r)?;
+        // The filter's one tag condition, which an entry of the tag index
+        // can show it meets.
+        let tag_rule = match f.generic_tags.len() {
+            0 => None,
+            1 => f.generic_tags.iter().next(),
+            _ => None,
+        };
 
         // What each part's cursors can check from the index alone.
         struct Sieve<'p> {
@@ -749,9 +962,23 @@ impl Inner {
             })
             .collect();
 
+        struct Walker<'c> {
+            ix: Ix,
+            part: usize,
+            /// Every entry under this cursor's prefix has a tag meeting the
+            /// filter's tag condition: a raw value (a hashed one could be a
+            /// collision) of the filter's one tag letter, among its values.
+            tags_met: bool,
+            range: heed::RoRange<'c, Bytes, Bytes>,
+        }
         let mut cursors = Vec::new();
         for (n, part) in parts.iter().enumerate() {
             for (ix, prefix) in plan(&part.filter) {
+                let tags_met = matches!(ix, Ix::Tags)
+                    && prefix[1] == 0
+                    && tag_rule.is_some_and(|(letter, values)| {
+                        prefix[0] == letter.as_byte() && values.contains(&hex(&prefix[2..]))
+                    });
                 let mut lo = prefix.clone();
                 lo.extend_from_slice(&inv(until));
                 let mut hi = prefix;
@@ -759,28 +986,36 @@ impl Inner {
                 hi.extend_from_slice(&[0xff; ID]);
                 let range = self
                     .db(ix)
-                    .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
-                cursors.push((ix, n, range));
+                    .range(r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
+                cursors.push(Walker {
+                    ix,
+                    part: n,
+                    tags_met,
+                    range,
+                });
             }
         }
 
-        // Advance one cursor to its next entry that the index alone can't rule out.
-        let advance = |ix: Ix,
-                       sieve: &Sieve,
-                       cur: &mut heed::RoRange<'_, Bytes, Bytes>|
-         -> Result<Option<([u8; TS], [u8; ID])>> {
-            for item in cur {
+        // Index entries the cursors have passed, kept or not.
+        let touched = std::cell::Cell::new(0usize);
+        // Advance one cursor to its next entry that the index alone can't
+        // rule out.
+        let advance = |w: &mut Walker| -> Result<Option<Seen>> {
+            let sieve = &sieves[w.part];
+            for item in &mut w.range {
+                touched.set(touched.get() + 1);
                 let (key, val) = item?;
-                let ok = match ix {
+                let (kind, author) = index_facts(w.ix, key, val);
+                let ok = match w.ix {
                     Ix::Kinds => sieve
                         .authors
                         .as_ref()
-                        .is_none_or(|a| val.try_into().is_ok_and(|pk: [u8; 32]| a.contains(&pk))),
-                    Ix::Authors | Ix::Tags => sieve.kinds.as_ref().is_none_or(|k| {
-                        val.try_into()
-                            .is_ok_and(|b: [u8; 2]| k.contains(&u16::from_be_bytes(b)))
-                    }),
-                    Ix::Created | Ix::AuthorKinds => true,
+                        .is_none_or(|a| author.is_some_and(|pk| a.contains(&pk))),
+                    Ix::Authors | Ix::Tags => sieve
+                        .kinds
+                        .as_ref()
+                        .is_none_or(|k| kind.is_some_and(|k2| k.contains(&k2))),
+                    _ => true,
                 };
                 let id = tail_id(key);
                 if ok
@@ -788,35 +1023,92 @@ impl Inner {
                         .ids
                         .is_none_or(|ids| ids.contains(&EventId::from_byte_array(id)))
                 {
-                    return Ok(Some((tail_ts(key), id)));
+                    return Ok(Some(Seen {
+                        ts: tail_ts(key),
+                        id,
+                        kind,
+                        author,
+                        tags_met: w.tags_met,
+                    }));
                 }
             }
             Ok(None)
         };
 
+        let mut heads: Vec<Option<Seen>> = Vec::with_capacity(cursors.len());
         let mut heap = BinaryHeap::new();
-        for (i, (ix, n, cur)) in cursors.iter_mut().enumerate() {
-            if let Some((ts, id)) = advance(*ix, &sieves[*n], cur)? {
-                heap.push(Reverse((ts, id, i)));
+        for (i, w) in cursors.iter_mut().enumerate() {
+            let head = advance(w)?;
+            if let Some(s) = &head {
+                heap.push(Reverse((s.ts, s.id, i)));
             }
+            heads.push(head);
         }
-        let mut seen = HashSet::new();
-        while let Some(Reverse((_, id, i))) = heap.pop() {
-            let (ix, n, cur) = &mut cursors[i];
-            if let Some((ts, next)) = advance(*ix, &sieves[*n], cur)? {
-                heap.push(Reverse((ts, next, i)));
+        while let Some(Reverse((ts, id, i))) = heap.pop() {
+            // Every cursor holding this event comes up now, one after
+            // another (the heap orders by time, then id): take them all,
+            // and what each index shows of it.
+            let mut seen = heads[i].take().expect("a cursor in the heap has a head");
+            let mut next = vec![i];
+            while let Some(Reverse((t2, id2, j))) = heap.peek().copied()
+                && (t2, id2) == (ts, id)
+            {
+                heap.pop();
+                let other = heads[j].take().expect("a cursor in the heap has a head");
+                seen.kind = seen.kind.or(other.kind);
+                seen.author = seen.author.or(other.author);
+                seen.tags_met |= other.tags_met;
+                next.push(j);
             }
-            if !seen.insert(id) {
-                continue;
+            for j in next {
+                if let Some(s) = advance(&mut cursors[j])? {
+                    heap.push(Reverse((s.ts, s.id, j)));
+                    heads[j] = Some(s);
+                }
             }
-            if budget == 0 {
+            if touched.get() > limits.entries {
                 return Ok(true);
             }
-            budget -= 1;
-            let Some((ev, raw)) = self.get_raw_in(&r, &id)? else {
+            let at = u64::MAX - u64::from_be_bytes(ts);
+            if let Some(judge) = judge.as_deref_mut() {
+                let verdict = match seen.settles(f, at) {
+                    Some(true) if self.expired_by_index(r, &id, any_expiring, now)? => Some(false),
+                    Some(true) => judge(&Entry {
+                        id: EventId::from_byte_array(id),
+                        created_at: Timestamp::from(at),
+                        kind: seen.kind,
+                        author: seen.author.map(PublicKey::from_byte_array),
+                    }),
+                    other => other,
+                };
+                match verdict {
+                    Some(true) => {
+                        if !visit(Found { at, id, body: None }, &reader) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
+                }
+            }
+            if bodies == 0 {
+                return Ok(true);
+            }
+            bodies -= 1;
+            let Some((ev, raw)) = self.get_raw_in(r, &id)? else {
                 continue;
             };
-            if matches(&ev) && !visit(ev, raw, &reader) {
+            if matches(&ev)
+                && !visit(
+                    Found {
+                        at,
+                        id,
+                        body: Some((ev, raw)),
+                    },
+                    &reader,
+                )
+            {
                 break;
             }
         }
@@ -879,6 +1171,8 @@ impl Inner {
             &self.authors,
             &self.author_kinds,
             &self.tags,
+            &self.expiry,
+            &self.addr,
         ] {
             let st = db.stat(&r)?;
             let pages = st.branch_pages + st.leaf_pages + st.overflow_pages;
@@ -1245,43 +1539,65 @@ impl Store {
         budget: usize,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<String>, bool)> {
-        self.with(|i| i.query_json(filter, parts, limit, budget, keep))
+        self.with(|i| {
+            let r = i.env.read_txn()?;
+            i.query_json(&r, filter, parts, limit, budget, keep)
+        })
     }
 
-    /// (created_at, id) of up to `limit` events matching `filter` that `keep`
-    /// accepts, reading at most `budget` bodies. True with them if there may
-    /// be more.
+    /// Run `f` on one snapshot of the store: its reads all see the same
+    /// events, and share one read transaction.
+    pub fn reading<T>(&self, f: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
+        self.with(|i| {
+            let r = i.env.read_txn()?;
+            f(&Reader { inner: i, txn: &r })
+        })
+    }
+
+    /// (created_at, id) of up to `limit` events matching `filter` that
+    /// `judge` accepts from their index entries or, where it can't say,
+    /// `keep` accepts from their bodies (see [`Self::count_within`]). True
+    /// with them if there may be more: past `limit`, or out of `limits`.
     pub fn query_ids(
         &self,
         filter: &Filter,
         parts: &[Part],
         limit: usize,
-        budget: usize,
+        limits: Limits,
+        mut judge: impl FnMut(&Entry) -> Option<bool>,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<IdAt>, bool)> {
-        self.with(|i| i.query_ids(filter, parts, limit, budget, keep))
+        self.with(|i| i.query_ids(filter, parts, limit, limits, &mut judge, keep))
     }
 
-    /// How many events match `filter` and `keep`.
-    pub fn count(
-        &self,
-        filter: &Filter,
-        keep: impl FnMut(&Event, &Reader) -> bool,
-    ) -> Result<usize> {
-        self.with(|i| i.count(filter, &[], usize::MAX, keep))
+    /// How many unexpired events match `filter`, from the indexes alone
+    /// where they show enough (reading a body only for a tag condition they
+    /// can't settle, or a search).
+    pub fn count(&self, filter: &Filter) -> Result<usize> {
+        self.with(|i| i.count(filter, &[], Limits::NONE, &mut |_| Some(true), |_, _| true))
             .map(|(n, _)| n)
     }
 
-    /// [`Self::count`], reading at most `budget` event bodies. True with the
-    /// count if the budget ran out, so the count is a lower bound.
+    /// How many events match `filter` that `judge` accepts from their
+    /// index entries or, where it can't say, `keep` accepts from their
+    /// bodies. True with the count if it ran out of `limits`, so it is a
+    /// lower bound.
+    ///
+    /// An entry goes to `judge` only when the indexes show the filter
+    /// matches it (they hold the kind and author the filter names, and the
+    /// tag when it has one) and the expiry index shows it hasn't expired.
+    /// `judge` answers None when it needs the body. An event whose body no
+    /// longer decodes can be counted from its index entries, where a read
+    /// would pass it over.
     pub fn count_within(
         &self,
         filter: &Filter,
         parts: &[Part],
-        budget: usize,
+        limits: Limits,
+        mut judge: impl FnMut(&Entry) -> Option<bool>,
         keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(usize, bool)> {
-        self.with(|i| i.count(filter, parts, budget, keep))
+        self.with(|i| i.count(filter, parts, limits, &mut judge, keep))
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -1704,6 +2020,47 @@ fn holds_events(copy: &Inner, had: u64) -> bool {
     had == 0 || copy.event_count().is_ok_and(|n| n > 0)
 }
 
+/// Fill the indexes schema 2 added, in the transaction that opens the
+/// store: it commits with the new schema number, or not at all, so a
+/// crash midway leaves a schema 1 store to upgrade again.
+fn upgrade_from_1(
+    w: &mut RwTxn,
+    events: &Database<Bytes, Bytes>,
+    expiry: &Database<Bytes, Bytes>,
+    addr: &Database<Bytes, Bytes>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut add = Vec::new();
+    let mut n = 0u64;
+    for item in events.iter(w)? {
+        let (id, raw) = item?;
+        n += 1;
+        let Ok(ev) = Event::from_json(raw) else {
+            corrupt(id);
+            continue;
+        };
+        add.extend(
+            entries(&ev)
+                .into_iter()
+                .filter(|(ix, ..)| matches!(ix, Ix::Expiry | Ix::Addr)),
+        );
+    }
+    for (ix, key, val) in &add {
+        let db = if matches!(ix, Ix::Expiry) {
+            expiry
+        } else {
+            addr
+        };
+        db.put(w, key, val)?;
+    }
+    eprintln!(
+        "store: upgraded to schema {SCHEMA} in {:.1?}: {n} events read, {} index entries added",
+        started.elapsed(),
+        add.len()
+    );
+    Ok(())
+}
+
 /// Which index prefixes to walk for a filter (ids are handled before this).
 fn plan(f: &Filter) -> Vec<(Ix, Vec<u8>)> {
     // A tag with no values matches nothing.
@@ -1762,6 +2119,13 @@ fn entries(ev: &Event) -> Vec<(Ix, Vec<u8>, Vec<u8>)> {
         (Ix::Authors, cat(&[&pk, &ts, id]), k.to_vec()),
         (Ix::AuthorKinds, cat(&[&pk, &k, &ts, id]), Vec::new()),
     ];
+    if let Some(exp) = expiration(ev) {
+        out.push((Ix::Expiry, id.to_vec(), exp.to_be_bytes().to_vec()));
+    }
+    if ev.kind.is_addressable() {
+        let a = addr_prefix(&ev.pubkey, ev.kind.as_u16(), d_tag(ev));
+        out.push((Ix::Addr, cat(&[&a, &ts, id]), Vec::new()));
+    }
     if !UNINDEXED_TAGS.contains(&ev.kind.as_u16()) {
         let mut seen = HashSet::new();
         for t in ev.tags.iter() {
@@ -1774,6 +2138,15 @@ fn entries(ev: &Event) -> Vec<(Ix, Vec<u8>, Vec<u8>)> {
         }
     }
     out
+}
+
+/// pubkey, kind, SHA-256 of the d tag: an addressable event's address.
+fn addr_prefix(pubkey: &PublicKey, kind: u16, d: &str) -> [u8; 66] {
+    let mut key = [0u8; 66];
+    key[..32].copy_from_slice(&pubkey.to_bytes());
+    key[32..34].copy_from_slice(&kind.to_be_bytes());
+    key[34..].copy_from_slice(&Sha256::digest(d.as_bytes()));
+    key
 }
 
 /// letter, mark, 32 bytes: a lowercase 64-hex value (an id or a key) is
@@ -1864,9 +2237,12 @@ pub fn matches(f: &Filter, ev: &Event) -> bool {
 
 /// NIP-40: past its `expiration` tag.
 pub fn expired(ev: &Event, now: u64) -> bool {
-    tag_value(ev, "expiration")
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|exp| exp < now)
+    expiration(ev).is_some_and(|exp| exp < now)
+}
+
+/// The time in an event's first `expiration` tag, if it has one that reads.
+fn expiration(ev: &Event) -> Option<u64> {
+    tag_value(ev, "expiration").and_then(|v| v.parse::<u64>().ok())
 }
 
 /// Bytes free to an unprivileged process on the filesystem holding `dir`.
@@ -1988,11 +2364,30 @@ mod budget_tests {
             got.is_empty() && cut,
             "a scan past its budget didn't say so"
         );
-        let (n, cut) = store.count_within(&f, &[], 4, |_, _| true).unwrap();
+        let read = |_: &Entry| None;
+        let (n, cut) = store
+            .count_within(&f, &[], Limits::bodies(4), read, |_, _| true)
+            .unwrap();
         assert_eq!((n, cut), (4, true), "a count past its budget");
         // Within budget, nothing is cut.
-        let (n, cut) = store.count_within(&f, &[], 10, |_, _| true).unwrap();
+        let (n, cut) = store
+            .count_within(&f, &[], Limits::bodies(10), read, |_, _| true)
+            .unwrap();
         assert_eq!((n, cut), (10, false));
+        // Settled from the index, a count reads no body...
+        let (n, cut) = store
+            .count_within(&f, &[], Limits::bodies(0), |_| Some(true), |_, _| false)
+            .unwrap();
+        assert_eq!((n, cut), (10, false), "an index-only count read bodies");
+        // ...but passes no more entries than it may.
+        let few = Limits {
+            entries: 4,
+            bodies: usize::MAX,
+        };
+        let (n, cut) = store
+            .count_within(&f, &[], few, |_| Some(true), |_, _| true)
+            .unwrap();
+        assert!(cut && n <= 4, "a count past its entry cap: {n}, {cut}");
         let (got, cut) = store.query_json(&f, &[], 3, 3, |_, _| true).unwrap();
         assert_eq!(
             (got.len(), cut),
@@ -2017,7 +2412,7 @@ mod budget_tests {
         let (_d, store, evs) = notes(5);
         let f = Filter::new().kind(Kind::TextNote);
         let (all, more) = store
-            .query_ids(&f, &[], 5, usize::MAX, |_, _| true)
+            .query_ids(&f, &[], 5, Limits::NONE, |_| None, |_, _| true)
             .unwrap();
         assert!(!more, "exactly the limit isn't more");
         let mut want: Vec<(u64, [u8; ID])> = evs
@@ -2027,7 +2422,7 @@ mod budget_tests {
         want.reverse();
         assert_eq!(all, want);
         let (some, more) = store
-            .query_ids(&f, &[], 4, usize::MAX, |_, _| true)
+            .query_ids(&f, &[], 4, Limits::NONE, |_| Some(true), |_, _| true)
             .unwrap();
         assert_eq!(some.len(), 4);
         assert!(more, "one past the limit wasn't reported");

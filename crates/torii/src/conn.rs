@@ -605,14 +605,13 @@ fn req(
     // NIP-67: "finish" when every filter came back short of its page, so
     // nothing that matched was left out.
     let mut finished = true;
-    for f in &filters {
-        match view.read(&ms, f) {
-            Ok((evs, cut)) => {
-                finished &= !cut && (matches_nothing(f) || evs.len() < view.page_limit(f));
-                out.extend(evs.iter().map(|ev| event_frame(&sub, ev)));
-            }
-            Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")]).to_string()],
-        }
+    let pages = match view.read_all(&ms, filters.iter().map(|f| f.as_ref())) {
+        Ok(p) => p,
+        Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")]).to_string()],
+    };
+    for (f, (evs, cut)) in filters.iter().zip(pages) {
+        finished &= !cut && (matches_nothing(f) || evs.len() < view.page_limit(f));
+        out.extend(evs.iter().map(|ev| event_frame(&sub, ev)));
     }
     out.push(if finished {
         json!(["EOSE", sub, ["finish"]]).to_string()
@@ -995,7 +994,7 @@ fn neg_open(
         .map_err(|e| format!("error: {e}"))?
         .ok_or_else(|| {
             format!(
-                "blocked: more than {} events to sync at once; sync in parts, by time range for instance",
+                "blocked: too many events to sync at once (at most {}); sync in parts, by time range for instance",
                 crate::scope::NEG_MAX
             )
         })?;

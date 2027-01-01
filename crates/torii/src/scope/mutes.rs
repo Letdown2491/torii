@@ -41,9 +41,10 @@ impl View {
             .is_some_and(|m| m.public.contains(author) || m.private.contains(author))
     }
 
-    /// Whether a mute hides `ev` from `member`. Their own events never are.
-    pub(super) fn hidden_by_mute(&self, member: &PublicKey, ev: &Event) -> bool {
-        ev.pubkey != *member && !mute_exempt(ev.kind.as_u16()) && self.muted(member, &ev.pubkey)
+    /// Whether a mute hides `author`'s events of kind `k` from `member`.
+    /// Their own events never are.
+    pub(super) fn mute_hides(&self, member: &PublicKey, author: &PublicKey, k: u16) -> bool {
+        author != member && !mute_exempt(k) && self.muted(member, author)
     }
 
     /// Load members' mute lists from the store (at startup, and when the
