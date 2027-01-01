@@ -270,7 +270,8 @@ pub async fn delete(
     json_ok(json!({"deleted": deleted, "published": ok.len(), "failed": failed.len()}))
 }
 
-/// The member's own content lists, raw, for the page to decrypt.
+/// The member's own content lists and mute list, raw, for the page to
+/// decrypt.
 pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     let (_, m) = match d.member(&headers) {
         Ok(x) => x,
@@ -278,7 +279,7 @@ pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     };
     let view = d.app.view.clone();
     let lists =
-        match tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::CONTENT_LISTS)) {
+        match tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::PRIVATE_LISTS)) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("dashboard: cannot read lists: {e}");
@@ -296,6 +297,9 @@ pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
 struct PrivateBody {
     #[serde(default)]
     tags: Vec<Vec<String>>,
+    /// Keys from the private part of the member's mute list.
+    #[serde(default)]
+    mutes: Vec<String>,
 }
 
 /// The e and a tags the page decrypted from the member's private lists. They
@@ -323,12 +327,18 @@ pub async fn private_lists(
         .filter_map(|t| crate::hydrate::pointer_from_tag(t))
         .take(MAX_PRIVATE_FETCH)
         .collect();
-    if let Err(e) = d.app.personal.set_private_refs(&m.pubkey(), b.tags) {
+    let mutes: Vec<PublicKey> = b
+        .mutes
+        .iter()
+        .filter_map(|h| PublicKey::from_hex(h).ok())
+        .collect();
+    if let Err(e) = d.app.personal.set_private_refs(&m.pubkey(), b.tags, &mutes) {
         return text_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("couldn't save: {e}"),
         );
     }
+    d.app.view.set_private_mutes(m.pubkey(), mutes);
     // Fetch what they point at, in the background; a newer sync replaces
     // one still running, so syncs can't pile up.
     let job = tokio::spawn(crate::hydrate::hydrate_all(d.app.clone(), ptrs));

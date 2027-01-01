@@ -515,6 +515,7 @@ async fn run() -> anyhow::Result<()> {
         cfg.ingest.wot_inbox != Some(false),
     );
     view.load_follows();
+    view.load_mutes();
     let view = Arc::new(view);
     let discovery = cfg.discovery_relays();
     let personal = Arc::new(personal::Personal::load(&cfg.data_dir));
@@ -524,6 +525,9 @@ async fn run() -> anyhow::Result<()> {
         && !view.load_trust(&b)
     {
         personal::set_aside(&personal.trust_path(), "not the expected JSON");
+    }
+    for (member, keys) in personal.all_private_mutes() {
+        view.set_private_mutes(member, keys);
     }
     if let Ok(b) = std::fs::read(personal.threads_path())
         && !view.load_threads(&b)
