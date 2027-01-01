@@ -114,6 +114,7 @@ torii isn't a general public relay, and on purpose it behaves differently from o
 - **Your client must support NIP-42.** Every read needs a member's sign-in, so a client that can't authenticate sees an empty relay. Most current clients sign in automatically.
 - **A global or explore feed will be empty**, and the profile of a stranger you don't follow won't load. torii mirrors your follow graph and your notifications, not the whole network. A note torii already holds can still be fetched by its id.
 - **Notifications are filtered to your web of trust.** A mention, reaction or zap from an account outside it is held back; review it on the WoT tab, or switch the filter off in Settings. A direct reply to one of your notes always comes through, and an account you've blocked stays blocked.
+- **Your mute list is honoured.** Anyone on your NIP-51 mute list is hidden from everything torii serves you, whether or not the filter is on. Private mutes count too: the dashboard decrypts them with your signer when you sign in.
 - **Reaction and zap counts reflect your circle**, since torii gathers your follows' reactions and zaps, not everyone's.
 
 ## Supported NIPs

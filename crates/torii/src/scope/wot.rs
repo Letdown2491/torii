@@ -416,7 +416,9 @@ impl View {
         self.access.set(keys.iter().copied());
         let keep: HashSet<PublicKey> = keys.into_iter().collect();
         self.follows.writing().retain(|pk, _| keep.contains(pk));
+        self.keep_mutes_of(&keep);
         self.load_follows();
+        self.load_mutes();
     }
 
     pub fn load_follows(&self) {

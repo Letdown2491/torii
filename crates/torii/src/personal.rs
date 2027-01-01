@@ -39,6 +39,9 @@ pub struct BlastRelay {
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct PrivateRefs {
     tags: Vec<Vec<String>>,
+    /// Keys from the private part of the member's mute list (hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mutes: Vec<String>,
 }
 
 pub struct Personal {
@@ -120,6 +123,7 @@ impl Personal {
         &self,
         member: &PublicKey,
         tags: Vec<Vec<String>>,
+        mutes: &[PublicKey],
     ) -> std::io::Result<()> {
         let mut seen = HashSet::new();
         let kept: Vec<Vec<String>> = tags
@@ -130,7 +134,13 @@ impl Personal {
             .collect();
         let snapshot = {
             let mut p = self.private.locked();
-            p.insert(member.to_hex(), PrivateRefs { tags: kept });
+            p.insert(
+                member.to_hex(),
+                PrivateRefs {
+                    tags: kept,
+                    mutes: mutes.iter().map(|k| k.to_hex()).collect(),
+                },
+            );
             serde_json::to_vec(&*p)?
         };
         save_atomic(&self.dir.join(PRIVATE), &snapshot)
@@ -195,6 +205,23 @@ impl Personal {
 
     pub fn threads_path(&self) -> PathBuf {
         self.dir.join(THREADS)
+    }
+
+    /// Every member's private mutes, to load at startup.
+    pub fn all_private_mutes(&self) -> Vec<(PublicKey, Vec<PublicKey>)> {
+        self.private
+            .locked()
+            .iter()
+            .filter_map(|(m, r)| {
+                let m = PublicKey::from_hex(m).ok()?;
+                let keys = r
+                    .mutes
+                    .iter()
+                    .filter_map(|h| PublicKey::from_hex(h).ok())
+                    .collect();
+                Some((m, keys))
+            })
+            .collect()
     }
 
     /// Every member's private-list references, to fetch at startup.

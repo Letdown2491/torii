@@ -280,8 +280,8 @@ async function loadProfile(){
   if(p.picture){ const img=$('avimg'); img.onload=()=>{img.hidden=false;$('avfb').hidden=true;}; img.onerror=()=>{img.hidden=true;$('avfb').hidden=false;}; img.src='/api/avatar'; }
 }
 // syncPrivateLists decrypts the member's private (NIP-51 encrypted) list entries
-// with their signer and submits the referenced e/a tags to torii, which is keyless
-// and can't read them itself. torii then hydrates those items and protects them
+// with their signer and submits the referenced e/a tags, and the keys in their
+// private mute list, to torii, which is keyless and can't read them itself. torii then hydrates those items and protects them
 // from retention. Replace-on-sync: torii overwrites the member's set each time, so
 // removing a private bookmark drops it on the next login.
 async function syncPrivateLists(){
@@ -296,7 +296,7 @@ async function syncPrivateLists(){
     if(!api||!api.decrypt) return null;
     try{ return await api.decrypt(myPub, ct); }catch(e){ return null; }
   };
-  const tags=[], seen=new Set(); let hadContent=0, failed=0;
+  const tags=[], seen=new Set(), mutes=[], muteSeen=new Set(); let hadContent=0, failed=0;
   for(const ev of lists){
     if(!ev||!ev.content) continue;
     hadContent++;
@@ -304,6 +304,14 @@ async function syncPrivateLists(){
     if(!plain){ failed++; continue; }
     let arr; try{ arr=JSON.parse(plain); }catch(e){ continue; }
     if(!Array.isArray(arr)) continue;
+    // The mute list's private keys hide accounts; its e tags are muted
+    // threads, not notes to keep.
+    if(ev.kind===10000){
+      for(const t of arr){
+        if(Array.isArray(t)&&t[0]==='p'&&/^[0-9a-f]{64}$/.test(t[1]||'')&&!muteSeen.has(t[1])){ muteSeen.add(t[1]); mutes.push(t[1]); }
+      }
+      continue;
+    }
     for(const t of arr){
       if(!Array.isArray(t)||t.length<2||(t[0]!=='e'&&t[0]!=='a')) continue;
       const k=t[0]+'|'+t[1]; if(seen.has(k)) continue; seen.add(k);
@@ -314,7 +322,7 @@ async function syncPrivateLists(){
   // silently drop the failed lists' refs from protection. Better to keep the prior
   // set intact and retry next login (when the signer can decrypt everything).
   if(failed>0){ console.warn('torii: '+failed+' private list(s) could not be decrypted; skipping private-list sync'); return; }
-  try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags})}); }catch(e){}
+  try{ await fetch('/api/privatelists',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({tags,mutes})}); }catch(e){}
 }
 // Show/hide the WoT surfaces (WoT tab + the Notifications filter toggle) to match
 // whether the filter is on, so enabling it in Settings reveals them without a reload.

@@ -60,6 +60,13 @@ pub fn is_notify(k: u16) -> bool {
 /// is fetched and kept as long as the list names it.
 pub const CONTENT_LISTS: [u16; 7] = [10001, 10003, 30001, 30003, 30004, 30005, 30006];
 
+/// NIP-51's mute list.
+pub const MUTE_LIST: u16 = 10000;
+
+/// The lists whose private part the dashboard decrypts for torii: the
+/// content lists, and the mute list.
+pub const PRIVATE_LISTS: [u16; 8] = [10001, 10003, 30001, 30003, 30004, 30005, 30006, MUTE_LIST];
+
 /// What torii ingests when `[ingest] kinds` is empty.
 pub const DEFAULT_INGEST: [u16; 19] = [
     0, 3, 10002, // profiles, follow lists, relay lists

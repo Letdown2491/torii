@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nostr::prelude::*;
 
 mod archive;
+mod mutes;
 mod threads;
 mod wot;
 
@@ -199,6 +200,8 @@ pub struct View {
     wot_cover: std::sync::Mutex<HashMap<PublicKey, WotCover>>,
     /// Each member's own allow and block lists, refining the filter.
     trust: RwLock<HashMap<PublicKey, Trust>>,
+    /// Each member's mute list (see mutes.rs).
+    mutes: RwLock<HashMap<PublicKey, mutes::Mutes>>,
     /// Per member, replies and comments torii fetched for conversations the
     /// member is in: readable by that member though not entitled. Replaced,
     /// never changed in place, so a read takes one snapshot.
@@ -288,6 +291,7 @@ impl View {
             wot: RwLock::default(),
             wot_cover: std::sync::Mutex::default(),
             trust: RwLock::default(),
+            mutes: RwLock::default(),
             threads: RwLock::default(),
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
             nearly_full: AtomicBool::new(false),
@@ -316,9 +320,14 @@ impl View {
     }
 
     /// Entitled and not an inbox event the web-of-trust filter hides, or
-    /// fetched as context of a conversation the member is in. Every read
+    /// fetched as context of a conversation the member is in; never from an
+    /// account the member muted. Every read
     /// path uses this, so REQ, live, COUNT and negentropy agree.
     fn visible(&self, m: &Member, ev: &Event, lookup: impl Fn(&EventId) -> Option<Event>) -> bool {
+        // A mute is the member's own decision, filter on or off.
+        if self.hidden_by_mute(&m.pubkey(), ev) {
+            return false;
+        }
         if self.entitled(m, ev) {
             return !self.suppressed(m, ev, lookup);
         }
@@ -761,6 +770,7 @@ impl View {
         match s {
             torii_store::Saved::Stored { .. } => {
                 self.note_follows(ev);
+                self.note_mutes(ev);
                 Saved::New
             }
             torii_store::Saved::Duplicate => Saved::Duplicate("duplicate: already have this event"),
