@@ -1,6 +1,6 @@
 # Running a public torii instance
 
-torii is private first: by default it listens on localhost only, and you reach it over Tailscale or a Tor onion address. A public instance is supported, as long as a TLS reverse proxy sits in front and the dashboard stays off the open internet. Exposing torii's port directly, with no proxy, is not supported. [SECURITY.md](../SECURITY.md) describes the security model.
+torii is private first: by default it listens on localhost only, and you reach it over Tailscale or a Tor onion address. A public instance is supported, as long as a TLS reverse proxy sits in front. Exposing torii's port directly, with no proxy, is not supported. [SECURITY.md](../SECURITY.md) describes the security model.
 
 ## What changes when you go public
 
@@ -16,7 +16,9 @@ The Docker setup ships Caddy, preconfigured, under the `public` profile, so step
 2. Start the proxy once: `docker compose --profile public up -d`.
 3. On the dashboard's Overview, turn on **Public mode** and type the domain. torii sets `service_url`, trusts the proxy's forwarded addresses, and checks each step, saying which is missing.
 
-Caddy asks torii which domain to serve (`/tls-ask`) and gets a certificate for that name only, so changing the domain later needs no restart. torii's own port stays on localhost. Keep the connection cap (step 5) and the dashboard advice (step 6) in mind; the rest of this guide is for running without Docker.
+Caddy asks torii which domain to serve (`/tls-ask`) and gets a certificate for that name only, so changing the domain later needs no restart. torii's own port stays on localhost. Keep the connection cap (step 5) in mind; the rest of this guide is for running without Docker.
+
+The bundled proxy serves the dashboard at the same domain, on purpose, so members can manage public mode and their relay lists from anywhere. The dashboard's API still needs a member's NIP-98 sign-in, failed sign-ins are rate limited per address, and Caddy caps request bodies. If you'd rather keep the dashboard off the internet, skip the bundled proxy and follow the steps below with your own, giving the dashboard a private address (step 6).
 
 ## Steps
 
@@ -58,9 +60,9 @@ max_conns_per_ip = 32
 
 A flood of connections that never sign in is the main abuse left. The cap is on by default at 32 connections per address (if this is unset or 0); a negative value turns it off. Localhost and your trusted proxies are exempt, so local and Tor setups are never limited.
 
-### 6. Keep the dashboard private
+### 6. Decide where the dashboard lives
 
-The safest choice is not to expose the dashboard at all:
+By default the dashboard shares the relay's address, so your proxy serves it publicly, behind a member's NIP-98 sign-in. That's what the bundled Docker proxy does. The safest choice is not to expose it at all:
 
 ```toml
 [dashboard]
@@ -84,11 +86,11 @@ LimitNOFILE=65536
 
 ### 9. Ban repeat offenders
 
-torii logs each refused dashboard sign-in, as `dashboard: sign-in refused from <address>`, and each address that reaches the per-address cap, as `conn: <address> is holding 32 connections that haven't signed in; closing the oldest`. Point fail2ban, or something like it, at those lines to block repeat offenders at the firewall.
+torii logs each refused dashboard sign-in, as `dashboard: sign-in refused from <address>`, and each address that reaches the per-address cap, as `conn: <address> is holding 32 connections that haven't signed in; closing the oldest`. Point fail2ban, or something like it, at those lines to block repeat offenders at the firewall. Each log line starts with a timestamp and a level, or is a JSON object with `TORII_LOG_FORMAT=json`, so match the message rather than anchoring on the start of the line.
 
 ### 10. Monitor it
 
-`/healthz` on the relay's port answers `{"status":"ok"}`, for container and uptime checks. Watch connection counts and error rates, so a flood or a stuck relay shows up.
+`/healthz` on the relay's port answers `{"status":"ok"}`, for container and uptime checks. For more, set `[metrics] listen_addr` to a private address and scrape `/metrics` with Prometheus: connections, subscriptions, refused EVENTs, query times and the store. Watch connection counts and error rates, so a flood or a stuck relay shows up.
 
 ## A minimal public `config.toml`
 
@@ -107,5 +109,5 @@ listen_addr = "127.0.0.1:3335"
 - `curl -s https://relay.example.com/healthz` answers `{"status":"ok"}`.
 - torii's startup log has no `service_url` warning.
 - The relay information document loads: `curl -s -H 'Accept: application/nostr+json' https://relay.example.com/ | jq`.
-- Signing in to the dashboard over its private address works, and you stay signed in.
+- Signing in to the dashboard works at the address you chose for it in step 6, and you stay signed in.
 - From another machine, ports 3334 and the dashboard's port can't be reached; only 443 can.

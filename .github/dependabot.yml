@@ -1,17 +1,35 @@
-# Keeps the pinned actions and base images current. Each update is a pull
-# request that CI checks like any other.
+# Keeps the pinned actions, base images and dependencies current. Each
+# update is a pull request that CI checks like any other.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  # The Dockerfiles: torii's image and the Tor sidecar's.
   - package-ecosystem: docker
+    directories:
+      - /
+      - /tor
+    schedule:
+      interval: weekly
+  # docker-compose.yml's pinned images (the bundled Caddy proxy).
+  - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
+  # torii, and the two crates CI runs beside it: the black-box suite and the
+  # benchmark's client.
   - package-ecosystem: cargo
-    directory: /
+    directories:
+      - /
+      - /tests/blackbox
+      - /bench/relaybench
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+  # The dashboard's type check and browser test (TypeScript, Playwright).
+  - package-ecosystem: npm
+    directory: /tests/blackbox/js
+    schedule:
+      interval: weekly

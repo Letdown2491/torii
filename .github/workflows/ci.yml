@@ -20,6 +20,17 @@ jobs:
       - name: Set up Rust
         run: rustup show active-toolchain || rustup toolchain install
 
+      # Dependabot bumps the Dockerfile's Rust image on its own, so check it
+      # still builds with the toolchain CI and releases use.
+      - name: Dockerfile matches rust-toolchain.toml
+        run: |
+          want=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          have=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' Dockerfile)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "Dockerfile uses Rust '$have', rust-toolchain.toml '$want': make them agree." >&2
+            exit 1
+          fi
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -43,12 +54,15 @@ jobs:
           cargo install --locked --features cli cargo-about --version 0.9.3
           scripts/notices.sh --check
 
-      # RustSec advisories, licences, duplicate crates and crate sources
-      # (deny.toml).
+      # RustSec advisories, licences, yanked and duplicate crates and crate
+      # sources (deny.toml), for torii and for the two crates CI also runs:
+      # the black-box suite and the benchmark's client.
       - name: Dependencies
         run: |
           cargo install --locked cargo-deny --version 0.22.3
           cargo deny --locked check
+          cargo deny --manifest-path tests/blackbox/Cargo.toml --locked check
+          cargo deny --manifest-path bench/relaybench/Cargo.toml --locked check
 
       # Debug as well as release, so overflow checks and debug assertions run.
       - name: Unit and store tests
@@ -73,10 +87,6 @@ jobs:
         with:
           node-version: 24
 
-      # The black-box suite (tests/blackbox) drives the built binary over
-      # websockets and HTTP only. Fake upstream relays run on 127.0.0.2, which
-      # torii only dials with TORII_TEST_ALLOW_LOOPBACK_RELAYS=1 (the harness
-      # sets it).
       # The dashboard's JavaScript, type-checked without a build step, and
       # the Chromium its browser test drives. TypeScript and Playwright are
       # pinned in tests/blackbox/js/package-lock.json; neither ships.
@@ -87,6 +97,10 @@ jobs:
           npm run typecheck
           npx playwright-core install --with-deps chromium
 
+      # The black-box suite (tests/blackbox) drives the built binary over
+      # websockets and HTTP only. Fake upstream relays run on 127.0.0.2, which
+      # torii only dials with TORII_TEST_ALLOW_LOOPBACK_RELAYS=1 (the harness
+      # sets it).
       - name: Black-box suite
         working-directory: tests/blackbox
         env:
@@ -145,10 +159,24 @@ jobs:
       - name: Build the image
         run: docker build -t torii:ci .
 
+      # The rest of what docker-compose.yml runs: the Tor sidecar's image,
+      # the compose file itself, and the bundled proxy's Caddyfile.
+      - name: Build the Tor sidecar
+        run: docker build -t torii-tor:ci tor
+
+      - name: Compose file and Caddyfile are valid
+        run: |
+          touch .env
+          cp config.docker.toml.example config.docker.toml
+          docker compose --profile public config --quiet
+          caddy=$(sed -n 's/^ *image: \(caddy:.*\)/\1/p' docker-compose.yml)
+          docker run --rm -v "$PWD/deploy/Caddyfile.docker:/etc/caddy/Caddyfile:ro" "$caddy" \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
       - name: The image starts and passes its health check
         run: |
           docker run -d --name torii-ci torii:ci
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if docker exec torii-ci torii -config /etc/torii/config.toml -health; then
               docker rm -f torii-ci; exit 0
             fi

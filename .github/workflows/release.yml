@@ -24,6 +24,14 @@ jobs:
       - name: Version and changelog
         run: .github/scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
 
+      # Releases come from main: a tag on a branch whose CI passed isn't enough.
+      - name: The commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "$GITHUB_SHA isn't on main: merge it first, then tag main." >&2
+            exit 1
+          fi
+
       - name: CI passed on this commit
         env:
           GH_TOKEN: ${{ github.token }}

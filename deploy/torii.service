@@ -20,7 +20,9 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 StateDirectory=torii
-# point data_dir at /var/lib/torii in your config. /etc/torii is writable so
+# point data_dir at /var/lib/torii in your config. Moving data_dir elsewhere
+# (the dashboard copies the store live) needs that path added here too, or
+# the move fails. /etc/torii is writable so
 # the dashboard and NIP-86 can save settings and members; it must be owned by
 # the torii user (chown -R torii:torii /etc/torii).
 ReadWritePaths=/var/lib/torii /etc/torii

@@ -25,7 +25,7 @@ The black-box suite in `tests/blackbox` starts the built binary and talks to it 
 
 `rust-toolchain.toml` pins the Rust version CI uses, and rustup picks it up on its own. The oldest Rust torii builds with is the `rust-version` in `Cargo.toml`, which CI checks too.
 
-When a change adds, removes or updates a dependency, regenerate `THIRD-PARTY-NOTICES` with `scripts/notices.sh` (it needs `cargo install --locked --features cli cargo-about`). CI fails when the file is out of date.
+When a change adds, removes or updates a dependency, regenerate `THIRD-PARTY-NOTICES` with `scripts/notices.sh` (it needs `cargo install --locked --features cli cargo-about --version 0.9.3`, the version CI uses). CI fails when the file is out of date.
 
 The dashboard's JavaScript is served as written, with no build step, and CI type-checks it with TypeScript. Its browser test drives the page in Chromium through Playwright, and is skipped, saying so, when Playwright isn't installed. Both are pinned in `tests/blackbox/js`:
 

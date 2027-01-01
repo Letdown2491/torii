@@ -17,12 +17,12 @@ It also records startup time, disk use and peak memory. Memory is what the conta
 ```sh
 cargo build --release -p torii
 bench/run.sh                           # torii alone
-bench/run.sh torii strfry rnostr nrs   # and the others
+bench/run.sh torii strfry rnostr       # and the others
 ```
 
 It needs podman or docker, and cargo to build `relaybench` (or set `RELAYBENCH` to a built one). Each relay runs in a container on a fresh volume, pinned to `RELAY_CPUS` (0-3), with `relaybench` on `CLIENT_CPUS` (4-7). Results go to `bench/results/run-<time>/<relay>.jsonl`. A relay that won't start is recorded as such, and the run goes on.
 
-`bench/check.py <torii.jsonl>` compares a run with `baseline.json` and fails on a large regression. CI runs the query and write phases on every push and pull request to main, and checks them this way. CI machines vary a lot, so it only catches big regressions, such as a delay on every reply or a disk sync per event.
+`bench/check.py <torii.jsonl>` compares a run with `baseline.json` and fails on a large regression, or when a measurement is missing or torii never came up. CI runs the query and write phases on every push and pull request to main, and checks them this way. CI machines vary a lot, so it only catches big regressions, such as a delay on every reply or a disk sync per event.
 
 ## Results
 

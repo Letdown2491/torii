@@ -20,7 +20,7 @@ tests/blackbox/run.sh --test outbox        # one area
 TORII_BIN=/src/path/in/container tests/blackbox/run.sh   # skip the build
 ```
 
-CI runs the whole suite on every push and pull request.
+CI runs the whole suite on every push and pull request, with `TORII_UI_TESTS=1` so the browser test fails rather than skips when Chromium is missing. `run.sh` doesn't install Playwright, so locally the browser test skips unless you first run `npm ci` and `npx playwright-core install chromium` in `js/`.
 
 ## What a binary must do to be tested
 
@@ -64,7 +64,7 @@ CI runs the whole suite on every push and pull request.
 | `haven_import.rs` | Importing from Haven: a `haven backup` ZIP, and a pull from a running Haven in Node (`js/haven_pull.mjs`), keeping only what is the member's |
 | `logging.rs` | Log lines carry a timestamp and level, debug shows only when asked (`RUST_LOG`), and `TORII_LOG_FORMAT=json` writes JSON lines |
 | `metrics.rs` | Prometheus metrics only on `[metrics] listen_addr`, counting a member's EVENTs, REQs and subscriptions, and turned off live |
-| `dashboard_ui.rs` | The dashboard in Chromium (Playwright, `js/dashboard_ui.mjs`): an owner and a member sign in with a NIP-07 extension, open every view with no console errors or failed requests, and publish a relay list, save settings, export and delete. Skipped, saying so, without Playwright; `TORII_UI_SHOTS=<folder>` saves screenshots |
+| `dashboard_ui.rs` | The dashboard in Chromium (Playwright, `js/dashboard_ui.mjs`): an owner and a member sign in with a NIP-07 extension, open every view with no console errors or failed requests, and publish a relay list, save settings, export and delete. Skipped, saying so on stderr, without Playwright; with `TORII_UI_TESTS=1`, as in CI, it fails instead. `TORII_UI_SHOTS=<folder>` saves screenshots |
 
 ## Writing tests
 
@@ -81,7 +81,7 @@ CI runs the whole suite on every push and pull request.
 
 ```sh
 docker build -t torii:ci .
-TORII_BIN=$PWD/tests/blackbox/image-torii.sh cargo test --manifest-path tests/blackbox/Cargo.toml --test auth --test nip01
+TORII_BIN=$PWD/tests/blackbox/image-torii.sh cargo test --manifest-path tests/blackbox/Cargo.toml --test auth --test nip01 --test isolation --test dashboard
 ```
 
 It shares the host's network and `/tmp` with the container. `TORII_IMAGE` picks another image, and `TORII_CONTAINER` picks Docker or Podman.

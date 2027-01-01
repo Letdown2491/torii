@@ -9,6 +9,8 @@ version = 2
 # Any RustSec advisory for a crate torii builds fails CI. To accept one, list
 # its id here with the reason, and remove it once a fix ships.
 ignore = []
+# A crate pulled from crates.io (yanked) fails CI too: bump it.
+yanked = "deny"
 
 [licenses]
 version = 2

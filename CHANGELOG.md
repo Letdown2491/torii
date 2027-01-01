@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.42.0 (unreleased)
+
+A feature release: torii can now serve members' public notes the way Haven does, import from Haven, honour requests to vanish and mute lists, apply every setting live, log and export metrics like a server should, and answer COUNT and negentropy from its indexes without reading event bodies. The dashboard was redesigned after a full review, and works on phones.
+
+**What to do.**
+
+- **Back up before upgrading.** The first time 0.42 opens the store, it moves it to a new format (schema 2) in one step, before it starts listening, which takes a while on a large store. 0.41 can't open the new format, so keep a copy of the data folder if you may want to go back. If the store's map has no room for the upgrade, torii stops, changes nothing and tells you to raise `map_size_gb`. README's "Upgrading to 0.42" has the details.
+- **Docker:** rebuild with `docker compose up -d --build`. The image's health check now waits up to 15 minutes for that first start. For public mode, start the bundled proxy with `docker compose --profile public up -d`; it serves the dashboard at your domain too, and `deploy/PUBLIC-DEPLOYMENT.md` says how to keep it private instead.
+- **Logs:** torii now logs through `tracing`, with a timestamp and a level on each line. Use `-verbose` or `RUST_LOG` for more detail, and `TORII_LOG_FORMAT=json` for JSON lines. If fail2ban or another tool reads the log, match the message rather than the start of the line.
+
+Changes:
+
+- **Public mode (#20).** The owner turns it on in the Overview with one switch and a domain, and each member chooses whether to serve their public notes at that address. Anyone may then read those notes and the replies to them that passed the member's web of trust, and people the member trusts may reply, zap and DM them. Everything else stays private. Under Docker a bundled Caddy proxy gets the certificate, and a Check button tests each step of the setup.
+- **Haven import (#103).** Import / Export takes a `haven_backup.zip`, or pulls straight from a running Haven in the browser, signing in with your own signer.
+- **Requests to vanish (NIP-62, #21).** torii erases an author's events when they ask, members included, and refuses them from then on, from clients and other relays alike.
+- **Mute lists (#3).** Each member's mute list (kind 10000), public and private, hides muted accounts from everything torii serves that member.
+- **Reposts of protected events** (NIP-70) that embed them are refused.
+- **Every setting applies live,** including the listen addresses, the data folder and the map size. Connected clients stay connected while a listener moves.
+- **Logs and metrics.** torii logs through `tracing`, with levels, `RUST_LOG` and JSON output, and an optional `[metrics]` listener serves Prometheus metrics: connections, subscriptions, EVENTs by outcome, query and commit times, store size, background queues, memory and file descriptors.
+- **Faster COUNT and negentropy.** They decide what a member may see from the store's indexes, without reading event bodies, and each is capped in how much it may read. REQ opens one read transaction for all its filters instead of one per filter.
+- **Expired events are deleted** (NIP-40) during retention's regular pass. Before, they were hidden but kept. Expired deletion requests stay, so what they deleted can't come back.
+- **A redesigned dashboard (#7, #9, #10).** Members get a Relays tab for their relay lists, the Overview guides you through connecting a client and lists the clients that signed in as you lately, the account menu shows which signer you use and can disconnect a remote one, and the layout fits phones, with finger-sized controls. Notifications and the Archive show names instead of raw keys and JSON, and stale or confusing copy is fixed throughout.
+- **Dependencies** are up to date, including Rust 1.101, heed 0.23, Caddy 2.11 and noble-secp256k1 3.3.0.
+- **For contributors:** the dashboard's JavaScript is type-checked (#17) and a browser test walks every page in Chromium (#12). CI now also builds the Tor sidecar, validates the compose file and the bundled Caddyfile, runs cargo-deny over the black-box suite and the benchmark (failing on yanked crates), checks that the Dockerfile's Rust matches `rust-toolchain.toml`, and fails the benchmark when torii never starts. Releases must be tagged on main, the Tor image's base is pinned by digest, and Dependabot watches every Dockerfile, the compose file, and the suite's and benchmark's dependencies.
+
 ## v0.41.0 (2026-12-09)
 
 A performance release: torii takes writes nearly three times as fast without stalling, uses half the memory, and shows its first warm-up on the Overview instead of an empty dashboard.

@@ -2,6 +2,8 @@
 name = "relaybench"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+publish = false
 
 [dependencies]
 nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
