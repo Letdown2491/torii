@@ -13,6 +13,7 @@ use nostr::prelude::*;
 mod archive;
 mod mutes;
 mod threads;
+mod vanish;
 mod wot;
 
 pub use wot::TrustMode;
@@ -20,6 +21,7 @@ pub use wot::TrustMode;
 use crate::kinds;
 use crate::util::Shared as _;
 use torii_store::{Cursor, Part, Reader, Store, Stub};
+pub use vanish::VanishSetup;
 
 /// Event bodies one REQ or COUNT may read. A filter that matches a large
 /// part of the store but little a member may see would otherwise hold a
@@ -203,6 +205,9 @@ pub struct View {
     trust: RwLock<HashMap<PublicKey, Trust>>,
     /// Each member's mute list (see mutes.rs).
     mutes: RwLock<HashMap<PublicKey, mutes::Mutes>>,
+    /// Requests to vanish (see vanish.rs).
+    vanish_setup: vanish::Setup,
+    vanished: RwLock<vanish::Vanished>,
     /// Per member, replies and comments torii fetched for conversations the
     /// member is in: readable by that member though not entitled. Replaced,
     /// never changed in place, so a read takes one snapshot.
@@ -212,6 +217,17 @@ pub struct View {
     /// are dropped, so members' saves and retention's deletes (writes too,
     /// in LMDB) keep the last of the room.
     nearly_full: AtomicBool,
+}
+
+/// A client's answer for an event a request to vanish decided.
+fn vanish_answer(g: vanish::Gate) -> Saved {
+    match g {
+        // Acted on, and sent on to the member's relays like any post.
+        vanish::Gate::Vanished => Saved::New,
+        vanish::Gate::Refused => {
+            Saved::Rejected("blocked: its author asked this relay to erase them".into())
+        }
+    }
 }
 
 /// The share of the map past which fetched events are no longer stored.
@@ -293,6 +309,8 @@ impl View {
             wot_cover: std::sync::Mutex::default(),
             trust: RwLock::default(),
             mutes: RwLock::default(),
+            vanish_setup: std::sync::OnceLock::new(),
+            vanished: RwLock::default(),
             threads: RwLock::default(),
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
             nearly_full: AtomicBool::new(false),
@@ -657,6 +675,9 @@ impl View {
         if torii_store::expired(ev, Timestamp::now().as_secs()) {
             return Saved::Rejected("invalid: event has expired".into());
         }
+        if let Some(g) = self.vanish_gate(ev) {
+            return vanish_answer(g);
+        }
         if ev.kind.is_ephemeral() {
             return Saved::New;
         }
@@ -677,6 +698,10 @@ impl View {
     ) -> bool {
         if torii_store::expired(ev, Timestamp::now().as_secs()) {
             done(Saved::Rejected("invalid: event has expired".into()));
+            return false;
+        }
+        if let Some(g) = self.vanish_gate(ev) {
+            done(vanish_answer(g));
             return false;
         }
         if ev.kind.is_ephemeral() {
@@ -712,6 +737,7 @@ impl View {
         if ev.kind.is_ephemeral()
             || torii_store::expired(ev, Timestamp::now().as_secs())
             || !self.worth_keeping(ev)
+            || self.vanish_gate(ev).is_some()
         {
             return Ingested::Skipped;
         }

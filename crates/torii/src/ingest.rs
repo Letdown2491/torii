@@ -382,7 +382,11 @@ impl Ingest {
         let now = Timestamp::now().as_secs();
         let since = Timestamp::from(now.saturating_sub(cfg.ingest.initial_lookback_hours * 3600));
         let dm_since = Timestamp::from(now.saturating_sub(DM_LOOKBACK.as_secs()));
-        let kinds: Vec<Kind> = cfg.ingest.kinds.iter().map(|k| Kind::from(*k)).collect();
+        let mut kinds: Vec<Kind> = cfg.ingest.kinds.iter().map(|k| Kind::from(*k)).collect();
+        // Requests to vanish are honoured whatever kinds are gathered.
+        if !kinds.contains(&Kind::from(kinds::VANISH)) {
+            kinds.push(Kind::from(kinds::VANISH));
+        }
         let gate: pool::DialGate = Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS));
 
         let mut tasks = JoinSet::new();

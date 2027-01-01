@@ -121,7 +121,7 @@ torii isn't a general public relay, and on purpose it behaves differently from o
 
 torii speaks the relay protocol strictly and stores every kind of event as it is.
 
-- **Served to spec:** NIP-01 (including replaceable and addressable events, and empty filter lists matching nothing), NIP-09 (deletions, by the author only), NIP-11 (with CORS), NIP-40 (expiration), NIP-42 (sign-in, challenged on connect, with several keys on one connection), NIP-45 (counts), NIP-67 (a `finish` hint on EOSE when nothing was left out), NIP-70 (protected events) and NIP-77 (negentropy).
+- **Served to spec:** NIP-01 (including replaceable and addressable events, and empty filter lists matching nothing), NIP-09 (deletions, by the author only), NIP-11 (with CORS), NIP-40 (expiration), NIP-42 (sign-in, challenged on connect, with several keys on one connection), NIP-45 (counts), NIP-62 (requests to vanish, from anyone, members included, whether sent to torii or fetched from a follow's relays), NIP-67 (a `finish` hint on EOSE when nothing was left out), NIP-70 (protected events, and reposts that embed them) and NIP-77 (negentropy).
 - **Private by kind:** DMs (NIP-17 and NIP-59 gift wraps, including ephemeral ones, kind 21059) go only to their recipient. App data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) go only to their author, even to a member who has the event's id.
 - **Used for routing:** NIP-65 relay lists, NIP-02 follow lists and NIP-17 DM relay lists.
 - **Management:** the NIP-86 API, for the owner only, signed with NIP-98.

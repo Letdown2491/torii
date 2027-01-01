@@ -126,6 +126,10 @@ async fn the_map_size_and_data_dir_change_live() {
     let later = event(&a, 1, "after the resize", &[]);
     c.publish_ok(&later).await;
 
+    // A request to vanish, whose record must move with the data.
+    let gone = Keys::generate();
+    c.publish_ok(&event(&gone, 62, "", &[&["relay", "ALL_RELAYS"]])).await;
+
     let old = t.dir().join("data");
     let new = t.dir().join("elsewhere");
     t.edit_config(|cfg| {
@@ -135,6 +139,7 @@ async fn the_map_size_and_data_dir_change_live() {
     assert!(log.contains("data moved to"), "the data didn't move:\n{log}");
     assert!(new.join("store/data.mdb").exists(), "no store at the new data_dir");
     assert!(old.join("store/data.mdb").exists(), "the old store was removed");
+    assert!(new.join("vanished.json").exists(), "requests to vanish didn't move");
 
     // Same connection, same events, and writes land in the new store.
     for ev in [&note, &later] {
