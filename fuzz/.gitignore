@@ -1,0 +1,5 @@
+target/
+artifacts/
+coverage/
+# libFuzzer grows corpus/<target>/ as it runs; only seeds/ is checked in.
+corpus/

@@ -18,3 +18,7 @@ tracing = "0.1"
 heed.workspace = true
 rand.workspace = true
 tempfile.workspace = true
+
+# cargo fuzz builds with --cfg fuzzing (see fuzz/).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

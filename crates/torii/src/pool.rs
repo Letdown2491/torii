@@ -537,7 +537,7 @@ pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
 }
 
 /// A relay's EVENT payload as an event, if it verifies and matches `filter`.
-fn checked(v: Value, filter: &Filter) -> Option<Event> {
+pub(crate) fn checked(v: Value, filter: &Filter) -> Option<Event> {
     serde_json::from_value::<Event>(v)
         .ok()
         .filter(|ev| torii_store::matches(filter, ev) && verified(ev))

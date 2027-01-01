@@ -1,0 +1,52 @@
+name: Soak
+
+# The soak test (tests/blackbox/src/bin/soak.rs): torii for hours under a
+# steady load with some hostile traffic, failing when its memory,
+# descriptors, threads, store growth or query latency trend upwards. Weekly
+# and by hand, never on pushes: it takes hours.
+on:
+  schedule:
+    - cron: "41 2 * * 6"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: How long to run, in minutes
+        default: "180"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            tests/blackbox
+
+      - name: Build torii
+        run: cargo build --locked --release -p torii
+
+      - name: Soak
+        working-directory: tests/blackbox
+        env:
+          TORII_BIN: ${{ github.workspace }}/target/release/torii
+          MINUTES: ${{ github.event.inputs.minutes || '180' }}
+        run: cargo run --release --locked --bin soak -- --minutes "$MINUTES" --out soak.csv
+
+      - name: Keep the samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak
+          path: tests/blackbox/soak.csv
+          retention-days: 30

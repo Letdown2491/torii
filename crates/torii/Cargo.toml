@@ -39,3 +39,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "env-filter", "json"] }
 torii-store = { path = "../torii-store" }
+
+# cargo fuzz builds with --cfg fuzzing (see fuzz/).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

@@ -21,7 +21,9 @@ cargo build --locked --release -p torii
 TORII_BIN=$PWD/target/release/torii cargo test --locked --manifest-path tests/blackbox/Cargo.toml
 ```
 
-The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. Most of torii's behaviour is tested there, and CI runs all of it, so a change in behaviour should come with a test there. [Its README](tests/blackbox/README.md) explains how to run it, including in a container with `tests/blackbox/run.sh`.
+The black-box suite in `tests/blackbox` starts the built binary and talks to it only as clients and other relays do. Most of torii's behaviour is tested there, and CI runs all of it, so a change in behaviour should come with a test there. [Its README](tests/blackbox/README.md) explains how to run it, including in a container with `tests/blackbox/run.sh`, and the soak test, which runs torii for hours under load and fails on a leak (`tests/blackbox/soak.sh`).
+
+A change to code that parses untrusted bytes (client messages, what upstream relays send, NIP-98 auth, the file import, negentropy, 0.38's store) should keep the fuzz targets in `fuzz/` passing: `fuzz/run.sh` runs each for a minute. [Its README](fuzz/README.md) has the details. CI fuzzes pull requests that touch those parsers for a few minutes, and everything for longer every week.
 
 `rust-toolchain.toml` pins the Rust version CI uses, and rustup picks it up on its own. The oldest Rust torii builds with is the `rust-version` in `Cargo.toml`, which CI checks too.
 

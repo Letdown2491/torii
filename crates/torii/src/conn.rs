@@ -639,16 +639,27 @@ fn req(
     if let Err(e) = check_query(&sub, &refs) {
         return vec![json!(["CLOSED", sub, e]).to_string()];
     }
-    let ms = match s.members(view) {
-        Ok(ms) => ms,
-        Err(_) if view.public_mode() => return public_req(s, state, sub, filters),
-        Err(g) => return closed(s, &sub, &g, "read from"),
-    };
+    match s.members(view) {
+        Ok(ms) => member_req(s, view, sub, &ms, filters),
+        Err(_) if view.public_mode() => public_req(s, state, sub, filters),
+        Err(g) => closed(s, &sub, &g, "read from"),
+    }
+}
+
+/// A member's REQ, past the checks: what the members may see, then a live
+/// subscription.
+fn member_req(
+    s: &mut Session,
+    view: &View,
+    sub: String,
+    ms: &[Member],
+    filters: Vec<Cow<'_, Filter>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     // NIP-67: "finish" when every filter came back short of its page, so
     // nothing that matched was left out.
     let mut finished = true;
-    let pages = match view.read_all(&ms, filters.iter().map(|f| f.as_ref())) {
+    let pages = match view.read_all(ms, filters.iter().map(|f| f.as_ref())) {
         Ok(p) => p,
         Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")]).to_string()],
     };
@@ -1155,5 +1166,90 @@ mod tests {
         assert!(!rate.allow_at(late, Ask::Req, now));
         assert!(rate.allow_at(home, Ask::Req, now));
         assert!(rate.allow_at(late, Ask::Req, now + Duration::from_secs(60)));
+    }
+}
+
+/// The fuzz targets' way in (see fuzz.rs): a connection signed in as a
+/// member, fed one client message at a time as [`serve`] would, but with the
+/// [`View`] alone instead of the whole [`AppState`]. An EVENT stops where it
+/// would be saved, and an AUTH after its checks.
+#[cfg(fuzzing)]
+pub(crate) struct FuzzConn {
+    s: Session,
+    own: crate::own::OwnHosts,
+}
+
+#[cfg(fuzzing)]
+impl FuzzConn {
+    pub(crate) fn new(member: PublicKey, own: crate::own::OwnHosts) -> Self {
+        let s = Session {
+            client: std::net::Ipv4Addr::LOCALHOST.into(),
+            agent: String::new(),
+            challenge: "fuzz".into(),
+            authed: vec![member],
+            auth_tries: 0,
+            subs: HashMap::new(),
+            neg: HashMap::new(),
+        };
+        Self { s, own }
+    }
+
+    pub(crate) fn message(&mut self, view: &View, text: &str) -> Vec<String> {
+        let s = &mut self.s;
+        let _ = is_event(text);
+        let msg = match ClientMessage::from_json(text) {
+            Ok(m) => m,
+            Err(_) => return Vec::new(),
+        };
+        match msg {
+            ClientMessage::Event(ev) => match event(s, view, &ev) {
+                Handled::Reply(r) => r,
+                Handled::Publish(..) => Vec::new(),
+            },
+            ClientMessage::Auth(ev) => {
+                let _ = check_auth(s, &self.own, &ev);
+                Vec::new()
+            }
+            ClientMessage::Req {
+                subscription_id,
+                filters,
+            } => {
+                let sub = subscription_id.to_string();
+                s.subs.remove(&sub);
+                let refs: Vec<&Filter> = filters.iter().map(|f| f.as_ref()).collect();
+                if let Err(e) = check_query(&sub, &refs) {
+                    return vec![e];
+                }
+                let ms = s.members(view).unwrap_or_default();
+                member_req(s, view, sub, &ms, filters)
+            }
+            ClientMessage::Close(id) => {
+                s.subs.remove(&id.to_string());
+                Vec::new()
+            }
+            ClientMessage::Count {
+                subscription_id,
+                filter,
+            } => count(s, view, subscription_id.to_string(), &filter),
+            ClientMessage::NegOpen {
+                subscription_id,
+                filter,
+                initial_message,
+            } => neg_open_msg(
+                s,
+                view,
+                subscription_id.to_string(),
+                &filter,
+                &initial_message,
+            ),
+            ClientMessage::NegMsg {
+                subscription_id,
+                message,
+            } => neg_msg(s, view, subscription_id.to_string(), &message),
+            ClientMessage::NegClose { subscription_id } => {
+                s.neg.remove(&subscription_id.to_string());
+                Vec::new()
+            }
+        }
     }
 }

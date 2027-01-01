@@ -185,8 +185,9 @@ torii is written in Rust: [axum](https://github.com/tokio-rs/axum) for HTTP and 
 
 - `crates/torii`: the relay, ingest, the outbox, retention and the dashboard.
 - `crates/torii-store`: the event store and its indexes, and the reader for 0.38's store.
-- `tests/blackbox`: the test suite, which starts the built binary and talks to it only as clients and relays do. See [its README](tests/blackbox/README.md).
-- `deploy/`: the systemd unit (`torii.service`), a Caddy config for your own proxy (`Caddyfile.example`), the bundled Docker proxy's (`Caddyfile.docker`), the guide for public instances (`PUBLIC-DEPLOYMENT.md`) and `soak-watch.sh`, which samples a running torii's memory, disk use and health to a CSV for long test runs.
+- `tests/blackbox`: the test suite, which starts the built binary and talks to it only as clients and relays do, and the soak test, which runs it for hours under load and watches for leaks. See [its README](tests/blackbox/README.md).
+- `fuzz/`: fuzz targets for the parsers that read untrusted bytes. See [its README](fuzz/README.md).
+- `deploy/`: the systemd unit (`torii.service`), a Caddy config for your own proxy (`Caddyfile.example`), the bundled Docker proxy's (`Caddyfile.docker`) and the guide for public instances (`PUBLIC-DEPLOYMENT.md`).
 - `tor/`: the Tor sidecar's image.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and sending changes, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each release, including the next one.

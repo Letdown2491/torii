@@ -39,6 +39,21 @@ struct State {
     neg_opens: usize,
     /// Send stored matches but never EOSE, like a relay that hangs.
     no_eose: bool,
+    /// Keep only this many of the newest events, received events and REQs,
+    /// so a long run (the soak test) doesn't grow the relay without end.
+    cap: Option<usize>,
+}
+
+impl State {
+    fn trim(&mut self) {
+        if let Some(cap) = self.cap {
+            for v in [&mut self.events, &mut self.received, &mut self.reqs] {
+                if v.len() > cap {
+                    v.drain(..v.len() - cap);
+                }
+            }
+        }
+    }
 }
 
 pub struct FakeRelay {
@@ -108,9 +123,24 @@ impl FakeRelay {
     /// Store an event and deliver it to matching live subscriptions, as if some
     /// other client had just published it here.
     pub fn push(&self, ev: &Event) {
-        let v = serde_json::to_value(ev).unwrap();
-        self.state.lock().unwrap().events.push(v.clone());
+        self.push_raw(serde_json::to_value(ev).unwrap());
+    }
+
+    /// [`Self::push`] for any JSON, valid event or not.
+    pub fn push_raw(&self, v: Value) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(v.clone());
+            st.trim();
+        }
         let _ = self.live.send(v);
+    }
+
+    /// Keep at most `n` events, received events and REQs (see `State::cap`).
+    pub fn keep_at_most(&self, n: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.cap = Some(n);
+        st.trim();
     }
 
     /// Events torii (or any client) published to this relay.
@@ -179,6 +209,7 @@ where
                             if !st.events.iter().any(|e| e["id"] == id) {
                                 st.events.push(ev.clone());
                             }
+                            st.trim();
                         }
                         let _ = live.send(ev);
                         out.push(json!(["OK", id, true, ""]));
@@ -189,6 +220,7 @@ where
                         let (st, no_eose) = {
                             let mut st = state.lock().unwrap();
                             st.reqs.extend(filters.iter().cloned());
+                            st.trim();
                             (st.events.clone(), st.no_eose)
                         };
                         for f in &filters {

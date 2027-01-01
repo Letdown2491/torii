@@ -86,3 +86,19 @@ TORII_BIN=$PWD/tests/blackbox/image-torii.sh cargo test --manifest-path tests/bl
 
 It shares the host's network and `/tmp` with the container. `TORII_IMAGE` picks another image, and `TORII_CONTAINER` picks Docker or Podman.
 
+
+## The soak test
+
+`src/bin/soak.rs` runs one torii for minutes or hours under a steady, realistic load, and fails when its memory, open descriptors, threads, store growth or query latency keep climbing. It catches what the suite's seconds-long tests can't: slow leaks, maps that are never pruned, caps that fill, descriptors held by half-open sockets, and latency that drifts under bursts.
+
+The load runs against fake relays: 40 follows post notes, replies, reactions and profile updates to their write relays, about ten a second, and torii ingests them for three members. Members connect, query, count, publish and drop, half of them without closing; live subscribers come and go. From a second address, 127.0.0.3, come sockets that send half a request and stall, websockets that never sign in, and clients that ask for a lot and never read. Every 30 seconds 300 strangers mention a member at once, and every 45 seconds a follow's relay sends an event over the size limit, one with 2,000 tags, and one with a broken signature.
+
+It samples torii's anonymous and file-backed memory, descriptors and threads from `/proc`, the store's size (the length of LMDB's file, which grows only when its free pages run out), a probe's query latency and the load's p50 and p95, to a CSV. At the end it compares the last fifth of the run with the stretch from a fifth to two fifths in: a median that grew by more than the tolerance (25%) plus a small fixed slack fails the run. The store grows with what torii ingests, so only its growth rate is judged, and file-backed memory follows the store, so it's recorded but not judged.
+
+```sh
+tests/blackbox/soak.sh                     # build torii, soak for ten minutes
+tests/blackbox/soak.sh --minutes 360       # six hours
+TORII_BIN=$PWD/target/release/torii cargo run --release --bin soak -- --minutes 10 --out soak.csv
+```
+
+`soak.sh` writes its CSV to `soak-results/`. Other flags: `--sample-secs` (a sixtieth of the run, at least 5) and `--tolerance` (0.25). Ten minutes is enough to catch a fast leak; the slow ones need hours, which is what the weekly CI run (`.github/workflows/soak.yml`, three hours, or longer by hand) is for. Keep the machine otherwise idle, or the latencies mean little.

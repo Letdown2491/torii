@@ -14,7 +14,7 @@ use nostr::prelude::*;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
 use crate::util::{event, QUICK};
 
@@ -56,9 +56,11 @@ pub struct Client {
 }
 
 impl Client {
-    /// Open a websocket to `url` (ws://host:port).
+    /// Open a websocket to `url` (ws://host:port). Nagle's algorithm is off,
+    /// as in real clients: with it, a CLOSE and the next REQ sent back to
+    /// back wait out the relay's delayed ACK, 40 ms on every query.
     pub async fn connect(url: &str) -> Result<Self> {
-        let (ws, _) = connect_async(url).await.with_context(|| format!("connect {url}"))?;
+        let (ws, _) = connect_async_with_config(url, None, true).await.with_context(|| format!("connect {url}"))?;
         Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
     }
 
@@ -70,7 +72,7 @@ impl Client {
         for (k, v) in headers {
             req.headers_mut().insert(tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
         }
-        let (ws, _) = connect_async(req).await.with_context(|| format!("connect {url}"))?;
+        let (ws, _) = connect_async_with_config(req, None, true).await.with_context(|| format!("connect {url}"))?;
         Ok(Self { ws, url: url.to_string(), challenge: None, backlog: VecDeque::new() })
     }
 

@@ -48,6 +48,14 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
 
+      # The fuzz targets' hooks (crates/torii/src/fuzz.rs) only build with
+      # --cfg fuzzing; this keeps a change elsewhere from breaking them
+      # unnoticed. Its own target dir, so the other steps' builds stay cached.
+      - name: Fuzz hooks build
+        env:
+          RUSTFLAGS: --cfg fuzzing -D warnings
+        run: cargo check --locked -p torii --lib --target-dir target/fuzzing
+
       # The licences torii ships must match what it's built from.
       - name: Third-party notices
         run: |
