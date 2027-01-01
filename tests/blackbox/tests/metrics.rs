@@ -16,8 +16,7 @@ async fn get(url: &str) -> Option<(u16, String)> {
 
 /// The value of the sample `line` starts, as in `torii_subscriptions 1`.
 fn sample(body: &str, line: &str) -> Option<f64> {
-    body.lines()
-        .find_map(|l| l.strip_prefix(line)?.strip_prefix(' ')?.parse().ok())
+    body.lines().find_map(|l| l.strip_prefix(line)?.strip_prefix(' ')?.parse().ok())
 }
 
 #[tokio::test]
@@ -60,8 +59,6 @@ async fn metrics_are_served_on_their_own_address_only() {
     // Turned off, live.
     drop(c);
     t.edit_config(|c| c.replace(&format!("\n[metrics]\nlisten_addr = \"127.0.0.1:{port}\"\n"), ""));
-    eventually(Duration::from_secs(15), "the metrics listener closed", || async {
-        get(&url).await.is_none().then_some(())
-    })
-    .await;
+    eventually(Duration::from_secs(15), "the metrics listener closed", || async { get(&url).await.is_none().then_some(()) })
+        .await;
 }
