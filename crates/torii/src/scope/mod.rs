@@ -873,11 +873,15 @@ impl View {
 
     /// (created_at, id) of up to `cap` stored events matching `filter`,
     /// unscoped: what torii already holds, for reconciling with a relay.
+    /// Taken from the indexes, reading a body only where they can't show
+    /// the filter matches.
     pub fn local_ids(&self, filter: &Filter, cap: usize) -> Vec<(u64, [u8; 32])> {
-        or_log("query", self.store.query(filter, cap, |_, _| true))
-            .into_iter()
-            .map(|e| (e.created_at.as_secs(), e.id.to_bytes()))
-            .collect()
+        or_log(
+            "query",
+            self.store
+                .query_ids(filter, &[], cap, Limits::NONE, |_| Some(true), |_, _| true),
+        )
+        .0
     }
 
     /// Save an event a member published (the gate has already checked who).
