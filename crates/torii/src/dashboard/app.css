@@ -182,7 +182,7 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .rbtn.danger:hover{border-color:var(--shu);color:var(--shu-ink);background:var(--shu-soft)}
 .mem .rm:hover{color:var(--shu)}
 .qtoggles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.7rem;margin:-1rem 0 2rem}
-@media (max-width:520px){.qtoggles{grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}.qt{padding:.65rem .7rem}.qs{font-size:11.5px}}
+@media (max-width:520px){.qtoggles{grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}.qt{padding:.65rem .7rem}}
 .qtoggles:empty{display:none}
 .pubcard{margin-top:1rem}
 .pubrow{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .8rem;margin:.3rem 0 .5rem;font-size:13px;color:var(--ink-2)}
@@ -195,12 +195,9 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .pubchecks li.skip{color:var(--faint)}.pubchecks li.skip::before{content:"·"}
 .pubcard .hint{font-size:12px;line-height:1.5}
 .pubcard .hint .btn{margin-left:.4rem}
-.qt{display:flex;flex-direction:column;gap:.3rem;padding:.75rem .9rem .7rem;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);transition:border-color .15s,background .15s}
-.qt.on{border-color:rgba(108,191,147,.45);background:linear-gradient(var(--jade-soft),var(--jade-soft)),var(--panel)}
-.qt.on.warn{border-color:rgba(224,83,59,.45);background:linear-gradient(var(--shu-soft),var(--shu-soft)),var(--panel)}
+.qt{display:flex;flex-direction:column;gap:.45rem;padding:.75rem .9rem .7rem;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}
 .qth{display:flex;align-items:center;justify-content:space-between;gap:.6rem}
 .qt .ql{font-size:13px;font-weight:600;color:var(--ink)}
-.qs{margin:0;font-size:12px;line-height:1.4;color:var(--dim)}
 .qt .qlink{align-self:flex-start;margin-top:auto;padding-top:.15rem}
 .qt.on .tgl{background:var(--jade-soft);border-color:var(--jade)}.qt.on .tgl::after{background:var(--jade)}
 .qt.on.warn .tgl{background:var(--shu-soft);border-color:var(--shu)}.qt.on.warn .tgl::after{background:var(--shu)}

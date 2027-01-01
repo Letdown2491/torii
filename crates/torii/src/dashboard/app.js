@@ -188,7 +188,7 @@ function renderClients(cs){
     :'<p class="hint">No client has signed in as you yet. If torii shows nothing in your client, check that the client signs in to relays (NIP-42).</p>';
 }
 // Relay controls: the owner's switches for what torii is doing right now,
-// each with a line saying what its state means. A change applies live, as a
+// each with a tooltip saying what its state means. A change applies live, as a
 // settings save does. Members don't see them: they're the relay's.
 /** @type {[string,string,string,(d:any)=>boolean,string,string][]} */
 const QUICK=[
@@ -205,7 +205,7 @@ function renderQuick(d){
   $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,yes,no])=>{ const v=!!on(d);
     const stateText=k==='public'&&v&&pub&&pub.domain?'Serving at wss://'+pub.domain:(v?yes:no);
     const link=tab?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:`<button class="qlink" type="button" data-pubcard>${pub&&pub.domain?'details':'set up'}</button>`;
-    return `<div class="qt${v?' on':''}${k==='pause'?' warn':''}"><div class="qth"><span class="ql" id="ql_${k}">${esc(label)}</span><span class="tgl${v?' on':''}" role="switch" tabindex="0" aria-checked="${v}" aria-labelledby="ql_${k}" data-quick="${k}"></span></div><p class="qs">${esc(stateText)}</p>${link}</div>`; }).join('')
+    return `<div class="qt${v?' on':''}${k==='pause'?' warn':''}"><div class="qth"><span class="ql" id="ql_${k}">${esc(label)}</span><span class="tgl${v?' on':''}" role="switch" tabindex="0" aria-checked="${v}" aria-labelledby="ql_${k}" data-quick="${k}" title="${esc(stateText)}"></span></div>${link}</div>`; }).join('')
     +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
 }
 async function flipQuick(t){
