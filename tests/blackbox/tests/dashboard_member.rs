@@ -451,3 +451,48 @@ async fn history_import_pulls_a_members_past() {
     let dms = ca.query(json!({"kinds": [1059], "#p": [a_hex]})).await;
     assert!(has_id(&dms, &wrap.id.to_hex()), "the imported gift wrap isn't readable");
 }
+
+#[tokio::test]
+async fn zaps_show_what_they_brought_and_add_up_per_unit() {
+    let (a, s, wallet) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let a_hex = pk(&a);
+    let mut ca = t.authed(&a).await;
+    let note = event_at(&a, 1, "zap me", &[], now() - 300);
+    ca.publish_ok(&note).await;
+    let on = note.id.to_hex();
+    // A Lightning zap receipt for 21 sats, a 100-sat nutzap and a Scruple
+    // zap of 0.0015 XSL, all on the note, and an old Scruple zap.
+    let receipt = event_at(&wallet, 9735, "", &[&["p", &a_hex], &["e", &on], &["bolt11", "lnbc210n1pjqxyz"]], now() - 200);
+    let proof = |n: u64| format!(r#"{{"amount":{n},"id":"00","secret":"s","C":"02"}}"#);
+    let (p64, p36) = (proof(64), proof(36));
+    let nutzap =
+        event_at(&s, 9321, "", &[&["p", &a_hex], &["e", &on], &["proof", &p64], &["proof", &p36], &["unit", "sat"]], now() - 150);
+    let scruple = event_at(&s, 9322, "thanks", &[&["p", &a_hex], &["e", &on], &["amount", "150000"]], now() - 100);
+    let old = event_at(&s, 9322, "", &[&["p", &a_hex], &["amount", "5"]], now() - 8 * 86_400);
+    for e in [&receipt, &nutzap, &scruple, &old] {
+        ca.publish_ok(e).await;
+    }
+    let d = Dash::signed_in(&t, &a).await;
+
+    // Each zap in the inbox carries its amount, in its own unit.
+    let inbox = d.get("/api/events?view=inbox").await.json();
+    let amount = |id: &str| {
+        inbox["items"].as_array().unwrap().iter().find(|e| e["id"] == id).map(|e| e["amount"].clone()).unwrap_or(Value::Null)
+    };
+    assert_eq!(amount(&receipt.id.to_hex()), json!({"unit": "sat", "value": 21}), "{inbox}");
+    assert_eq!(amount(&nutzap.id.to_hex()), json!({"unit": "sat", "value": 100}), "{inbox}");
+    assert_eq!(amount(&scruple.id.to_hex()), json!({"unit": "xsl", "value": 150000}), "{inbox}");
+
+    // The note in the archive adds them up, sats and XSL apart.
+    let outbox = d.get("/api/events?view=outbox").await.json();
+    let card = outbox["items"].as_array().unwrap().iter().find(|e| e["id"] == on.as_str()).cloned().unwrap();
+    assert_eq!(card["zapped"], json!([{"unit": "sat", "value": 121}, {"unit": "xsl", "value": 150000}]), "{card}");
+
+    // The week's total leaves out the old zap.
+    let week = d.get("/api/zaps").await.json();
+    assert_eq!(week["count"], 3, "{week}");
+    assert_eq!(week["totals"], json!([{"unit": "sat", "value": 121}, {"unit": "xsl", "value": 150000}]), "{week}");
+    let month = d.get("/api/zaps?days=30").await.json();
+    assert_eq!(month["count"], 4, "{month}");
+}

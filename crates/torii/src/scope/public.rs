@@ -270,7 +270,7 @@ impl View {
                 Ok(Inbound::Rebroadcast)
             };
         }
-        let notifies = kinds::is_notify(k) || k == kinds::ZAP_RECEIPT;
+        let notifies = kinds::is_notify(k) || kinds::is_zap(k);
         if !notifies || !tagged.iter().any(|p| set.contains(p)) {
             return Err(refuse());
         }

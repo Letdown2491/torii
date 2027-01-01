@@ -19,8 +19,8 @@ pub fn is_dm(k: u16) -> bool {
 }
 
 /// Kinds where a p-tag means "addressed to you": what a member's inbox holds,
-/// and what the WoT filter judges.
-pub const INBOX: [u16; 6] = [1, 1111, 6, 16, 7, 9735];
+/// and what the WoT filter judges. Zaps of every kind among them.
+pub const INBOX: [u16; 8] = [1, 1111, 6, 16, 7, ZAP_RECEIPT, NUTZAP, SCRUPLE_ZAP];
 
 pub fn is_inbox(k: u16) -> bool {
     INBOX.contains(&k)
@@ -98,6 +98,21 @@ pub const PRIVATE_LISTS: [u16; 8] = [10001, 10003, 30001, 30003, 30004, 30005, 3
 pub const VANISH: u16 = 62;
 /// NIP-57's zap receipt, signed by the recipient's wallet service.
 pub const ZAP_RECEIPT: u16 = 9735;
+/// NIP-61's nutzap: Cashu eCash for the recipient, signed by its sender.
+pub const NUTZAP: u16 = 9321;
+/// A Scruple eCash zap (nips#2579): the token itself, signed by its sender.
+pub const SCRUPLE_ZAP: u16 = 9322;
+
+/// Zaps that carry their money: eCash only the recipient's wallet can spend.
+/// Signed by whoever sent them, unlike a zap receipt.
+pub fn is_ecash_zap(k: u16) -> bool {
+    matches!(k, NUTZAP | SCRUPLE_ZAP)
+}
+
+/// Zaps of any kind.
+pub fn is_zap(k: u16) -> bool {
+    k == ZAP_RECEIPT || is_ecash_zap(k)
+}
 
 /// What torii ingests when `[ingest] kinds` is empty.
 pub const DEFAULT_INGEST: [u16; 19] = [
@@ -132,7 +147,7 @@ pub const GROUPS: [(&str, &[u16]); 4] = [
 ];
 
 /// What the dashboard calls each kind. Kinds in a group take its name.
-const NAMES: [(u16, &str); 34] = [
+const NAMES: [(u16, &str); 36] = [
     (0, "profiles"),
     (1, "notes"),
     (3, "follows"),
@@ -144,6 +159,8 @@ const NAMES: [(u16, &str); 34] = [
     (1111, "comments"),
     (1337, "code"),
     (1984, "reports"),
+    (9321, "nutzaps"),
+    (9322, "Scruple zaps"),
     (9735, "zaps"),
     (9802, "highlights"),
     (10000, "mute list"),
@@ -193,11 +210,17 @@ mod tests {
 
     #[test]
     fn the_sets_agree() {
-        // Every inbox kind is kept by the notes tier, and ingested by default.
+        // Every inbox kind is kept by the notes tier, and ingested by default,
+        // except eCash zaps: they carry the recipient's money, so no tier
+        // ages them out, and torii doesn't fetch the ones others were sent.
         for k in INBOX {
+            let ecash = is_ecash_zap(k);
+            assert_eq!(TIER_NOTES.contains(&k), !ecash, "{k}");
+            assert_eq!(DEFAULT_INGEST.contains(&k), !ecash, "{k}");
+        }
+        for k in [NUTZAP, SCRUPLE_ZAP] {
             assert!(
-                TIER_NOTES.contains(&k) && DEFAULT_INGEST.contains(&k),
-                "{k}"
+                is_inbox(k) && is_zap(k) && !TIER_MEDIA.contains(&k) && !TIER_LONG.contains(&k)
             );
         }
         // Private kinds are never ingested from other relays by default.
