@@ -100,6 +100,20 @@ async function act(page, acts) {
   await page.click('#relaysave');
   await page.waitForFunction(() => /published|Error/.test(document.querySelector('#relaynote').textContent), null, { timeout: 30000 });
   acts.relays = await note('#relaynote');
+  // The owner's relay controls: "set up" opens the public card, and pausing
+  // fetching turns its tile on, then off again.
+  await page.click('#toptabs [data-top="overview"]');
+  if (await page.locator('#qtoggles .qt').count()) {
+    await page.click('#qtoggles [data-pubcard]');
+    acts.publicSetup = await page.locator('#pub_domain').isVisible();
+    const pause = page.locator('#qtoggles [data-quick="pause"]');
+    await pause.click();
+    await page.waitForFunction(() => document.querySelector('#qtoggles [data-quick="pause"]').closest('.qt').classList.contains('on'), null, { timeout: 15000 }).catch(() => {});
+    acts.paused = await page.locator('#qtoggles .qt.on', { has: page.locator('[data-quick="pause"]') }).count() === 1;
+    await page.locator('#qtoggles [data-quick="pause"]').click();
+    await page.waitForFunction(() => !document.querySelector('#qtoggles [data-quick="pause"]').closest('.qt').classList.contains('on'), null, { timeout: 15000 }).catch(() => {});
+    acts.resumed = await page.locator('#qtoggles .qt.on', { has: page.locator('[data-quick="pause"]') }).count() === 0;
+  }
   // The owner saves settings as they are.
   if (await menuOpen(page, 'opt_settings')) {
     await page.click('#save');

@@ -187,28 +187,32 @@ function renderClients(cs){
     ?'<span class="k">signed in lately</span>'+cs.map(c=>`<div class="cli"><span class="v" title="${esc(c.agent)}">${esc(c.agent?midTrunc(c.agent,48):'a client that sent no name')}</span><span class="dim">${agoShort(c.at)} ago</span></div>`).join('')
     :'<p class="hint">No client has signed in as you yet. If torii shows nothing in your client, check that the client signs in to relays (NIP-42).</p>';
 }
-// Quick toggles: what torii is doing right now, each linking to its section
-// in Settings. Members see the states; only the owner may change them, and
-// a change applies live, as a settings save does.
-/** @type {[string,string,string,(d:any)=>boolean,string][]} */
+// Relay controls: the owner's switches for what torii is doing right now,
+// each with a line saying what its state means. A change applies live, as a
+// settings save does. Members don't see them: they're the relay's.
+/** @type {[string,string,string,(d:any)=>boolean,string,string][]} */
 const QUICK=[
-  ['tor','Route over Tor','aggregator',d=>d.tor,'Connect to other relays only through Tor.'],
-  ['wot','Web-of-trust inbox','advanced',d=>d.wotInbox,"Hold back inbox events from outside each member's web of trust."],
-  ['pause','Pause fetching','advanced',d=>!!d.paused,"Stop fetching from other relays. Members' own events, the outbox and clients carry on."],
+  ['public','Public mode','',()=>!!(pub&&pub.enabled),'Anyone can read opted-in members\' public notes','Only members can use this relay'],
+  ['tor','Tor','aggregator',d=>d.tor,'Fetching from other relays through Tor','Connecting to other relays directly'],
+  ['wot','Web-of-trust inbox','advanced',d=>d.wotInbox,'Only people members trust reach their inboxes','Anyone can reach members\' inboxes'],
+  ['pause','Pause fetching','advanced',d=>!!d.paused,'Not fetching from other relays. Clients and the outbox carry on','Fetching from other relays'],
 ];
-let quickNote='',quickBusy=false;
+let quickNote='',quickBusy=false,lastStats=null;
 function renderQuick(d){
+  if(d) lastStats=d; d=lastStats; if(!d) return;
   const owner=!d.scoped;
-  // The switches are the relay's, so only the owner sees them.
   $('qtoggles').hidden=!owner; if(!owner) return;
-  $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,tip])=>{ const v=!!on(d);
-    return `<div class="qt"><span class="tgl${v?' on':''}" role="switch" tabindex="${owner?0:-1}" aria-checked="${v}"${owner?'':' aria-disabled="true"'} aria-label="${esc(label)}" data-quick="${k}" title="${esc(tip)}"></span><span class="ql">${esc(label)}</span>${owner?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:''}</div>`; }).join('')
+  $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,yes,no])=>{ const v=!!on(d);
+    const stateText=k==='public'&&v&&pub&&pub.domain?'Serving at wss://'+pub.domain:(v?yes:no);
+    const link=tab?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:`<button class="qlink" type="button" data-pubcard>${pub&&pub.domain?'details':'set up'}</button>`;
+    return `<div class="qt${v?' on':''}${k==='pause'?' warn':''}"><div class="qth"><span class="ql" id="ql_${k}">${esc(label)}</span><span class="tgl${v?' on':''}" role="switch" tabindex="0" aria-checked="${v}" aria-labelledby="ql_${k}" data-quick="${k}"></span></div><p class="qs">${esc(stateText)}</p>${link}</div>`; }).join('')
     +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
 }
 async function flipQuick(t){
   if(quickBusy) return;
-  quickBusy=true; const key=t.dataset.quick, on=!t.classList.contains('on');
-  flip(t);
+  const key=t.dataset.quick, on=!t.classList.contains('on');
+  if(key==='public'){ togglePublic(); return; }
+  quickBusy=true; flip(t);
   try{
     const r=await fetch('/api/quick',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({key,on})});
     quickNote=r.ok?((await r.json()).note||''):'Error: '+await errText(r);
@@ -217,28 +221,32 @@ async function flipQuick(t){
   quickNote=quickNote==='applied live'?'':quickNote;
   quickBusy=false; await tick();
 }
+function showPubcard(){ pubOpen=true; if(pub) renderPublic(); const c=$('pubcard'); c.scrollIntoView({behavior:'smooth',block:'center'}); const f=$('pub_domain'); if(f) f.focus(); }
 $('qtoggles').addEventListener('click',e=>{
   const t=e.target.closest('.tgl[data-quick]');
-  if(t){ if(t.getAttribute('aria-disabled')!=='true') flipQuick(t); return; }
+  if(t){ flipQuick(t); return; }
+  if(e.target.closest('[data-pubcard]')){ showPubcard(); return; }
   const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab);
 });
 // ---- Public relay: the owner's public mode switch, each member's opt-in,
 // and torii in the member's relay lists (NIP-65 and NIP-17). Lists are
 // signed here with the member's signer; torii never holds a key.
-let pub=null,pubChecks=null,pubBusy=false;
+let pub=null,pubChecks=null,pubBusy=false,pubOpen=false;
 async function loadPublic(){
   try{ const r=await fetch('/api/public'); if(!r.ok){ $('pubcard').hidden=true; return; } pub=await r.json(); }catch(e){ return; }
-  renderPublic();
+  renderPublic(); renderQuick(null);
 }
 function pubSay(msg,bad){ const n=$('pubnote'); n.textContent=msg||''; n.style.color=bad?'var(--shu-ink)':'var(--dim)'; }
 function renderPublic(){
   const owner=role==='owner';
   let h='';
-  if(owner){
-    h+=`<div class="pubrow"><span class="tgl${pub.enabled?' on':''}" id="pub_on" role="switch" tabindex="0" aria-checked="${pub.enabled}" aria-label="Public mode"></span><span>Public mode</span>`
-      +`<input class="field" id="pub_domain" aria-label="Public domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
+  // Until the owner sets public mode up, the card waits behind the "set up" link.
+  if(owner&&(pub.enabled||pub.domain||pubOpen)){
+    h+=`<div class="pubrow"><label class="lab" for="pub_domain" style="margin:0">Domain</label>`
+      +`<input class="field" id="pub_domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
+      +(pub.enabled?`<button class="btn" id="pub_save">Save</button>`:'')
       +`<button class="btn" id="pub_check"${pub.domain?'':' disabled'}>Check</button></div>`
-      +`<p class="hint">Anyone can read the public notes of members who opt in. Everything else stays private.${pub.enabled?'':pub.docker?' To set up, forward ports 80 and 443 and run <code>docker compose --profile public up -d</code>.':' Needs a TLS proxy in front (see PUBLIC-DEPLOYMENT.md).'}</p>`;
+      +`<p class="hint">${pub.enabled?'Public mode is on. Turn it off in the controls above.':'Set the domain, then turn on public mode in the controls above.'}${pub.enabled?'':pub.docker?' To set up, forward ports 80 and 443 and run <code>docker compose --profile public up -d</code>.':' Needs a TLS proxy in front (see PUBLIC-DEPLOYMENT.md).'}</p>`;
     if(pubChecks) h+=`<ul class="pubchecks">${pubChecks.map(s=>`<li class="${s.ok===true?'ok':s.ok===false?'bad':'skip'}"><b>${esc(s.step)}</b> ${esc(s.detail||(s.ok===null?'not checked':''))}</li>`).join('')}</ul>`;
   }
   if(pub.enabled&&pub.url){
@@ -298,15 +306,24 @@ async function runPubCheck(){
   catch(e){ pubSay(e.message,true); }
   renderPublic();
 }
-$('pubcard').addEventListener('click',e=>{
-  const id=(e.target.closest('[id]')||{}).id;
-  if(id==='pub_on') pubAct(async()=>{
-    const on=!pub.enabled, domain=$('pub_domain').value.trim();
-    if(on&&!domain&&!pub.domain) throw new Error('Type your domain first, such as relay.example.com.');
+// The public mode switch lives in the relay controls; the domain is typed
+// in the public card below them.
+function togglePublic(){
+  if(!pub) return;
+  pubAct(async()=>{
+    const on=!pub.enabled, field=$('pub_domain'), domain=field?field.value.trim():'';
+    if(on&&!domain&&!pub.domain){ showPubcard(); throw new Error('Type your domain first, such as relay.example.com.'); }
     pubSay(await pubPost({on,domain})||'');
     if(on){ pub.domain=domain||pub.domain; setTimeout(runPubCheck,0); } else { pubChecks=null; pubSay('Public mode is off. Members are reminded to take it out of their relay lists.'); }
   });
-  else if(id==='pub_check') pubAct(runPubCheck);
+}
+$('pubcard').addEventListener('click',e=>{
+  const id=(e.target.closest('[id]')||{}).id;
+  if(id==='pub_save') pubAct(async()=>{
+    const domain=$('pub_domain').value.trim(); if(!domain) throw new Error('Type your domain, such as relay.example.com.');
+    pubSay(await pubPost({on:true,domain})||'Saved.'); pub.domain=domain; setTimeout(runPubCheck,0);
+  });
+  if(id==='pub_check') pubAct(runPubCheck);
   else if(id==='pub_me') pubAct(async()=>{
     const on=!pub.me; await pubPost({me:on});
     if(on&&signer()){ pubSay('Signing your relay lists…'); await editLists(pub.url,true); pubSay('Your public notes are served here, and your relay lists name it.'); }

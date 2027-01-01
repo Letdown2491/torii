@@ -109,6 +109,9 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert!(acts["relays"].as_str().unwrap().contains("published"), "the relay list wasn't published: {acts}");
     assert!(acts["settings"].as_str().unwrap().starts_with('✓'), "settings didn't save: {acts}");
     assert!(acts["export"].as_str().unwrap().ends_with(".jsonl"), "no export: {acts}");
+    assert_eq!(acts["publicSetup"], true, "\"set up\" didn't open the public card: {acts}");
+    assert_eq!(acts["paused"], true, "the pause tile didn't turn on: {acts}");
+    assert_eq!(acts["resumed"], true, "the pause tile didn't turn off: {acts}");
     assert_eq!(acts["cardGone"], true, "the deleted note's card stayed: {acts}");
     assert_eq!(acts["deleted"], 1, "the server didn't delete the note: {acts}");
 
@@ -119,4 +122,5 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert!(r["tabs"].as_array().unwrap().iter().any(|t| t == "relays"), "a member can't reach their relays: {r}");
     assert!(r["actions"]["relays"].as_str().unwrap().contains("published"), "the member's relay list wasn't published: {r}");
     assert!(r["actions"].get("settings").is_none(), "a member saved the relay's settings: {r}");
+    assert!(r["actions"].get("paused").is_none(), "a member saw the relay controls: {r}");
 }
