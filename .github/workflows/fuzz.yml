@@ -1,0 +1,70 @@
+name: Fuzz
+
+# The fuzz targets in fuzz/: a short run on pull requests that touch a
+# parser, and a long one every week. A crash fails the run and its input is
+# kept as an artifact (fuzz/artifacts/<target>/crash-*), to check in as a
+# regression test once fixed.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - "Cargo.lock"
+      - "crates/torii-store/src/**"
+      - "crates/torii/src/conn.rs"
+      - "crates/torii/src/fuzz.rs"
+      - "crates/torii/src/nip86.rs"
+      - "crates/torii/src/nip98.rs"
+      - "crates/torii/src/pool.rs"
+      - "crates/torii/src/scope/**"
+      - "crates/torii/src/dashboard/auth.rs"
+      - "crates/torii/src/dashboard/member.rs"
+      - "crates/torii/src/dashboard/unzip.rs"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "600"
+
+permissions:
+  contents: read
+
+env:
+  # cargo fuzz needs nightly. Pinned, so a new nightly can't break the run;
+  # fuzz/run.sh uses the same one.
+  FUZZ_TOOLCHAIN: nightly-2026-12-15
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          cargo install --locked cargo-fuzz --version 0.13.1
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+
+      # 30 s a target on pull requests (about three minutes in all), 20
+      # minutes a target on the weekly run.
+      - name: Fuzz every target
+        env:
+          SECONDS_EACH: ${{ github.event_name == 'pull_request' && '30' || github.event.inputs.seconds || '1200' }}
+        run: fuzz/run.sh
+
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 30

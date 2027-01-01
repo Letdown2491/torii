@@ -17,7 +17,7 @@ fn err(msg: impl Into<String>) -> Value {
 }
 
 /// The NIP-98 event in an `Authorization: Nostr <base64>` header.
-fn auth_event(headers: &HeaderMap) -> Result<Event, &'static str> {
+pub(crate) fn auth_event(headers: &HeaderMap) -> Result<Event, &'static str> {
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())

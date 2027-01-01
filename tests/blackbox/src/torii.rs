@@ -410,6 +410,11 @@ impl Torii {
         }
     }
 
+    /// The running process's id, for reading its `/proc` entries.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|c| c.id())
+    }
+
     pub fn ws_url(&self) -> String {
         format!("ws://127.0.0.1:{}", self.port)
     }

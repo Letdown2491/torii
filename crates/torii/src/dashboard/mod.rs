@@ -10,6 +10,9 @@ mod public;
 mod settings;
 mod unzip;
 
+#[cfg(fuzzing)]
+pub(crate) use member::import_file;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

@@ -20,7 +20,7 @@ use super::auth::Role;
 use super::{Dash, json_ok, text_error};
 use crate::config::Config;
 use crate::outbox::parse_relay_list;
-use crate::scope::{InboxVerdict, Member};
+use crate::scope::{InboxVerdict, Member, View};
 use crate::util::Locked as _;
 
 const MAX_IMPORT_EVENTS: usize = 100_000;
@@ -592,79 +592,7 @@ pub async fn file_import(
     };
     let view = d.app.view.clone();
     let stats = d.app.ingest_stats.clone();
-    let counts = tokio::task::spawn_blocking(move || {
-        let mut c = ImportCounts::default();
-        // Whether to go on: false once the import is cut short.
-        let mut load = |lines: &[u8], keep: &dyn Fn(&Event) -> bool| -> bool {
-            let mut at = 0;
-            let mut stream = serde_json::Deserializer::from_slice(lines).into_iter::<Event>();
-            while let Some(ev) = stream.next() {
-                if c.imported + c.duplicate + c.invalid + c.failed + c.skipped >= MAX_IMPORT_EVENTS
-                {
-                    c.truncated = true;
-                    break;
-                }
-                // A line that isn't an event: count it, and carry on from the
-                // next line that starts one.
-                let Ok(ev) = ev else {
-                    c.invalid += 1;
-                    // byte_offset is the end of the last good event: the
-                    // broken one starts at the next non-space byte.
-                    let end = at + stream.byte_offset();
-                    let bad = lines[end..]
-                        .iter()
-                        .position(|b| !b.is_ascii_whitespace())
-                        .map_or(lines.len(), |i| end + i);
-                    let from = bad + 1;
-                    let Some(next) = next_object(lines, from) else {
-                        break;
-                    };
-                    at = next;
-                    stream = serde_json::Deserializer::from_slice(&lines[at..]).into_iter();
-                    continue;
-                };
-                if !keep(&ev) {
-                    c.skipped += 1;
-                    continue;
-                }
-                if ev.verify().is_err() {
-                    c.invalid += 1;
-                    continue;
-                }
-                match view.ingest_outcome(&ev) {
-                    crate::scope::Ingested::New => {
-                        stats.record();
-                        c.imported += 1;
-                    }
-                    crate::scope::Ingested::Skipped => c.duplicate += 1,
-                    crate::scope::Ingested::Failed(e) => {
-                        c.failed += 1;
-                        c.error.get_or_insert(e);
-                    }
-                }
-            }
-            !c.truncated
-        };
-        if super::unzip::is_zip(&body) {
-            // A Haven backup: one JSON-lines file per relay (see haven_keeps).
-            let r = super::unzip::for_each(
-                &body,
-                |n| HAVEN_RELAYS.iter().any(|r| n == format!("{r}.jsonl")),
-                HAVEN_LIMITS,
-                |name, lines| {
-                    let relay = name.trim_end_matches(".jsonl");
-                    load(lines, &|ev| haven_keeps(relay, ev, pk))
-                },
-            );
-            if let Err(e) = r {
-                c.error.get_or_insert(e);
-            }
-        } else {
-            load(&body, &|_| true);
-        }
-        c
-    })
-    .await;
+    let counts = tokio::task::spawn_blocking(move || import_file(&body, pk, &view, &stats)).await;
     match counts {
         Ok(c) => json_ok(c),
         Err(e) => text_error(
@@ -672,6 +600,86 @@ pub async fn file_import(
             &format!("the import stopped: {e}"),
         ),
     }
+}
+
+/// What [`file_import`] does with the upload, once it has checked who sent
+/// it: JSON lines, or a Haven backup (a ZIP of them), into the store as
+/// `pk`'s import.
+pub(crate) fn import_file(
+    body: &[u8],
+    pk: PublicKey,
+    view: &View,
+    stats: &crate::stats::IngestStats,
+) -> ImportCounts {
+    let mut c = ImportCounts::default();
+    // Whether to go on: false once the import is cut short.
+    let mut load = |lines: &[u8], keep: &dyn Fn(&Event) -> bool| -> bool {
+        let mut at = 0;
+        let mut stream = serde_json::Deserializer::from_slice(lines).into_iter::<Event>();
+        while let Some(ev) = stream.next() {
+            if c.imported + c.duplicate + c.invalid + c.failed + c.skipped >= MAX_IMPORT_EVENTS {
+                c.truncated = true;
+                break;
+            }
+            // A line that isn't an event: count it, and carry on from the
+            // next line that starts one.
+            let Ok(ev) = ev else {
+                c.invalid += 1;
+                // byte_offset is the end of the last good event: the
+                // broken one starts at the next non-space byte.
+                let end = at + stream.byte_offset();
+                let bad = lines[end..]
+                    .iter()
+                    .position(|b| !b.is_ascii_whitespace())
+                    .map_or(lines.len(), |i| end + i);
+                let from = bad + 1;
+                let Some(next) = next_object(lines, from) else {
+                    break;
+                };
+                at = next;
+                stream = serde_json::Deserializer::from_slice(&lines[at..]).into_iter();
+                continue;
+            };
+            if !keep(&ev) {
+                c.skipped += 1;
+                continue;
+            }
+            if ev.verify().is_err() {
+                c.invalid += 1;
+                continue;
+            }
+            match view.ingest_outcome(&ev) {
+                crate::scope::Ingested::New => {
+                    stats.record();
+                    c.imported += 1;
+                }
+                crate::scope::Ingested::Skipped => c.duplicate += 1,
+                crate::scope::Ingested::Failed(e) => {
+                    c.failed += 1;
+                    c.error.get_or_insert(e);
+                }
+            }
+        }
+        !c.truncated
+    };
+    if super::unzip::is_zip(body) {
+        // A Haven backup: one JSON-lines file per relay (see haven_keeps).
+        let r = super::unzip::for_each(
+            body,
+            |n| HAVEN_RELAYS.iter().any(|r| n == format!("{r}.jsonl")),
+            HAVEN_LIMITS,
+            |name, lines| {
+                let relay = name.trim_end_matches(".jsonl");
+                load(lines, &|ev| haven_keeps(relay, ev, pk))
+            },
+        );
+        if let Err(e) = r {
+            c.error.get_or_insert(e);
+        }
+    } else {
+        load(body, &|_| true);
+    }
+    c
 }
 
 /// Haven's relays whose backups torii reads. Its `blossom.jsonl` is a blob
@@ -728,7 +736,7 @@ fn next_object(lines: &[u8], from: usize) -> Option<usize> {
 /// `failed` events the store refused, with the first reason; `skipped`
 /// events a Haven backup held that aren't this member's to bring.
 #[derive(Serialize, Default)]
-struct ImportCounts {
+pub(crate) struct ImportCounts {
     imported: usize,
     duplicate: usize,
     invalid: usize,

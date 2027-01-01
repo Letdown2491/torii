@@ -215,43 +215,45 @@ pub fn decode(d: &[u8]) -> Option<Event> {
     ))
 }
 
+/// The 0.38 encoder (betterbinary.Marshal), for building test records and
+/// for the fuzz target that checks [`decode`] against it.
+#[cfg(any(test, fuzzing))]
+pub fn encode(ev: &Event) -> Vec<u8> {
+    let mut b = vec![0u8];
+    b.extend((ev.kind.as_u16()).to_le_bytes());
+    b.extend((ev.created_at.as_secs() as u32).to_le_bytes());
+    b.extend(ev.id.as_bytes());
+    b.extend(ev.pubkey.to_bytes());
+    b.extend(ev.sig.as_bytes());
+    let tags: Vec<Vec<String>> = ev.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    let mut body = Vec::new();
+    let mut offsets = Vec::new();
+    let mut off = 4 + tags.len() * 2;
+    for t in &tags {
+        offsets.push(off as u16); // wraps, as in Go
+        body.push(t.len() as u8);
+        let mut n = 1;
+        for item in t {
+            body.extend((item.len() as u16).to_le_bytes());
+            body.extend(item.as_bytes());
+            n += 2 + item.len();
+        }
+        off += n;
+    }
+    b.extend((off as u16).to_le_bytes());
+    b.extend((tags.len() as u16).to_le_bytes());
+    for o in offsets {
+        b.extend(o.to_le_bytes());
+    }
+    b.extend(body);
+    b.extend((ev.content.len() as u16).to_le_bytes());
+    b.extend(ev.content.as_bytes());
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The 0.38 encoder (betterbinary.Marshal), for building test records.
-    fn encode(ev: &Event) -> Vec<u8> {
-        let mut b = vec![0u8];
-        b.extend((ev.kind.as_u16()).to_le_bytes());
-        b.extend((ev.created_at.as_secs() as u32).to_le_bytes());
-        b.extend(ev.id.as_bytes());
-        b.extend(ev.pubkey.to_bytes());
-        b.extend(ev.sig.as_bytes());
-        let tags: Vec<Vec<String>> = ev.tags.iter().map(|t| t.as_slice().to_vec()).collect();
-        let mut body = Vec::new();
-        let mut offsets = Vec::new();
-        let mut off = 4 + tags.len() * 2;
-        for t in &tags {
-            offsets.push(off as u16); // wraps, as in Go
-            body.push(t.len() as u8);
-            let mut n = 1;
-            for item in t {
-                body.extend((item.len() as u16).to_le_bytes());
-                body.extend(item.as_bytes());
-                n += 2 + item.len();
-            }
-            off += n;
-        }
-        b.extend((off as u16).to_le_bytes());
-        b.extend((tags.len() as u16).to_le_bytes());
-        for o in offsets {
-            b.extend(o.to_le_bytes());
-        }
-        b.extend(body);
-        b.extend((ev.content.len() as u16).to_le_bytes());
-        b.extend(ev.content.as_bytes());
-        b
-    }
 
     fn signed(kind: u16, content: &str, tags: Vec<Tag>) -> Event {
         EventBuilder::new(Kind::from(kind), content)
