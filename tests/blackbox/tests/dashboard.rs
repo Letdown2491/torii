@@ -555,3 +555,28 @@ async fn the_overview_shows_the_first_warm_up_until_it_ends() {
     let s = Dash::signed_in(&t, &owner).await.get("/api/stats").await.json();
     assert!(s.get("warmup").is_none(), "the warm-up came back after a restart: {s}");
 }
+
+/// The Overview's connect panel lists the clients that signed in as the
+/// member lately (#7), by User-Agent, and only the member's own.
+#[tokio::test]
+async fn members_see_their_own_recent_clients() {
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a, &b])).await;
+    let da = Dash::signed_in(&t, &a).await;
+    assert_eq!(da.get("/api/stats").await.json()["clients"], json!([]), "a client before any signed in");
+
+    let mut c = Client::connect_with(&t.ws_url(), &[("User-Agent", "Amethyst/1.0")]).await.unwrap();
+    assert!(c.auth(&a).await.unwrap().0);
+    let _ = t.authed(&b).await;
+    let clients = da.get("/api/stats").await.json()["clients"].clone();
+    let list = clients.as_array().unwrap();
+    assert_eq!(list.len(), 1, "A sees another member's client, or none: {clients}");
+    assert_eq!(list[0]["agent"], "Amethyst/1.0");
+    assert!(list[0]["at"].as_u64().unwrap() > 0);
+
+    // The same client again moves up rather than filling the list.
+    let mut again = Client::connect_with(&t.ws_url(), &[("User-Agent", "Amethyst/1.0")]).await.unwrap();
+    assert!(again.auth(&a).await.unwrap().0);
+    assert_eq!(da.get("/api/stats").await.json()["clients"].as_array().unwrap().len(), 1);
+}

@@ -659,6 +659,8 @@ struct KindCount {
 #[serde(rename_all = "camelCase")]
 struct StatsResponse {
     name: String,
+    /// The signed-in account's last few clients on the relay.
+    clients: Vec<crate::conn::RecentClient>,
     owner: String,
     service_url: String,
     onion: String,
@@ -748,6 +750,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         members: cfg.member_keys().len(),
         ..Default::default()
     };
+    out.clients = d.app.clients.of(&pk);
     out.warmup = d.app.warmup.view(d.app.ingest_stats.ingested());
     let view = d.app.view.clone();
     if Role::of(&cfg, &pk) < Role::Owner {
@@ -916,7 +919,17 @@ async fn settings(
         Err(r) => return r,
     };
     if method != Method::POST {
-        return json_ok(settings::Settings::of(&cfg, d.app.view.wot_size(&pk)));
+        let keys: Vec<PublicKey> = cfg
+            .members
+            .iter()
+            .filter_map(|m| PublicKey::parse(&m.pubkey).ok())
+            .collect();
+        let cards = tokio::task::block_in_place(|| d.app.view.profile_cards(&keys));
+        let form = settings::Settings::of(&cfg, d.app.view.wot_size(&pk)).with_names(|k| {
+            let pk = PublicKey::parse(k).ok()?;
+            cards.get(&pk).and_then(crate::util::profile_name)
+        });
+        return json_ok(form);
     }
     if body.len() > 256 << 10 {
         return text_error(StatusCode::BAD_REQUEST, "bad request: body too large");

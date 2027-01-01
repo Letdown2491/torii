@@ -1,0 +1,13 @@
+{
+  "name": "torii-blackbox-js",
+  "private": true,
+  "type": "module",
+  "description": "Browser tests for the dashboard (dashboard_ui.mjs) and the dashboard's type check (npm run typecheck). The other scripts need nothing installed.",
+  "dependencies": {
+    "playwright-core": "1.66.1",
+    "typescript": "7.1.2"
+  },
+  "scripts": {
+    "typecheck": "tsc -p ../../../crates/torii/src/dashboard"
+  }
+}

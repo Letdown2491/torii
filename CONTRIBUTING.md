@@ -5,7 +5,7 @@ Thanks for your interest. torii is a small, deliberately plain codebase, and con
 ## What you need
 
 - Rust (stable) and a C compiler, for LMDB and the TLS library.
-- Node 22 or later, for the dashboard signer's tests.
+- Node 22 or later, for the dashboard's tests and its type check.
 - Optionally Docker, or Podman, to run torii with its Tor sidecar, or to run the test suite in a container without installing the rest.
 
 ## Build and test
@@ -26,6 +26,15 @@ The black-box suite in `tests/blackbox` starts the built binary and talks to it 
 `rust-toolchain.toml` pins the Rust version CI uses, and rustup picks it up on its own. The oldest Rust torii builds with is the `rust-version` in `Cargo.toml`, which CI checks too.
 
 When a change adds, removes or updates a dependency, regenerate `THIRD-PARTY-NOTICES` with `scripts/notices.sh` (it needs `cargo install --locked --features cli cargo-about`). CI fails when the file is out of date.
+
+The dashboard's JavaScript is served as written, with no build step, and CI type-checks it with TypeScript. Its browser test drives the page in Chromium through Playwright, and is skipped, saying so, when Playwright isn't installed. Both are pinned in `tests/blackbox/js`:
+
+```sh
+cd tests/blackbox/js && npm ci && npm run typecheck
+npx playwright-core install --with-deps chromium   # then run the suite as above
+```
+
+Set `TORII_UI_SHOTS=<folder>` when running the suite to save screenshots of every dashboard view, at desktop and phone widths, which helps when reviewing a change to the page.
 
 The suite's crate has its own `rustfmt.toml`, with wider lines than the rest, so format it with its own command as above.
 

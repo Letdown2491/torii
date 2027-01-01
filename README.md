@@ -101,20 +101,22 @@ Once it's done, the owner's dashboard says how many events moved, and offers to 
 
 ## The dashboard
 
-Open torii's address in a browser to get the dashboard; nostr clients get the relay at the same address. Sign in with a browser extension (NIP-07) or a remote signer (NIP-46): paste a `bunker://` URI, or scan the page's QR code with a phone signer such as Amber. Your key never reaches torii.
+Open torii's address in a browser to get the dashboard; nostr clients get the relay at the same address. Sign in with a browser extension (NIP-07) or a remote signer (NIP-46): paste a `bunker://` URI, or scan the page's QR code with a phone signer such as Amber. Your key never reaches torii. The account menu shows which signer you're signed in with. The dashboard works on phones as well as on a desktop.
 
 Every member gets:
 
-- **Overview:** the relay's addresses and your own numbers. Hover over a number to see what it counts. Switches show whether torii routes over Tor, filters inboxes by web of trust, and has paused fetching; the owner can flip them there. Right after setup it also shows what torii is doing while it fills in: finding the members' follows, looking up their relays and fetching recent history.
+- **Overview:** your own numbers, and how to connect a nostr client to torii, with its address to copy. Hover over a number to see what it counts. Right after setup it also shows what torii is doing while it fills in: finding the members' follows, looking up their relays and fetching recent history.
 - **Notifications:** what torii collected for you, searchable and paged. Remove what you don't want, or switch the web-of-trust filter off to see everything.
 - **Archive:** your own events, with whether each reached your relays. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
+- **Relays:** your relay lists, the outbox and inbox relays (NIP-65) and your DM relays (NIP-17). Saving signs the new list with your signer and publishes it.
 - **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
 - **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in. You can also bring everything from Haven here, from its backup file or from the running relay (see "Coming from Haven" below).
 
 The owner also gets:
 
+- **Overview switches:** whether torii routes over Tor, filters inboxes by web of trust, or has paused fetching, flipped right there, and the public mode switch.
 - **Sources:** every relay torii reads from and how much each delivers, what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now.
-- **Settings** (in the account menu): your relay lists (NIP-65 and NIP-17), which kinds torii gathers, retention, network access, and the switches for the web-of-trust filter, thread completion and the rest. Most changes apply straight away.
+- **Settings** (in the account menu): members, which kinds torii gathers, retention, network access, and the switches for the web-of-trust filter, thread completion and the rest. Every change applies straight away.
 
 The owner is the key set as `owner` under `[dashboard]` in the config, or the first member listed if that's empty.
 
