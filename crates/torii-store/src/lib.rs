@@ -687,9 +687,31 @@ impl Inner {
                 // worked out, but they lead nowhere once it's gone.
                 n += 1;
             }
+            // Keyed by id alone, so this one can go even without a body,
+            // and an expiry sweep never meets it again.
+            self.expiry.delete(&mut w, id.as_bytes())?;
         }
         w.commit()?;
         Ok(n)
+    }
+
+    /// Up to `limit` ids of events whose NIP-40 expiration is before `now`,
+    /// from the expiry index.
+    fn expired_ids(&self, now: u64, limit: usize) -> Result<Vec<EventId>> {
+        let r = self.env.read_txn()?;
+        let mut out = Vec::new();
+        for item in self.expiry.iter(&r)? {
+            if out.len() == limit {
+                break;
+            }
+            let (id, exp) = item?;
+            if let (Ok(id), Ok(exp)) = (<[u8; ID]>::try_from(id), <[u8; 8]>::try_from(exp))
+                && u64::from_be_bytes(exp) < now
+            {
+                out.push(EventId::from_byte_array(id));
+            }
+        }
+        Ok(out)
     }
 
     fn remove_in(&self, w: &mut RwTxn, ev: &Event) -> Result<()> {
@@ -1494,6 +1516,13 @@ impl Store {
         })
     }
 
+    /// Up to `limit` ids of stored events whose NIP-40 expiration is before
+    /// `now`. Reads only the expiry index, which holds just the events that
+    /// carry an expiration.
+    pub fn expired_ids(&self, now: u64, limit: usize) -> Result<Vec<EventId>> {
+        self.with(|i| i.expired_ids(now, limit))
+    }
+
     /// Delete events by id in one transaction. Missing ids are skipped.
     /// Returns how many were removed.
     pub fn delete(&self, ids: &[EventId]) -> Result<usize> {
@@ -2053,7 +2082,7 @@ fn upgrade_from_1(
         };
         db.put(w, key, val)?;
     }
-    eprintln!(
+    tracing::info!(
         "store: upgraded to schema {SCHEMA} in {:.1?}: {n} events read, {} index entries added",
         started.elapsed(),
         add.len()

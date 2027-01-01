@@ -132,8 +132,12 @@ fn pass_under(
             "gc: read the first {LIST_SCAN_CAP} member lists only; some listed events may age out"
         );
     }
-    let windows = cfg.retention_windows();
     let now = Timestamp::now().as_secs();
+    let expired = view.sweep_expired(now)?;
+    if expired > 0 {
+        tracing::info!("gc: deleted {expired} expired events (NIP-40)");
+    }
+    let windows = cfg.retention_windows();
     let mut deleted = 0;
     for (kind, days) in &windows {
         let cutoff = Timestamp::from(now.saturating_sub(days * DAY));
@@ -384,6 +388,50 @@ mod tests {
         assert!(
             json.contains(&kept.id.to_hex()) && !json.contains(&gone.id.to_hex()),
             "{json}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expired_events_are_swept_whoever_wrote_them() {
+        let dir = std::env::temp_dir().join(format!("torii-gc-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let member = Keys::generate();
+        let store = torii_store::Store::open(&dir, 1 << 26).unwrap();
+        let view = View::new(store, Access::new([member.public_key()]), 500, false);
+        let now = Timestamp::now().as_secs();
+        let note = |k: &Keys, expires: Option<u64>| {
+            let tags: Vec<Tag> = expires
+                .map(|t| Tag::expiration(Timestamp::from(t)))
+                .into_iter()
+                .collect();
+            EventBuilder::new(Kind::TextNote, "hi")
+                .tags(tags)
+                .finalize(k)
+                .unwrap()
+        };
+        let evs = [
+            note(&Keys::generate(), Some(now + 100)),
+            note(&member, Some(now + 100)),
+            note(&member, Some(now + 10_000)),
+            note(&member, None),
+        ];
+        for ev in &evs {
+            assert!(view.ingest(ev));
+        }
+        assert_eq!(
+            view.sweep_expired(now).unwrap(),
+            0,
+            "nothing has expired yet"
+        );
+        assert_eq!(view.count_kind(1), 4);
+        assert_eq!(view.sweep_expired(now + 200).unwrap(), 2);
+        assert!(!view.has(&evs[0].id) && !view.has(&evs[1].id));
+        assert!(view.has(&evs[2].id) && view.has(&evs[3].id));
+        assert_eq!(
+            view.sweep_expired(now + 200).unwrap(),
+            0,
+            "a second sweep found more"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

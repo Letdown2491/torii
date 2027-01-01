@@ -1009,6 +1009,24 @@ impl View {
         self.store.delete(ids)
     }
 
+    /// Delete events whose NIP-40 expiration is before `now`: they are
+    /// never served, so they only take up room. A thousand per
+    /// transaction. Returns how many went.
+    pub fn sweep_expired(&self, now: u64) -> Result<usize> {
+        const CHUNK: usize = 1000;
+        let mut gone = 0;
+        loop {
+            let ids = self.store.expired_ids(now, CHUNK)?;
+            if ids.is_empty() {
+                return Ok(gone);
+            }
+            gone += self.store.delete(&ids)?;
+            if ids.len() < CHUNK {
+                return Ok(gone);
+            }
+        }
+    }
+
     /// The event ids members' bookmark, pin and curation lists point at, kept
     /// past their window. At most `cap` lists are read.
     pub fn listed_ids(
