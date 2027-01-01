@@ -816,3 +816,80 @@ fn an_unopenable_store_left_by_a_swap_gives_way_to_the_original() {
         "the original was deleted"
     );
 }
+
+#[test]
+fn resizes_while_open() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let keys: Vec<Keys> = (0..2).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 24).unwrap();
+    let evs: Vec<Event> = (0..500).map(|_| plain_note(&mut rng, &keys)).collect();
+    store.save_many(&evs).unwrap();
+
+    store.resize(1 << 30).unwrap();
+    assert_eq!(store.map_bytes(), 1 << 30);
+    let more = plain_note(&mut rng, &keys);
+    store.save(&more).unwrap();
+    assert!(store.get(&more.id).unwrap().is_some());
+    assert!(store.get(&evs[0].id).unwrap().is_some());
+
+    // Smaller than the file already is: refused, and nothing changes.
+    assert!(store.resize(4096).is_err());
+    assert_eq!(store.map_bytes(), 1 << 30);
+    assert!(store.get(&more.id).unwrap().is_some());
+}
+
+#[test]
+fn relocates_while_open_and_keeps_writes_made_during_the_copy() {
+    let mut rng = StdRng::seed_from_u64(6);
+    let keys: Vec<Keys> = (0..4).map(|_| Keys::generate()).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("a/store"), dir.path().join("b/store"));
+    let store = Arc::new(Store::open(&from, 1 << 30).unwrap());
+    let evs: Vec<Event> = (0..3000).map(|_| plain_note(&mut rng, &keys)).collect();
+    store.save_many(&evs).unwrap();
+
+    // Writes keep coming while it moves.
+    let writer = {
+        let (store, keys) = (store.clone(), keys.clone());
+        std::thread::spawn(move || {
+            let mut rng = StdRng::seed_from_u64(7);
+            (0..200)
+                .map(|_| {
+                    let ev = plain_note(&mut rng, &keys);
+                    store.save(&ev).unwrap();
+                    ev.id
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    store.relocate(&to).unwrap();
+    let written = writer.join().unwrap();
+    assert_eq!(store.dir(), to);
+    for id in evs.iter().map(|e| e.id).chain(written.iter().copied()) {
+        assert!(store.get(&id).unwrap().is_some(), "{id} lost in the move");
+    }
+    // The old store is left for the caller, and the new one reopens.
+    assert!(from.join("data.mdb").exists());
+    let after = plain_note(&mut rng, &keys);
+    store.save(&after).unwrap();
+    Arc::into_inner(store).unwrap().close();
+    let store = Store::open(&to, 1 << 30).unwrap();
+    assert!(store.get(&after.id).unwrap().is_some());
+
+    // A target that already holds a store is refused.
+    let other = dir.path().join("c");
+    Store::open(&other, 1 << 24).unwrap().close();
+    assert!(store.relocate(&other).is_err());
+    assert_eq!(store.dir(), to);
+}
+
+/// A kind 1 note with unique content: never replaced, never expired.
+fn plain_note(rng: &mut StdRng, keys: &[Keys]) -> Event {
+    let k = keys.choose(rng).unwrap();
+    let n: u64 = rng.random();
+    EventBuilder::new(Kind::TextNote, format!("note {n}"))
+        .custom_created_at(Timestamp::from(1_700_000_000 + (n % 1_000_000)))
+        .finalize(k)
+        .unwrap()
+}

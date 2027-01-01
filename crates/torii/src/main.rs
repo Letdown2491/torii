@@ -8,6 +8,7 @@ mod dashboard;
 mod hydrate;
 mod ingest;
 mod kinds;
+mod listen;
 mod net;
 mod nip86;
 mod nip98;
@@ -97,6 +98,14 @@ pub struct AppState {
     pub gate: Arc<serve::Gate>,
     /// NIP-98 auth for the dashboard sign-in and NIP-86.
     pub nip98: nip98::Nip98,
+    /// The listeners, moved live when their addresses change. Set once
+    /// they're bound.
+    pub listeners: std::sync::OnceLock<Arc<listen::Listeners>>,
+    /// A `map_size_gb` or `data_dir` change being applied; one at a time.
+    storage_change: Arc<std::sync::Mutex<()>>,
+    /// What the last storage change said, for the owner's dashboard: why it
+    /// failed, or where the old data directory was left.
+    pub storage_notes: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl AppState {
@@ -131,12 +140,66 @@ impl AppState {
         Ok(())
     }
 
+    /// Move the store to a new `data_dir`, or give it a new `map_size_gb`,
+    /// in the background. Both copy or reopen the store while it serves.
+    fn apply_storage(&self, cfg: &Config) {
+        let (map, dir) = (cfg.map_size_gb << 30, cfg.data_dir.clone());
+        if self.view.map_bytes() == map as u64 && self.view.store_dir() == dir.join("store") {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (view, personal, reputation) = (
+            self.view.clone(),
+            self.personal.clone(),
+            self.reputation.clone(),
+        );
+        let (lock, notes) = (self.storage_change.clone(), self.storage_notes.clone());
+        rt.spawn_blocking(move || {
+            let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut said = Vec::new();
+            let from = view.store_dir();
+            let to = dir.join("store");
+            if from != to {
+                match move_data_dir(&view, &personal, &reputation, &from, &dir) {
+                    Ok(()) => {
+                        let old = from.parent().unwrap_or(&from).display().to_string();
+                        eprintln!("settings: data moved to {}, applied live", dir.display());
+                        said.push(format!(
+                            "data_dir moved to {}. The old copy at {old} is no longer used and can be deleted.",
+                            dir.display()
+                        ));
+                    }
+                    Err(e) => {
+                        eprintln!("settings: can't move the data to {}: {e}", dir.display());
+                        said.push(format!("data_dir: can't move the data to {}: {e}", dir.display()));
+                    }
+                }
+            }
+            if view.map_bytes() != map as u64 {
+                match view.resize_store(map) {
+                    Ok(()) => eprintln!("settings: map_size_gb now {}, applied live", map >> 30),
+                    Err(e) => {
+                        eprintln!("settings: can't change map_size_gb: {e}");
+                        said.push(format!("map_size_gb: {e}"));
+                    }
+                }
+            }
+            *notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = said;
+        });
+    }
+
     /// Put a new config into effect: the member list, the WoT filter switch,
     /// the discovery relays, a fresh resolve and trust load, and Tor. Other
     /// settings are read where they're used; those that need a restart are
     /// listed in config.example.toml.
     fn apply(&self, cfg: &Config) {
         self.view.set_members(cfg.member_keys());
+        self.view.set_max_limit(cfg.max_query_limit);
+        self.own.reconfigure(cfg);
+        self.gate
+            .reconfigure(cfg.max_conns_per_ip as usize, cfg.proxies.clone());
         self.view.set_wot_inbox(cfg.ingest.wot_inbox != Some(false));
         self.outbox.set_discovery(cfg.discovery_relays());
         // Tor routing, on, off or to another proxy: connections that went
@@ -155,6 +218,14 @@ impl AppState {
                 ),
             }
         }
+        if let (Some(l), Ok(rt)) = (
+            self.listeners.get().cloned(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            let cfg = cfg.clone();
+            rt.spawn(async move { l.apply(&cfg).await });
+        }
+        self.apply_storage(cfg);
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();
         eprintln!("settings: reloaded and applied live");
@@ -306,7 +377,7 @@ async fn root(
     if let Ok(ws) = ws {
         let ticket = ticket.map(|axum::Extension(t)| t);
         // Through a trusted proxy, the client is the address it forwards.
-        let client = state.cfg.proxies.client_ip(peer.ip(), &headers);
+        let client = state.config().proxies.client_ip(peer.ip(), &headers);
         if let Some(t) = &ticket
             && client != peer.ip().to_canonical()
         {
@@ -336,8 +407,8 @@ async fn root(
             "limitation": {
                 "auth_required": true,
                 "restricted_writes": true,
-                "max_limit": state.cfg.max_query_limit,
-                "default_limit": state.cfg.max_query_limit,
+                "max_limit": state.view.max_limit(),
+                "default_limit": state.view.max_limit(),
                 "max_message_length": MAX_MESSAGE_BYTES,
                 "max_subscriptions": conn::limits::SUBSCRIPTIONS,
                 "max_filters": conn::limits::FILTERS,
@@ -360,7 +431,7 @@ async fn root(
         )
             .into_response();
     }
-    if state.cfg.dashboard.listen_addr.is_empty() {
+    if state.config().dashboard.listen_addr.trim().is_empty() {
         return dashboard::index();
     }
     (StatusCode::OK, "torii: connect with a nostr client").into_response()
@@ -422,7 +493,7 @@ async fn upgrade_from_0_38(
         });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        serve::serve(listener, waiting, gate, false, async {
+        serve::serve(listener, waiting, gate, serve::Port::Relay, async {
             let _ = stopped.await;
         })
         .await
@@ -450,8 +521,49 @@ async fn upgrade_from_0_38(
 }
 
 /// A browser's CORS preflight for the relay URL.
+/// The dashboard's routes on the relay port answer only while it has no
+/// address of its own.
+async fn dashboard_here(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.config().dashboard.listen_addr.trim().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
 async fn preflight() -> Response {
     (StatusCode::NO_CONTENT, cors()).into_response()
+}
+
+/// Move torii's data to `to` while it serves: the store as a compacted copy,
+/// then the small state files, which are written fresh from memory there.
+/// The old directory is left in place.
+fn move_data_dir(
+    view: &View,
+    personal: &personal::Personal,
+    reputation: &profile::Reputation,
+    from_store: &std::path::Path,
+    to: &std::path::Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(to)?;
+    view.relocate_store(&to.join("store"))?;
+    // Files torii keeps beside the store that nothing holds in memory (the
+    // warm-up marker, the 0.38 move's progress): copied as they are.
+    if let Some(from) = from_store.parent() {
+        for e in std::fs::read_dir(from)?.flatten() {
+            let (path, name) = (e.path(), e.file_name());
+            if path.is_file() && !to.join(&name).exists() {
+                let _ = std::fs::copy(&path, to.join(&name));
+            }
+        }
+    }
+    personal.relocate(to);
+    reputation.relocate(to.join(profile::REPUTATION_FILE));
+    let _ = personal::save_atomic(&personal.trust_path(), &view.trust_json());
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -576,6 +688,9 @@ async fn run() -> anyhow::Result<()> {
         threads: Arc::default(),
         gate: gate.clone(),
         nip98: nip98::Nip98::default(),
+        listeners: std::sync::OnceLock::new(),
+        storage_change: Arc::default(),
+        storage_notes: Arc::default(),
         reputation: Arc::new(profile::Reputation::load(
             cfg.data_dir.join(profile::REPUTATION_FILE),
         )),
@@ -612,69 +727,51 @@ async fn run() -> anyhow::Result<()> {
 
     // The dashboard shares the relay port unless it has an address of its own,
     // which keeps the sign-in and settings off a public relay port.
-    let mut app = Router::new()
-        .route("/", get(root).post(management).options(preflight))
-        .route("/healthz", get(dashboard::health))
-        .with_state(state.clone());
-    if cfg.dashboard.listen_addr.is_empty() {
-        app = app.merge(dashboard::router(state.clone()));
-    } else {
-        let (s, addr) = (state.clone(), cfg.dashboard.listen_addr.clone());
-        tokio::spawn(async move {
-            if let Err(e) = dashboard::serve_apart(s, addr).await {
-                eprintln!("dashboard: {e}");
-                std::process::exit(1);
-            }
-        });
-    }
-    let shutdown_state = state.clone();
-    let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
-    eprintln!(
-        "torii {} listening on {}",
-        env!("CARGO_PKG_VERSION"),
-        cfg.listen_addr
+    // The dashboard's routes are on the relay port too, where they answer
+    // only while the dashboard has no address of its own; moving it needs no
+    // new router.
+    let relay_app =
+        Router::new()
+            .route("/", get(root).post(management).options(preflight))
+            .route("/healthz", get(dashboard::health))
+            .with_state(state.clone())
+            .merge(dashboard::router(state.clone()).route_layer(
+                axum::middleware::from_fn_with_state(state.clone(), dashboard_here),
+            ));
+    let listeners = listen::Listeners::new(
+        gate.clone(),
+        relay_app,
+        dashboard::own_router(state.clone()),
     );
-    if let Some(addr) = cfg.tor.onion_listen() {
-        let onion = tokio::net::TcpListener::bind(&addr).await?;
-        eprintln!("tor: onion listener on {addr}, each circuit counted on its own");
-        let (app, gate) = (app.clone(), gate.clone());
-        tokio::spawn(async move {
-            if let Err(e) = serve::serve(onion, app, gate, true, std::future::pending()).await {
-                eprintln!("tor: onion listener failed: {e}");
-            }
-        });
+    listeners.start(&cfg).await?;
+    let _ = state.listeners.set(listeners.clone());
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
-    serve::serve(listener, app, gate, false, async move {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    eprintln!("torii: shutting down");
+    // A second signal, or a shutdown that overruns, ends it at once.
+    tokio::spawn(async move {
         tokio::select! {
-            _ = term.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => eprintln!("torii: second signal, exiting now"),
+            _ = tokio::signal::ctrl_c() => eprintln!("torii: second signal, exiting now"),
+            _ = tokio::time::sleep(SHUTDOWN_DEADLINE) => eprintln!("torii: shutdown took too long, exiting now"),
         }
-        eprintln!("torii: shutting down");
-        // A second signal, or a shutdown that overruns, ends it at once.
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = term.recv() => eprintln!("torii: second signal, exiting now"),
-                _ = tokio::signal::ctrl_c() => eprintln!("torii: second signal, exiting now"),
-                _ = tokio::time::sleep(SHUTDOWN_DEADLINE) => eprintln!("torii: shutdown took too long, exiting now"),
-            }
-            std::process::exit(1);
-        });
-        // Save what's only written on a timer, so a restart loses nothing.
-        let s = shutdown_state;
+        std::process::exit(1);
+    });
+    // Save what's only written on a timer, so a restart loses nothing.
+    let save = |s: &AppState| {
         tokio::task::block_in_place(|| {
-            thread::flush(&s);
+            thread::flush(s);
             s.reputation.save();
             s.personal.save_blasts();
-        });
-    })
-    .await?;
+        })
+    };
+    save(&state);
+    listeners.stop().await;
     // Again, for what connections changed while they drained.
-    tokio::task::block_in_place(|| {
-        thread::flush(&state);
-        state.reputation.save();
-        state.personal.save_blasts();
-    });
+    save(&state);
     Ok(())
 }

@@ -169,7 +169,7 @@ async fn same_origin_writes(
     match h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         Some(origin) => {
             let host = h.get(header::HOST).and_then(|v| v.to_str().ok());
-            if !same_origin(origin, host, &d.app.cfg.service_url) {
+            if !same_origin(origin, host, &d.app.config().service_url) {
                 return refuse("cross-origin request refused");
             }
         }
@@ -419,7 +419,7 @@ impl Dash {
 /// in `warnings`: torii serves, but without the events it didn't move.
 pub async fn health(State(app): State<Arc<AppState>>) -> Response {
     let mut out = json!({"status": "ok"});
-    if let Some(p) = crate::upgrade::progress(&app.cfg.data_dir)
+    if let Some(p) = crate::upgrade::progress(&app.config().data_dir)
         && !p.done
         && let Some(why) = p.short_of_disk.or(p.last_error)
     {
@@ -784,6 +784,17 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.upgrade = crate::upgrade::status(&cfg.data_dir);
     out.config_warnings = cfg.warnings.clone();
     out.config_warnings.extend(cfg.cap_warning());
+    if let Some(l) = d.app.listeners.get() {
+        out.config_warnings.extend(l.errors());
+    }
+    out.config_warnings.extend(
+        d.app
+            .storage_notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned(),
+    );
     out.relay_rows = Some(
         rows.into_iter()
             .map(|st| {
@@ -869,7 +880,7 @@ async fn control(
         // The 0.38 store, after the upgrade moved everything out of it.
         "delete-old-store" => {
             return match tokio::task::block_in_place(|| {
-                crate::upgrade::delete_old(&d.app.cfg.data_dir)
+                crate::upgrade::delete_old(&d.app.config().data_dir)
             }) {
                 Ok(bytes) => json_ok(json!({"status": "deleted", "bytes": bytes})),
                 Err(e) => text_error(StatusCode::CONFLICT, &e),
@@ -1031,15 +1042,10 @@ fn set_env_var(path: &str, key: &str, value: &str) -> std::io::Result<()> {
 }
 
 /// Serve the dashboard on its own address (`[dashboard] listen_addr`).
-pub async fn serve_apart(app: Arc<AppState>, addr: String) -> anyhow::Result<()> {
-    let gate = app.gate.clone();
-    let router = router(app).route("/", axum::routing::get(|| async { index() }));
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    eprintln!(
-        "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
-    );
-    crate::serve::serve(listener, router, gate, false, std::future::pending()).await?;
-    Ok(())
+/// The routes of the dashboard's own listener (`[dashboard] listen_addr`):
+/// the page at `/` as well as its API.
+pub fn own_router(app: Arc<AppState>) -> Router {
+    router(app).route("/", axum::routing::get(|| async { index() }))
 }
 
 #[cfg(test)]

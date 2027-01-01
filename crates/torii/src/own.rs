@@ -33,14 +33,38 @@ use crate::util::Locked as _;
 const IFACE_TTL: Duration = Duration::from_secs(60);
 
 pub struct OwnHosts {
+    /// What the config names; a settings change replaces it live.
+    conf: std::sync::RwLock<Conf>,
+    in_container: bool,
+    cache: Mutex<Cache>,
+}
+
+/// The addresses the config names.
+struct Conf {
     /// private_hosts, lowercased.
     named: Vec<String>,
     /// service_url's host and port: the one address torii may be announced
     /// at.
     public: Option<(String, u16)>,
     onion_file: String,
-    in_container: bool,
-    cache: Mutex<Cache>,
+}
+
+impl Conf {
+    fn from(cfg: &Config) -> Self {
+        let mut named: Vec<String> = Vec::new();
+        for h in &cfg.private_hosts {
+            if let Some(h) = host_of(h)
+                && !named.contains(&h)
+            {
+                named.push(h);
+            }
+        }
+        Self {
+            named,
+            public: host_of(&cfg.service_url).zip(port_of(&cfg.service_url)),
+            onion_file: cfg.tor.onion_file.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,22 +76,36 @@ struct Cache {
 
 impl OwnHosts {
     pub fn new(cfg: &Config) -> Self {
-        let mut named: Vec<String> = Vec::new();
-        for h in &cfg.private_hosts {
-            if let Some(h) = host_of(h)
-                && !named.contains(&h)
-            {
-                named.push(h);
-            }
-        }
         Self {
-            public: host_of(&cfg.service_url).zip(port_of(&cfg.service_url)),
-            named,
-            onion_file: cfg.tor.onion_file.clone(),
+            conf: std::sync::RwLock::new(Conf::from(cfg)),
             in_container: std::path::Path::new("/.dockerenv").exists()
                 || std::path::Path::new("/run/.containerenv").exists(),
             cache: Mutex::default(),
         }
+    }
+
+    /// Take `service_url`, `private_hosts` and the onion file from a new
+    /// config, at once: sign-ins signed for the old addresses are refused
+    /// from here on.
+    pub fn reconfigure(&self, cfg: &Config) {
+        let next = Conf::from(cfg);
+        let mut conf = self
+            .conf
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if conf.onion_file != next.onion_file {
+            // Read the new file at the next look.
+            let mut c = self.cache.locked();
+            c.onion = None;
+            c.read = None;
+        }
+        *conf = next;
+    }
+
+    fn conf(&self) -> std::sync::RwLockReadGuard<'_, Conf> {
+        self.conf
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Is `url` (or a bare host) one of torii's, for signing in? A private
@@ -77,6 +115,7 @@ impl OwnHosts {
             return false;
         };
         let public = self
+            .conf()
             .public
             .as_ref()
             .is_some_and(|(ph, pp)| *ph == h && port_of(url).is_none_or(|p| p == *pp));
@@ -84,8 +123,8 @@ impl OwnHosts {
     }
 
     /// The public address's host.
-    fn public_host(&self) -> Option<&str> {
-        self.public.as_ref().map(|(h, _)| h.as_str())
+    fn public_host(&self) -> Option<String> {
+        self.conf().public.as_ref().map(|(h, _)| h.clone())
     }
 
     /// Is this host (lowercase, no port, IPv6 without brackets) one of
@@ -101,21 +140,27 @@ impl OwnHosts {
     /// Is this one of torii's addresses other than the public `service_url`?
     /// Those are never announced: a relay list naming one isn't forwarded.
     pub fn is_private_url(&self, url: &str) -> bool {
-        host_of(url).is_some_and(|h| self.public_host() != Some(&h) && self.is_private_host(&h))
+        host_of(url)
+            .is_some_and(|h| self.public_host().as_ref() != Some(&h) && self.is_private_host(&h))
     }
 
     /// Should a relay URL be skipped as torii itself? Any port of torii's
     /// hosts counts. Loopback doesn't: the SSRF guard already refuses it
     /// outside the test suite, whose fake relays live there.
     pub fn is_self_target(&self, url: &str) -> bool {
-        host_of(url).is_some_and(|h| self.public_host() == Some(&h) || self.is_named_or_found(&h))
+        host_of(url)
+            .is_some_and(|h| self.public_host().as_ref() == Some(&h) || self.is_named_or_found(&h))
     }
 
     /// private_hosts, the onion hostname, interface addresses.
     fn is_named_or_found(&self, host: &str) -> bool {
-        if self.named.iter().any(|n| n == host) {
-            return true;
-        }
+        let onion_file = {
+            let conf = self.conf();
+            if conf.named.iter().any(|n| n == host) {
+                return true;
+            }
+            conf.onion_file.clone()
+        };
         let ip = host.parse::<IpAddr>().ok();
         let mut c = self.cache.locked();
         if c.read.is_none_or(|t| t.elapsed() >= IFACE_TTL) {
@@ -125,8 +170,8 @@ impl OwnHosts {
             } else {
                 interface_addrs()
             };
-            if c.onion.is_none() && !self.onion_file.is_empty() {
-                c.onion = std::fs::read_to_string(&self.onion_file)
+            if c.onion.is_none() && !onion_file.is_empty() {
+                c.onion = std::fs::read_to_string(&onion_file)
                     .ok()
                     .and_then(|s| host_of(s.trim()));
             }

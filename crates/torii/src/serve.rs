@@ -60,16 +60,40 @@ const PROXY_WAIT: Duration = Duration::from_secs(5);
 /// Onion connections still waiting for their PROXY header, at most.
 const PROXY_PENDING: usize = 256;
 
-/// Serve `app` on `listener` until `shutdown` resolves. With `proxied` (the
-/// onion listener), each connection starts with a PROXY protocol v1 header,
-/// and is counted under the client it names.
+/// Which of torii's listeners a request came in on. Each request carries it
+/// as an extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// `listen_addr`: the relay, and the dashboard unless it has its own.
+    Relay,
+    /// `[tor] onion_listen`: the relay over Tor.
+    Onion,
+    /// `[dashboard] listen_addr`: the dashboard's own.
+    Dashboard,
+}
+
+impl Port {
+    pub fn label(self) -> &'static str {
+        match self {
+            Port::Relay => "relay listener",
+            Port::Onion => "onion listener",
+            Port::Dashboard => "dashboard listener",
+        }
+    }
+}
+
+/// Serve `app` on `listener` until `shutdown` resolves. On the onion
+/// listener, each connection starts with a PROXY protocol v1 header, and is
+/// counted under the client it names. Stopping ends the accept loop and the
+/// plain HTTP requests in flight; websockets already upgraded carry on.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
     gate: Arc<Gate>,
-    proxied: bool,
+    port: Port,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    let proxied = port == Port::Onion;
     // Each connection holds a clone of `alive`; on shutdown they are told to
     // finish, and `drained` yields None once all have.
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -112,11 +136,13 @@ pub async fn serve(
                 };
                 drop(permit);
                 if let Some(ticket) = gate.admit(client.ip()) {
-                    connection(tcp, client, ticket, app, http, stopping, alive).await;
+                    connection(tcp, client, ticket, port, app, http, stopping, alive).await;
                 }
             });
         } else if let Some(ticket) = gate.admit(peer.ip()) {
-            tokio::spawn(connection(tcp, peer, ticket, app, http, stopping, alive));
+            tokio::spawn(connection(
+                tcp, peer, ticket, port, app, http, stopping, alive,
+            ));
         }
     }
     drop(listener);
@@ -128,10 +154,12 @@ pub async fn serve(
 
 /// Serve one admitted connection until it closes, is evicted, or the server
 /// stops.
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     tcp: tokio::net::TcpStream,
     peer: SocketAddr,
     ticket: Arc<Ticket>,
+    port: Port,
     app: Router,
     http: hyper::server::conn::http1::Builder,
     mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -141,6 +169,7 @@ async fn connection(
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
         req.extensions_mut().insert(t.clone());
+        req.extensions_mut().insert(port);
         let app = app.clone();
         async move {
             Ok::<_, Infallible>(
@@ -202,9 +231,11 @@ fn parse_proxy_header(line: &[u8]) -> Result<Option<IpAddr>, String> {
 
 /// Admits TCP connections. See the module docs.
 pub struct Gate {
-    per_addr: usize,
+    /// `max_conns_per_ip`, 0 for no cap. A settings change sets it live.
+    per_addr: std::sync::atomic::AtomicUsize,
     total: usize,
-    trusted: crate::net::Proxies,
+    /// `trusted_proxies`, replaced live by a settings change.
+    trusted: std::sync::RwLock<crate::net::Proxies>,
     next: AtomicU64,
     inner: Mutex<Inner>,
 }
@@ -254,9 +285,9 @@ impl Ticket {
     pub fn forwarded_for(&self, client: IpAddr) {
         let gate = &self.gate;
         let client = client.to_canonical();
-        if gate.per_addr == 0
+        if gate.per_addr() == 0
             || client.is_loopback()
-            || gate.trusted.contains(client)
+            || gate.trusts(client)
             || self.member.load(Ordering::Acquire)
         {
             return;
@@ -317,20 +348,44 @@ impl Gate {
     /// connections.
     pub fn new(per_addr: usize, total: usize, trusted: crate::net::Proxies) -> Arc<Self> {
         Arc::new(Self {
-            per_addr,
+            per_addr: std::sync::atomic::AtomicUsize::new(per_addr),
             total: total.max(1),
-            trusted,
+            trusted: std::sync::RwLock::new(trusted),
             next: AtomicU64::new(0),
             inner: Mutex::default(),
         })
+    }
+
+    /// The per-address cap in effect; 0 for none.
+    fn per_addr(&self) -> usize {
+        self.per_addr.load(Ordering::Relaxed)
+    }
+
+    /// Whether `ip` is a trusted proxy.
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.trusted
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(ip)
+    }
+
+    /// Take a new `max_conns_per_ip` and `trusted_proxies`. Connections
+    /// already admitted keep their place; the new rules count from the next
+    /// one.
+    pub fn reconfigure(&self, per_addr: usize, trusted: crate::net::Proxies) {
+        self.per_addr.store(per_addr, Ordering::Relaxed);
+        *self
+            .trusted
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = trusted;
     }
 
     /// Admit a connection from `peer`, evicting another if a cap is reached.
     /// None only if every connection held is a member's.
     pub fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<Arc<Ticket>> {
         let ip = peer.to_canonical();
-        let exempt = ip.is_loopback() || self.trusted.contains(ip);
-        let bucket = (!exempt && self.per_addr > 0).then(|| bucket(ip));
+        let exempt = ip.is_loopback() || self.trusts(ip);
+        let bucket = (!exempt && self.per_addr() > 0).then(|| bucket(ip));
         let mut g = self.inner.locked();
         if let Some(b) = bucket {
             self.make_room(&mut g, b);
@@ -369,15 +424,15 @@ impl Gate {
 
     /// If `b` holds its cap of strangers, evict the oldest of them.
     fn make_room(&self, g: &mut Inner, b: IpAddr) {
-        if g.strangers.get(&b).copied().unwrap_or(0) < self.per_addr {
+        let per_addr = self.per_addr();
+        if g.strangers.get(&b).copied().unwrap_or(0) < per_addr {
             return;
         }
         self.evict_oldest(g, Some(b));
         if g.last_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
             g.last_log = Some(Instant::now());
             eprintln!(
-                "conn: {b} is holding {} connections that haven't signed in; closing the oldest",
-                self.per_addr
+                "conn: {b} is holding {per_addr} connections that haven't signed in; closing the oldest"
             );
         }
     }

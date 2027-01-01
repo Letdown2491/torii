@@ -227,6 +227,26 @@ impl Torii {
         self.dir.path().join("config.toml")
     }
 
+    /// The temp directory this torii's config, log and data live in.
+    pub fn dir(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    /// Rewrite the config file by hand, as an operator would.
+    pub fn edit_config(&self, f: impl FnOnce(String) -> String) {
+        let cfg = std::fs::read_to_string(self.config_path()).unwrap();
+        std::fs::write(self.config_path(), f(cfg)).unwrap();
+    }
+
+    /// Move the relay to `port` by editing `listen_addr`; `ws_url` and the
+    /// rest follow at once, so wait for torii to apply it before using them.
+    pub fn move_to_port(&mut self, port: u16) {
+        let old = format!("listen_addr = \"127.0.0.1:{}\"", self.port);
+        let new = format!("listen_addr = \"127.0.0.1:{port}\"");
+        self.edit_config(|c| c.replace(&old, &new));
+        self.port = port;
+    }
+
     fn log_path(&self) -> PathBuf {
         self.dir.path().join("torii.log")
     }

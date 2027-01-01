@@ -875,8 +875,12 @@ impl Inner {
 /// a read lock; [`Store::compact`] swaps in a compacted copy under the write
 /// lock, so callers never see the change.
 pub struct Store {
-    dir: PathBuf,
-    map_size: usize,
+    /// Where the store lives; [`Store::relocate`] moves it.
+    dir: Mutex<PathBuf>,
+    /// The LMDB map size; [`Store::resize`] changes it.
+    map_size: std::sync::atomic::AtomicUsize,
+    /// Held by compaction, resizing and relocating, one at a time.
+    maintenance: Mutex<()>,
     /// None only inside a compaction swap, under the write lock.
     inner: RwLock<Option<Inner>>,
     /// Writers hold this, and record what they changed in `journal` while
@@ -963,8 +967,9 @@ impl Store {
     pub fn open(dir: &Path, map_size: usize) -> Result<Store> {
         recover_swap(dir)?;
         Ok(Store {
-            dir: dir.to_path_buf(),
-            map_size,
+            dir: Mutex::new(dir.to_path_buf()),
+            map_size: std::sync::atomic::AtomicUsize::new(map_size),
+            maintenance: Mutex::new(()),
             inner: RwLock::new(Some(Inner::open(dir, map_size)?)),
             writes: Mutex::new(()),
             queue: Mutex::new(Queue::default()),
@@ -1241,7 +1246,19 @@ impl Store {
 
     /// The most the store may grow to: the LMDB map size it was opened with.
     pub fn map_bytes(&self) -> u64 {
-        self.map_size as u64
+        self.map() as u64
+    }
+
+    fn map(&self) -> usize {
+        self.map_size.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Where the store lives now.
+    pub fn dir(&self) -> PathBuf {
+        self.dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Size of the data file on disk.
@@ -1264,7 +1281,12 @@ impl Store {
     /// If anything fails, the original store is put back. A crash midway is
     /// sorted out by the next [`Store::open`].
     pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {
-        let (tmp, old) = (sibling(&self.dir, "compact"), sibling(&self.dir, "old"));
+        let _m = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (dir, map) = (self.dir(), self.map());
+        let (tmp, old) = (sibling(&dir, "compact"), sibling(&dir, "old"));
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&old);
 
@@ -1285,7 +1307,7 @@ impl Store {
             // the swap: on a nearly full disk it would fail partway, or fill
             // the disk for everything else. Wait for room, with a fifth to
             // spare; if the free space can't be read, go ahead.
-            if let Some(avail) = available_bytes(&self.dir)
+            if let Some(avail) = available_bytes(&dir)
                 && avail < used + used / 5
             {
                 eprintln!("store: compaction deferred: not enough free disk for the copy");
@@ -1323,7 +1345,7 @@ impl Store {
             );
             return Ok(None);
         };
-        let replayed = Inner::open(&tmp, self.map_size).and_then(|copy| {
+        let replayed = Inner::open(&tmp, map).and_then(|copy| {
             let r = replay(&copy, &ops);
             copy.close();
             r
@@ -1339,9 +1361,9 @@ impl Store {
             had = live.event_count()?;
             live.close();
         }
-        let swapped = std::fs::rename(&self.dir, &old).and_then(|()| {
-            std::fs::rename(&tmp, &self.dir).inspect_err(|_| {
-                let _ = std::fs::rename(&old, &self.dir);
+        let swapped = std::fs::rename(&dir, &old).and_then(|()| {
+            std::fs::rename(&tmp, &dir).inspect_err(|_| {
+                let _ = std::fs::rename(&old, &dir);
             })
         });
         if let Err(e) = swapped {
@@ -1349,8 +1371,8 @@ impl Store {
             // Reopen the original only if it's back in place: opening a
             // missing directory would create an empty store and serve it.
             // Otherwise stay closed; the next start puts `.old` back.
-            if self.dir.join("data.mdb").exists() {
-                *g = Some(Inner::open(&self.dir, self.map_size)?);
+            if dir.join("data.mdb").exists() {
+                *g = Some(Inner::open(&dir, map)?);
             } else {
                 eprintln!(
                     "store: compaction swap failed and the original couldn't be put back; it is at {}, and the next start restores it",
@@ -1359,7 +1381,7 @@ impl Store {
             }
             return Err(e.into());
         }
-        let opened = Inner::open(&self.dir, self.map_size).and_then(|copy| {
+        let opened = Inner::open(&dir, map).and_then(|copy| {
             if holds_events(&copy, had) {
                 Ok(copy)
             } else {
@@ -1374,16 +1396,150 @@ impl Store {
             Err(e) => {
                 // The copy won't open, or lost the events: put the
                 // original back.
-                let _ = std::fs::rename(&self.dir, &tmp);
-                std::fs::rename(&old, &self.dir)?;
+                let _ = std::fs::rename(&dir, &tmp);
+                std::fs::rename(&old, &dir)?;
                 let _ = std::fs::remove_dir_all(&tmp);
-                *g = Some(Inner::open(&self.dir, self.map_size)?);
+                *g = Some(Inner::open(&dir, map)?);
                 return Err(e);
             }
         }
         let _ = std::fs::remove_dir_all(&old);
         let after = g.as_ref().ok_or(Error::Closed)?.file_bytes()?;
         Ok(Some((before, after)))
+    }
+}
+
+impl Store {
+    /// Change the map size while serving: reads and writes wait while the
+    /// environment closes and reopens with it. A size below what the file
+    /// already takes is refused.
+    pub fn resize(&self, map_size: usize) -> Result<()> {
+        let _m = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map_size == self.map() {
+            return Ok(());
+        }
+        let file = self.file_bytes()?;
+        if (map_size as u64) < file {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "the store already takes {file} bytes, more than the {map_size} asked for"
+            ))));
+        }
+        let dir = self.dir();
+        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(live) = g.take() {
+            live.close();
+        }
+        match Inner::open(&dir, map_size) {
+            Ok(inner) => {
+                *g = Some(inner);
+                self.map_size
+                    .store(map_size, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                *g = Some(Inner::open(&dir, self.map())?);
+                Err(e)
+            }
+        }
+    }
+
+    /// Move the store to `to` while serving, as a compacted copy: reads and
+    /// writes carry on during the copy, writes made meanwhile are replayed
+    /// onto it, and the switch itself is a close and an open. The old
+    /// directory is left as it was, for the caller to remove. `to` must not
+    /// hold a store already.
+    pub fn relocate(&self, to: &Path) -> Result<()> {
+        let _m = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (from, map) = (self.dir(), self.map());
+        if to == from {
+            return Ok(());
+        }
+        if to.join("data.mdb").exists() {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{} already holds a store",
+                to.display()
+            ))));
+        }
+        let used = self.with(|i| i.used_bytes())?;
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Some(avail) = available_bytes(to.parent().unwrap_or(to))
+            && avail < used + used / 5
+        {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "not enough free disk at {} for the store",
+                to.display()
+            ))));
+        }
+        {
+            let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Journal {
+                ops: Some(Vec::new()),
+                overflow: false,
+            };
+        }
+        let give_up = |e: Error| {
+            *self.journal.lock().unwrap_or_else(PoisonError::into_inner) = Journal::default();
+            let _ = std::fs::remove_file(to.join("data.mdb"));
+            let _ = std::fs::remove_file(to.join("lock.mdb"));
+            e
+        };
+        if let Err(e) = self.with(|i| i.copy_compact_to(to)) {
+            return Err(give_up(e));
+        }
+        // Writes wait from here: replay what came in during the copy, then
+        // switch.
+        let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let journal =
+            std::mem::take(&mut *self.journal.lock().unwrap_or_else(PoisonError::into_inner));
+        let Some(ops) = journal.ops.filter(|_| !journal.overflow) else {
+            return Err(give_up(Error::Io(std::io::Error::other(format!(
+                "more than {JOURNAL_MAX} writes came in during the copy; try again when it's quieter"
+            )))));
+        };
+        if let Err(e) = Inner::open(to, map).and_then(|copy| {
+            let r = replay(&copy, &ops);
+            copy.close();
+            r
+        }) {
+            return Err(give_up(e));
+        }
+        let mut g = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let mut had = 0;
+        if let Some(live) = g.take() {
+            had = live.event_count()?;
+            live.close();
+        }
+        let opened = Inner::open(to, map).and_then(|copy| {
+            if holds_events(&copy, had) {
+                Ok(copy)
+            } else {
+                copy.close();
+                Err(Error::Corrupt(format!(
+                    "the moved copy is empty, but the store held {had} events"
+                )))
+            }
+        });
+        match opened {
+            Ok(inner) => {
+                *g = Some(inner);
+                *self.dir.lock().unwrap_or_else(PoisonError::into_inner) = to.to_path_buf();
+                Ok(())
+            }
+            Err(e) => {
+                *g = Some(Inner::open(&from, map)?);
+                drop(g);
+                Err(give_up(e))
+            }
+        }
     }
 }
 
