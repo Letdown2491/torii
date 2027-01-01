@@ -484,6 +484,14 @@ async fn zaps_show_what_they_brought_and_add_up_per_unit() {
     assert_eq!(amount(&nutzap.id.to_hex()), json!({"unit": "sat", "value": 100}), "{inbox}");
     assert_eq!(amount(&scruple.id.to_hex()), json!({"unit": "xsl", "value": 150000}), "{inbox}");
 
+    // The type filter lists only the kinds asked for, and ignores any that
+    // aren't notifications.
+    let only = d.get("/api/events?view=inbox&kinds=9322").await.json();
+    let got = ids(&only["items"]);
+    assert!(got.contains(&scruple.id.to_hex()) && got.contains(&old.id.to_hex()) && got.len() == 2, "{only}");
+    let junk = d.get("/api/events?view=inbox&kinds=0,x").await.json();
+    assert_eq!(ids(&junk["items"]).len(), 4, "a filter of no notification kinds lists them all: {junk}");
+
     // The note in the archive adds them up, sats and XSL apart.
     let outbox = d.get("/api/events?view=outbox").await.json();
     let card = outbox["items"].as_array().unwrap().iter().find(|e| e["id"] == on.as_str()).cloned().unwrap();

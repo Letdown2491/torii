@@ -361,6 +361,8 @@ pub struct PageQuery {
     limit: String,
     all: String,
     hidden: String,
+    /// Inbox kinds to list, comma-separated; empty means every one.
+    kinds: String,
 }
 
 #[derive(Serialize)]
@@ -404,6 +406,13 @@ pub async fn events(
         _ => 100,
     };
     let inbox = q.view == "inbox";
+    // The Notifications type filter: inbox kinds only, anything else ignored.
+    let only: Vec<u16> = q
+        .kinds
+        .split(',')
+        .filter_map(|k| k.trim().parse().ok())
+        .filter(|k| crate::kinds::is_inbox(*k))
+        .collect();
     let wot_on = inbox && d.app.view.wot_inbox();
     let hidden_only = q.hidden == "1";
     let apply_wot = wot_on && q.all != "1" && !hidden_only;
@@ -417,6 +426,7 @@ pub async fn events(
         view.event_page(
             &m,
             inbox,
+            &only,
             (before > 0).then(|| Timestamp::from(before)),
             limit,
             |ev, verdict| {
