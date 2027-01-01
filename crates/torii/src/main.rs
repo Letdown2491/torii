@@ -76,9 +76,8 @@ pub struct AppState {
     pub own: Arc<own::OwnHosts>,
     pub live: broadcast::Sender<Arc<LiveEvent>>,
     pub config_path: PathBuf,
-    /// The config at startup, for when the file can't be read later.
-    /// The config torii started with: for settings that need a restart
-    /// (addresses, data_dir, map size). Everything else uses [`Self::config`].
+    /// The config torii started with. Every setting applies live, so
+    /// nothing reads this; [`Self::config`] has the config in effect.
     pub cfg: Config,
     settings: config::Live,
     pub wake: stats::Wake,
@@ -537,7 +536,6 @@ async fn upgrade_from_0_38(
     Ok(store)
 }
 
-/// A browser's CORS preflight for the relay URL.
 /// The dashboard's routes on the relay port answer only while it has no
 /// address of its own.
 async fn dashboard_here(
@@ -551,6 +549,7 @@ async fn dashboard_here(
     next.run(req).await
 }
 
+/// A browser's CORS preflight for the relay URL.
 async fn preflight() -> Response {
     (StatusCode::NO_CONTENT, cors()).into_response()
 }

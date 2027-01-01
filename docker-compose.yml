@@ -69,9 +69,10 @@ services:
       - proxy-config:/config
     networks:
       torii-edge:
-        # torii trusts this address's forwarded client addresses. If the
-        # subnet clashes with one of yours, change both here and in
-        # trusted_proxies.
+        # torii trusts this address's forwarded client addresses: the
+        # dashboard's public switch adds 172.31.254.2 to trusted_proxies
+        # itself, so keep this address. If the subnet clashes with one of
+        # yours, change it, and add the new address to trusted_proxies too.
         ipv4_address: 172.31.254.2
 
 volumes:

@@ -10,7 +10,7 @@ torii is a private nostr relay for you and people you trust. Point your client a
 - **Private messages.** torii collects your NIP-17 DMs from your DM relays and delivers the ones you send to your recipients' DM relays. It can't read them, and it serves each one only to the person it's addressed to.
 - **Your archive.** Your own events stay until you delete them, while everyone else's age out on a schedule you choose. You can pull in your history from your relays, and export everything as JSONL.
 - **Several people, kept apart.** Each member sees only their own feed, notifications, archive and DMs.
-- **Private by design.** Reading and writing need a member's NIP-42 sign-in. torii never announces itself or appears in anyone's public relay list.
+- **Private by design.** Reading and writing need a member's NIP-42 sign-in. torii never announces itself or appears in anyone's public relay list. The exception is [public mode](#public-mode), which the owner and each member turn on for themselves.
 
 torii is in beta (0.x). It's in daily use and has been through security, resilience and performance reviews, but expect rough edges and the occasional breaking change. It's meant to run privately, on your own machine or server, reached over Tailscale or a Tor onion address. A public instance is supported behind a TLS reverse proxy: see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md) and [SECURITY.md](SECURITY.md).
 
@@ -20,14 +20,14 @@ The compose file starts torii with a Tor sidecar. The sidecar gives torii an oni
 
 ```sh
 cp config.docker.toml.example config.docker.toml   # then add your npub under [[members]]
-cp .env.example .env                                # optional: your UID and GID, and where to publish the port
+cp .env.example .env                                # your UID and GID, and where to publish the port
 docker network create nostr-shared                  # once; see below
 docker compose up -d --build
 ```
 
 The dashboard is then at `http://127.0.0.1:3334/`, and so is the relay for clients on the same machine. The dashboard's Overview shows your onion address once Tor has published it; give it to the people you trust, or add it to clients on other devices. To reach torii over your LAN or Tailscale instead, set `TORII_BIND` in `.env`.
 
-`config.docker.toml` and `.env` are yours to edit, and git ignores them. The dashboard's Settings write to `config.docker.toml` too.
+`config.docker.toml` and `.env` are yours to edit, and git ignores them. The dashboard's Settings write to `config.docker.toml` too. Create `.env` even if you keep its defaults: the compose file mounts it, and without it Docker makes an empty folder in its place, so the dashboard can't change the bind.
 
 `nostr-shared` is a Docker network for other containers on the same host, such as a nostr client, to reach torii at `ws://torii:3334` without publishing it anywhere. Create it once even if you don't use it, or remove it from `docker-compose.yml`.
 
@@ -51,7 +51,7 @@ curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 
 ## Changing settings
 
-The dashboard's Settings write to the config file, and torii also notices when you edit the file by hand. Either way, every setting applies within a few seconds, with no restart. A new address is bound before the old one closes, so connected clients stay connected, and if it can't be bound torii keeps the old one and says why on the owner's Overview. A new `data_dir` gets a copy of the store while torii serves, and the old one is left for you to delete. Under Docker, a new `TORII_BIND` applies on the next `docker compose up -d`, since it's a port mapping on the host.
+The dashboard's Settings write to the config file, and torii also notices when you edit the file by hand. Either way, every setting applies within a few seconds, with no restart. A new address is bound before the old one closes, so connected clients stay connected, and if it can't be bound torii keeps the old one and says why on the owner's Overview. A new `data_dir` gets a copy of the store while torii serves, and the old one is left for you to delete. The copy needs free space for the whole store, and under `deploy/torii.service` the new folder must be one the unit lets torii write (`ReadWritePaths`). Under Docker, a new `TORII_BIND` applies on the next `docker compose up -d`, since it's a port mapping on the host.
 
 If an edit leaves the file unreadable, torii keeps the settings it had, logs why, and shows the problem on the owner's Overview.
 
@@ -63,9 +63,11 @@ torii logs to stderr (`docker logs torii`, or the journal under systemd), one li
 - **For log collectors:** `TORII_LOG_FORMAT=json` writes one JSON object per line, with the level, the module and the message.
 - **Never logged,** at any level: private keys, dashboard sessions or the content of DMs.
 
+If you filter torii's log with fail2ban or a similar tool, anchor your patterns on the message, not the start of the line, since each line begins with a timestamp and a level (or is JSON).
+
 ## Metrics
 
-Set `[metrics] listen_addr` (for example `127.0.0.1:9334`) and torii serves Prometheus metrics at `/metrics` on that address: connections, subscriptions, EVENTs by outcome, query and commit times, store size, background queues, memory and file descriptors. The address is torii's alone for metrics, never the relay's or the dashboard's, so keep it private. Like every setting, it applies without a restart.
+Set `[metrics] listen_addr` (for example `127.0.0.1:9334`) and torii serves Prometheus metrics at `/metrics` on that address: connections, subscriptions, EVENTs by outcome, query and commit times, store size, background queues, memory and file descriptors. The address is torii's alone for metrics, never the relay's or the dashboard's, so keep it private. Like every setting, it applies without a restart. Under Docker the address is inside the container, so use `0.0.0.0:9334` and let your scraper reach it over a Docker network; don't publish it on the host's public interface.
 
 ## Backups
 
@@ -88,6 +90,21 @@ docker compose start torii
 To back up without stopping it, copy the store with LMDB's `mdb_copy` (in your distribution's `lmdb` or `lmdb-utils` package), which takes a consistent snapshot of a store in use, then copy the JSON files: `mdb_copy -c /var/lib/torii/store /var/backups/torii/store`. To restore, stop torii, put the directory back, and start it.
 
 Members can also export their own events from the dashboard (Import / Export), which is the way to move one person's history elsewhere. It isn't a backup of the relay. Scheduled backups are planned (#5).
+
+## Upgrading to 0.42
+
+**Back up before the first start.** 0.42 adds two indexes to the event store (schema 2), so COUNT and negentropy can be answered from the indexes. The change is one-way: 0.41 refuses to open a schema 2 store, so the only way back is the backup. See [Backups](#backups).
+
+- **It runs at startup, before torii listens.** torii reads every event once and logs when it starts and finishes. On a large store that takes a while, and until it's done nothing answers, not even `/healthz`. The Docker image's health check allows 15 minutes for it before counting failures.
+- **It needs room in the map.** If the new entries don't fit in `map_size_gb`, torii stops with an error that says so and changes nothing. Raise `map_size_gb` in the config and start it again.
+- **If it's stopped partway,** nothing was written, and it starts over at the next start.
+
+Also new in 0.42:
+
+- **Logs** come through `tracing`, with a timestamp and a level on each line. `-verbose` and `RUST_LOG` choose how much you see, and `TORII_LOG_FORMAT=json` writes JSON. Update any filter that matched the old lines. See [Logs](#logs).
+- **Metrics** are off until you set `[metrics] listen_addr`. See [Metrics](#metrics).
+- **Expired events are deleted** (NIP-40) during retention's regular pass, where before they were only hidden.
+- **Public mode** stays off until the owner turns it on. See [Public mode](#public-mode).
 
 ## Upgrading from 0.38
 
@@ -127,7 +144,7 @@ torii isn't a general public relay, and on purpose it behaves differently from o
 - **Use it as your only relay, or at least your main one.** torii serves a curated mirror of your world: your events, your follows' events and your notifications. Added as one relay among many, its scoped results mix confusingly with other relays' full ones. Unless you turn on public mode (below), it never appears in your NIP-65 relay list, so it stays your private back end.
 - **Your client must support NIP-42.** Every read needs a member's sign-in, so a client that can't authenticate sees an empty relay, or only members' public events in public mode. Most current clients sign in automatically.
 - **A global or explore feed will be empty**, and the profile of a stranger you don't follow won't load. torii mirrors your follow graph and your notifications, not the whole network. A note torii already holds can still be fetched by its id.
-- **Notifications are filtered to your web of trust.** A mention, reaction or zap from an account outside it is held back; review it on the WoT tab, or switch the filter off in Settings. A direct reply to one of your notes always comes through, and an account you've blocked stays blocked.
+- **Notifications are filtered to your web of trust.** A mention, reaction or zap from an account outside it is held back; review it on the WoT tab, or choose "show all" above your Notifications. The owner can also switch the filter off for everyone in Settings. A direct reply to one of your notes always comes through, and an account you've blocked stays blocked.
 - **Your mute list is honoured.** Anyone on your NIP-51 mute list is hidden from everything torii serves you, whether or not the filter is on. Private mutes count too: the dashboard decrypts them with your signer when you sign in.
 - **Reaction and zap counts reflect your circle**, since torii gathers your follows' reactions and zaps, not everyone's.
 
@@ -142,24 +159,24 @@ It's two switches on the dashboard's Overview. The owner turns on **Public mode*
 - **Nothing else is accepted**, and readers who don't sign in are rate-limited per address.
 - **Signing in changes nothing** for members: they still see their whole feed.
 
-Public mode needs torii reachable over TLS. With Docker, start the bundled proxy once with `docker compose --profile public up -d`: it asks torii which domain to serve and gets the certificate itself, so the domain is only typed in the dashboard. You still point the domain's DNS at the machine and forward ports 80 and 443. Without Docker, see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md).
+Public mode needs torii reachable over TLS. With Docker, start the bundled proxy once with `docker compose --profile public up -d`: it asks torii which domain to serve and gets the certificate itself, so the domain is only typed in the dashboard. You still point the domain's DNS at the machine and forward ports 80 and 443. The bundled proxy serves the dashboard at the domain too, behind a member's sign-in, so you can manage public mode from anywhere; the deployment guide says how to keep it private instead. Without Docker, see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md).
 
 ### Coming from Haven
 
-Import / Export takes a Haven backup (the `haven_backup.zip` that `haven backup` writes), or pulls from a running Haven: your browser connects to it and your own signer signs in to its private and chat relays, so torii never needs your key. Either way, torii keeps your own events from Haven's outbox and private relays, the DMs sent to you from its chat relay, and what tags you from its inbox, which your web-of-trust filter then judges as usual. Every signature is checked, repeats are skipped, and nothing imported is sent anywhere. Then turn on public mode and your switch, and torii takes Haven's place in your relay lists.
+Import / Export takes a Haven backup (the `haven_backup.zip` that `haven backup` writes), or pulls from a running Haven: your browser connects to it and your own signer signs in to its private and chat relays, so torii never needs your key. Either way, torii keeps your own events from Haven's outbox and private relays, the DMs sent to you from its chat relay, and what tags you from its inbox, which your web-of-trust filter then judges as usual. Every signature is checked, repeats are skipped, and nothing imported is sent anywhere. One import takes a file of up to 100 MiB and 100,000 events; split a larger history into several files. Then turn on public mode and your switch, and torii takes Haven's place in your relay lists.
 
 ## Supported NIPs
 
 torii speaks the relay protocol strictly and stores every kind of event as it is.
 
 - **Served to spec:** NIP-01 (including replaceable and addressable events, and empty filter lists matching nothing), NIP-09 (deletions, by the author only), NIP-11 (with CORS), NIP-40 (expiration), NIP-42 (sign-in, challenged on connect, with several keys on one connection), NIP-45 (counts), NIP-62 (requests to vanish, from anyone, members included, whether sent to torii or fetched from a follow's relays), NIP-67 (a `finish` hint on EOSE when nothing was left out), NIP-70 (protected events, and reposts that embed them) and NIP-77 (negentropy).
-- **Private by kind:** DMs (NIP-17 and NIP-59 gift wraps, including ephemeral ones, kind 21059) go only to their recipient. App data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) go only to their author, even to a member who has the event's id.
+- **Private by kind:** DMs (NIP-17 and NIP-59 gift wraps, including ephemeral ones, kind 21059) go only to their recipient, and NIP-04 DMs (kind 4) only to their sender and recipient. App data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) go only to their author, even to a member who has the event's id.
 - **Used for routing:** NIP-65 relay lists, NIP-02 follow lists and NIP-17 DM relay lists.
 - **Management:** the NIP-86 API, for the owner only, signed with NIP-98.
 - **Dashboard sign-in:** NIP-07 and NIP-46, signed with NIP-98.
 - **Deliberately not:** announcing itself through NIP-66, or open writes.
 
-NIP-11 advertises `supported_nips = [1, 9, 11, 40, 42, 45, 67, 70, 77, 86]`.
+NIP-11 advertises `supported_nips = [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86]`.
 
 ## Building and testing
 
@@ -168,7 +185,7 @@ torii is written in Rust: [axum](https://github.com/tokio-rs/axum) for HTTP and 
 - `crates/torii`: the relay, ingest, the outbox, retention and the dashboard.
 - `crates/torii-store`: the event store and its indexes, and the reader for 0.38's store.
 - `tests/blackbox`: the test suite, which starts the built binary and talks to it only as clients and relays do. See [its README](tests/blackbox/README.md).
-- `deploy/`: the systemd unit (`torii.service`), a Caddy config (`Caddyfile.example`), the guide for public instances (`PUBLIC-DEPLOYMENT.md`) and `soak-watch.sh`, which samples a running torii's memory, disk use and health to a CSV for long test runs.
+- `deploy/`: the systemd unit (`torii.service`), a Caddy config for your own proxy (`Caddyfile.example`), the bundled Docker proxy's (`Caddyfile.docker`), the guide for public instances (`PUBLIC-DEPLOYMENT.md`) and `soak-watch.sh`, which samples a running torii's memory, disk use and health to a CSV for long test runs.
 - `tor/`: the Tor sidecar's image.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and sending changes, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each release, including the next one.

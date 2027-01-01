@@ -4,7 +4,7 @@
 # libraries some crates bundle, which the crates' own metadata doesn't name,
 # and noble-secp256k1, which the dashboard serves.
 #
-#   cargo install --locked --features cli cargo-about
+#   cargo install --locked --features cli cargo-about --version 0.9.3  # as CI
 #   scripts/notices.sh            # rewrite THIRD-PARTY-NOTICES
 #   scripts/notices.sh --check    # fail if it is out of date (CI)
 set -euo pipefail

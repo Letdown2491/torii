@@ -15,8 +15,9 @@
 //! Ids from members' private lists, which the dashboard decrypts and hands
 //! over, are kept too, and so are comments on members' articles.
 //!
-//! NIP-40-expired events are never served, but they stay on disk until their
-//! window ends.
+//! NIP-40-expired events are never served, and each pass deletes them
+//! (`sweep_expired`), whatever their window. Expired deletion requests
+//! (kind 5) stay, so what they deleted can't be stored again.
 
 use std::collections::HashSet;
 use std::sync::Arc;

@@ -8,6 +8,11 @@
 # Start it once with: docker compose --profile public up -d
 # It needs ports 80 and 443 forwarded to this machine and the domain's DNS
 # pointing here. The dashboard's checks say which is missing.
+#
+# The dashboard is served at the domain too, on purpose, so members can
+# manage public mode from anywhere; it needs a member's NIP-98 sign-in. To
+# keep it private instead, use your own proxy (Caddyfile.example) and a
+# separate [dashboard] listen_addr, as deploy/PUBLIC-DEPLOYMENT.md describes.
 
 {
 	# Only the domain torii names gets a certificate, so a stranger pointing

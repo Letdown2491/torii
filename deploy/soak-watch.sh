@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # soak-watch.sh — sample torii's runtime signals to a CSV during a pre-beta soak.
 #
-# torii exposes no memory metric, so process RSS (the #1 leak signal) has to come
-# from the OS. This logs RSS, CPU, actual DB-on-disk size (sparse-aware, so LMDB's
+# It reads process RSS (the #1 leak signal) from the OS, so it works without
+# [metrics]; with [metrics] on, torii_process_resident_memory_bytes has it
+# too. This logs RSS, CPU, actual DB-on-disk size (sparse-aware, so LMDB's
 # preallocated map reads correctly), and /healthz to a CSV every INTERVAL seconds,
 # and prints a live line with RSS drift from the baseline.
 #
-# What to look for (see the soak guidance):
+# What to look for:
 #   RSS      should sawtooth but PLATEAU; a steady climb = leak.
 #   DB       should level off once retention windows fill, and drop after a
 #            compaction; a steady climb = retention/compaction not keeping up.

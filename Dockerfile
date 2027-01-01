@@ -40,6 +40,9 @@ COPY --chown=${UID}:${GID} config.docker.toml.example /etc/torii/config.toml
 USER torii
 VOLUME /data
 EXPOSE 3334
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+# A long start period: upgrading the store's layout (0.42's schema 2) runs
+# before torii listens, and takes a while on a large store. A passing check
+# ends the start period early, so a normal start is marked healthy at its first check.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
     CMD ["torii", "-config", "/etc/torii/config.toml", "-health"]
 ENTRYPOINT ["torii", "-config", "/etc/torii/config.toml"]
