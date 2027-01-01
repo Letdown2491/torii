@@ -56,6 +56,33 @@ pub fn is_notify(k: u16) -> bool {
     matches!(k, 1 | 1111 | 6 | 16 | 7 | 9802)
 }
 
+/// Reposts: kind 6 for notes, kind 16 for anything else.
+pub fn is_repost(k: u16) -> bool {
+    matches!(k, 6 | 16)
+}
+
+/// A repost whose content embeds a NIP-70 protected event. NIP-70 says a
+/// repost of a protected event must not embed it, and relays should refuse
+/// one that does: it would carry the event to relays its author never
+/// chose. Only the embedded event's tags are read; an empty or unparseable
+/// content embeds nothing.
+pub fn embeds_protected(k: u16, content: &str) -> bool {
+    if !is_repost(k) || !content.trim_start().starts_with('{') {
+        return false;
+    }
+    let Ok(inner) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    inner["tags"].as_array().is_some_and(|tags| {
+        tags.iter().any(|t| {
+            t.as_array()
+                .and_then(|t| t.first())
+                .and_then(|v| v.as_str())
+                == Some("-")
+        })
+    })
+}
+
 /// Lists whose entries are notes a member chose to keep: what they point at
 /// is fetched and kept as long as the list names it.
 pub const CONTENT_LISTS: [u16; 7] = [10001, 10003, 30001, 30003, 30004, 30005, 30006];
@@ -183,5 +210,18 @@ mod tests {
         let names = for_dashboard();
         assert_eq!(names["names"]["16"], "reposts");
         assert_eq!(names["names"]["30617"], "git repo");
+    }
+
+    #[test]
+    fn reposts_embedding_protected_events() {
+        let protected = r#"{"id":"00","kind":1,"tags":[["-"],["p","ab"]],"content":"x"}"#;
+        let open = r#"{"id":"00","kind":1,"tags":[["p","ab"]],"content":"x"}"#;
+        assert!(embeds_protected(6, protected));
+        assert!(embeds_protected(16, protected));
+        assert!(!embeds_protected(6, open));
+        assert!(!embeds_protected(6, ""));
+        assert!(!embeds_protected(6, "not json"));
+        // Only reposts are judged: a note quoting JSON is just text.
+        assert!(!embeds_protected(1, protected));
     }
 }

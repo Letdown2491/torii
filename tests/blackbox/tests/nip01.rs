@@ -152,6 +152,32 @@ async fn protected_events_need_their_author() {
 }
 
 #[tokio::test]
+async fn reposts_cannot_embed_protected_events() {
+    let (t, a) = one_member().await;
+    let b = Keys::generate();
+    let mut c = t.authed(&a).await;
+    let original = event(&b, 1, "protected elsewhere", &[&["-"]]);
+    let id = original.id.to_hex();
+    let author = pk(&b);
+
+    // NIP-70: a repost of a protected event must not embed it.
+    for kind in [6, 16] {
+        let embedded = event(&a, kind, &original.as_json(), &[&["e", &id], &["p", &author]]);
+        let (ok, msg) = c.publish(&embedded).await.unwrap();
+        assert!(!ok, "a kind {kind} repost embedding a protected event was accepted");
+        assert!(msg.starts_with("blocked:"), "reason: {msg}");
+    }
+
+    // Without the embedded event, the repost is fine.
+    let bare = event(&a, 6, "", &[&["e", &id], &["p", &author]]);
+    c.publish_ok(&bare).await;
+    // And so is a repost embedding an unprotected note.
+    let open = event(&b, 1, "open", &[]);
+    let embedded = event(&a, 6, &open.as_json(), &[&["e", &open.id.to_hex()]]);
+    c.publish_ok(&embedded).await;
+}
+
+#[tokio::test]
 async fn ephemeral_events_are_not_stored() {
     let (t, a) = one_member().await;
     let mut c = t.authed(&a).await;

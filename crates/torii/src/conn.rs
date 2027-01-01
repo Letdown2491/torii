@@ -600,6 +600,17 @@ fn event(s: &Session, view: &View, ev: &Event) -> Handled {
             .to_string(),
         ]);
     }
+    if crate::kinds::embeds_protected(ev.kind.as_u16(), &ev.content) {
+        return Handled::Reply(vec![
+            json!([
+                "OK",
+                ev.id,
+                false,
+                "blocked: reposts of protected events can't embed them"
+            ])
+            .to_string(),
+        ]);
+    }
     Handled::Publish(m, ev.clone())
 }
 
