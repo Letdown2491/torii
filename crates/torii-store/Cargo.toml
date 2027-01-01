@@ -12,6 +12,7 @@ heed.workspace = true
 libc = "0.2"
 nostr.workspace = true
 sha2.workspace = true
+tracing = "0.1"
 
 [dev-dependencies]
 heed.workspace = true

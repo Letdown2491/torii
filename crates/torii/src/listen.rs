@@ -1,6 +1,7 @@
 //! The addresses torii listens on, changed live. The relay's `listen_addr`,
-//! the onion listener (`[tor] onion_listen`) and the dashboard's own
-//! `[dashboard] listen_addr` each run their own accept loop. When the config
+//! the onion listener (`[tor] onion_listen`), the dashboard's own
+//! `[dashboard] listen_addr` and `[metrics] listen_addr` each run their own
+//! accept loop. When the config
 //! names a new address, the new one is bound first, then the old loop stops
 //! accepting. Its open websockets carry on: they run apart from the accept
 //! loop, so clients already connected aren't dropped. If the new address
@@ -34,6 +35,7 @@ struct Slots {
     relay: Option<Running>,
     onion: Option<Running>,
     dashboard: Option<Running>,
+    metrics: Option<Running>,
 }
 
 pub struct Listeners {
@@ -43,6 +45,8 @@ pub struct Listeners {
     relay_app: Router,
     /// The dashboard's own listener's routes.
     dashboard_app: Router,
+    /// `/metrics`, alone.
+    metrics_app: Router,
     slots: tokio::sync::Mutex<Slots>,
     /// Why the last change couldn't bind, per listener, for the dashboard.
     errors: Mutex<Vec<(Port, String)>>,
@@ -53,25 +57,34 @@ struct Wanted {
     relay: String,
     onion: Option<String>,
     dashboard: Option<String>,
+    metrics: Option<String>,
 }
 
 impl Wanted {
     fn of(cfg: &Config) -> Self {
         let d = cfg.dashboard.listen_addr.trim();
+        let m = cfg.metrics.listen_addr.trim();
         Self {
             relay: cfg.listen_addr.clone(),
             onion: cfg.tor.onion_listen(),
             dashboard: (!d.is_empty()).then(|| d.to_string()),
+            metrics: (!m.is_empty()).then(|| m.to_string()),
         }
     }
 }
 
 impl Listeners {
-    pub fn new(gate: Arc<Gate>, relay_app: Router, dashboard_app: Router) -> Arc<Self> {
+    pub fn new(
+        gate: Arc<Gate>,
+        relay_app: Router,
+        dashboard_app: Router,
+        metrics_app: Router,
+    ) -> Arc<Self> {
         Arc::new(Self {
             gate,
             relay_app,
             dashboard_app,
+            metrics_app,
             slots: tokio::sync::Mutex::default(),
             errors: Mutex::default(),
         })
@@ -83,7 +96,7 @@ impl Listeners {
         let want = Wanted::of(cfg);
         let mut s = self.slots.lock().await;
         let relay = TcpListener::bind(&want.relay).await?;
-        eprintln!(
+        tracing::info!(
             "torii {} listening on {}",
             env!("CARGO_PKG_VERSION"),
             want.relay
@@ -91,15 +104,20 @@ impl Listeners {
         s.relay = Some(self.run(relay, want.relay, Port::Relay));
         if let Some(addr) = want.onion {
             let l = TcpListener::bind(&addr).await?;
-            eprintln!("tor: onion listener on {addr}, each circuit counted on its own");
+            tracing::info!("tor: onion listener on {addr}, each circuit counted on its own");
             s.onion = Some(self.run(l, addr, Port::Onion));
         }
         if let Some(addr) = want.dashboard {
             let l = TcpListener::bind(&addr).await?;
-            eprintln!(
+            tracing::info!(
                 "dashboard on private listener {addr} (relay port serves the wire protocol and /healthz only)"
             );
             s.dashboard = Some(self.run(l, addr, Port::Dashboard));
+        }
+        if let Some(addr) = want.metrics {
+            let l = TcpListener::bind(&addr).await?;
+            tracing::info!("metrics on {addr}/metrics");
+            s.metrics = Some(self.run(l, addr, Port::Metrics));
         }
         Ok(())
     }
@@ -120,6 +138,8 @@ impl Listeners {
             &mut errors,
         )
         .await;
+        self.move_to(&mut s.metrics, want.metrics, Port::Metrics, &mut errors)
+            .await;
         *self.errors.locked() = errors;
     }
 
@@ -135,9 +155,14 @@ impl Listeners {
     /// Stop every accept loop and wait for their requests in flight.
     pub async fn stop(&self) {
         let mut s = self.slots.lock().await;
-        for r in [s.relay.take(), s.onion.take(), s.dashboard.take()]
-            .into_iter()
-            .flatten()
+        for r in [
+            s.relay.take(),
+            s.onion.take(),
+            s.dashboard.take(),
+            s.metrics.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = r.stop.send(());
             let _ = r.done.await;
@@ -159,7 +184,7 @@ impl Listeners {
             // Turned off: stop accepting.
             if let Some(r) = slot.take() {
                 stop(r).await;
-                eprintln!("{}: no longer listening, applied live", port.label());
+                tracing::info!("{}: no longer listening, applied live", port.label());
             }
             return;
         };
@@ -168,7 +193,7 @@ impl Listeners {
                 if let Some(r) = slot.take() {
                     stop(r).await;
                 }
-                eprintln!("{}: now listening on {addr}, applied live", port.label());
+                tracing::info!("{}: now listening on {addr}, applied live", port.label());
                 *slot = Some(self.run(l, addr, port));
             }
             Err(e)
@@ -186,7 +211,7 @@ impl Listeners {
                     .await;
             }
             Err(e) => {
-                eprintln!(
+                tracing::warn!(
                     "{}: can't listen on {addr}: {e}; still on the old address",
                     port.label()
                 );
@@ -205,11 +230,11 @@ impl Listeners {
     ) {
         match TcpListener::bind(&addr).await {
             Ok(l) => {
-                eprintln!("{}: now listening on {addr}, applied live", port.label());
+                tracing::info!("{}: now listening on {addr}, applied live", port.label());
                 *slot = Some(self.run(l, addr, port));
             }
             Err(e) => {
-                eprintln!("{}: can't listen on {addr}: {e}", port.label());
+                tracing::warn!("{}: can't listen on {addr}: {e}", port.label());
                 errors.push((port, format!("can't listen on {addr}: {e}")));
                 if let Some(old) = old
                     && let Ok(l) = TcpListener::bind(&old).await
@@ -223,6 +248,7 @@ impl Listeners {
     fn run(&self, listener: TcpListener, addr: String, port: Port) -> Running {
         let app = match port {
             Port::Dashboard => self.dashboard_app.clone(),
+            Port::Metrics => self.metrics_app.clone(),
             _ => self.relay_app.clone(),
         };
         let (stop, stopped) = oneshot::channel::<()>();
@@ -233,7 +259,7 @@ impl Listeners {
             })
             .await;
             if let Err(e) = r {
-                eprintln!("{}: {e}", port.label());
+                tracing::warn!("{}: {e}", port.label());
             }
         });
         Running { addr, stop, done }

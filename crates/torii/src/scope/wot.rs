@@ -429,7 +429,7 @@ impl View {
         let f = Filter::new().authors(members).kind(Kind::ContactList);
         match self.store.query(&f, usize::MAX, |_, _| true) {
             Ok(lists) => lists.iter().for_each(|ev| self.note_follows(ev)),
-            Err(e) => eprintln!("store: loading follow lists: {e}"),
+            Err(e) => tracing::warn!("store: loading follow lists: {e}"),
         }
     }
 

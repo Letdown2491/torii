@@ -187,7 +187,7 @@ impl WarmupTracker {
         }
         s.stage = Stage::Done;
         if let Err(e) = std::fs::write(data_dir.join(WARMED), b"") {
-            eprintln!("ingest: cannot record the first warm-up: {e}");
+            tracing::warn!("ingest: cannot record the first warm-up: {e}");
         }
     }
 

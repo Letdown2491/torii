@@ -236,7 +236,7 @@ async fn run(d: &Dash, pk: PublicKey, extra: Vec<String>, page: usize, job: &Job
             job.inner.locked().dones[i] = true;
         })
         .await;
-    eprintln!(
+    tracing::info!(
         "import: pulled {} events and DMs for {} (since {})",
         job.pulled.load(Ordering::Relaxed),
         &pk.to_hex()[..8],

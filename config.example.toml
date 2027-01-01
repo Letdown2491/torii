@@ -215,3 +215,11 @@ max_authors_per_req = 50
 # SSH/Tailscale; the relay port keeps serving the wire protocol + /healthz.
 # Must differ from the top-level listen_addr above.
 # listen_addr = "127.0.0.1:3335"
+
+[metrics]
+# Prometheus metrics at http://<listen_addr>/metrics: connections,
+# subscriptions, EVENTs by outcome, query and commit latency, store size,
+# queues, memory and file descriptors. Off unless set. They have a listener of
+# their own and never answer on the relay's or the dashboard's address, so
+# keep this one private (loopback, or a network only your scraper reaches).
+# listen_addr = "127.0.0.1:9334"

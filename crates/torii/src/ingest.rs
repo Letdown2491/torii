@@ -117,12 +117,12 @@ impl Ingest {
 
     pub async fn run(self: Arc<Self>) {
         if let Some(proxy) = crate::net::tor_proxy() {
-            eprintln!("tor: waiting for a circuit before resolving the follow graph...");
+            tracing::info!("tor: waiting for a circuit before resolving the follow graph...");
             let probe = self.conf().discovery_relays();
             if crate::net::wait_for_tor(&proxy, &probe, Duration::from_secs(120)).await {
-                eprintln!("tor: circuit ready");
+                tracing::info!("tor: circuit ready");
             } else {
-                eprintln!("tor: WARNING no circuit after 120s, resolution may be degraded");
+                tracing::warn!("tor: no circuit after 120s, resolution may be degraded");
             }
         }
         tokio::spawn(sample_reputation(self.state.clone()));
@@ -151,7 +151,7 @@ impl Ingest {
                     tokio::spawn(self.clone().watch_warmup());
                     (first, running) = (false, true);
                 } else if authors.is_empty() {
-                    eprintln!("ingest: no authors resolved yet (follow lists not found)");
+                    tracing::info!("ingest: no authors resolved yet (follow lists not found)");
                 } else if forced || !running || *self.current.locked() != authors {
                     // After a pause, backfill covers what the pause missed,
                     // and the webs of trust catch up on follow lists.
@@ -196,7 +196,7 @@ impl Ingest {
     fn stop(&self) {
         *self.generation.locked() = JoinSet::new();
         self.current.locked().clear();
-        eprintln!("ingest: paused; not fetching from other relays until it's turned back on");
+        tracing::info!("ingest: paused; not fetching from other relays until it's turned back on");
     }
 
     /// Members' follow lists (from the discovery relays and the store), and
@@ -228,7 +228,7 @@ impl Ingest {
             {
                 let follows: Vec<PublicKey> = list.tags.public_keys().collect();
                 if follows.len() > MAX_FOLLOWS_PER_MEMBER {
-                    eprintln!(
+                    tracing::info!(
                         "ingest: member {} follows {} accounts; ingesting the first {MAX_FOLLOWS_PER_MEMBER}",
                         &m.to_hex()[..8],
                         follows.len()
@@ -294,7 +294,7 @@ impl Ingest {
                 }
             }
             if !self.state.view.set_wot(*m, set, cover) {
-                eprintln!(
+                tracing::info!(
                     "wot: kept the previous web of trust for {}: this load found follow lists for only {} of {} follows",
                     &m.to_hex()[..8],
                     cover.found,
@@ -303,7 +303,7 @@ impl Ingest {
             }
         }
         self.state.view.retain_wot(&members);
-        eprintln!(
+        tracing::info!(
             "wot: refreshed web-of-trust filters for {} member(s)",
             members.len()
         );
@@ -358,7 +358,7 @@ impl Ingest {
             checked += chunk.len();
             self.state.warmup.checked(checked, lists);
         }
-        eprintln!("ingest: prefetched {fetched} relay-list and profile events");
+        tracing::info!("ingest: prefetched {fetched} relay-list and profile events");
 
         let feed = self.feed_routing(&authors, &disc);
         let inbox = self.member_routing(&members, |pk| {
@@ -432,7 +432,7 @@ impl Ingest {
             let (feed, inbox) = (feed.clone(), inbox.clone());
             tasks.spawn(async move { this.backfill(feed, inbox, since).await });
         }
-        eprintln!(
+        tracing::info!(
             "ingest: live feed for {} authors across {} relays ({subs} subscriptions), inbox across {}, DMs across {}",
             authors.len(),
             feed.len(),
@@ -557,7 +557,7 @@ impl Ingest {
             }
         }
         if uncovered > 0 {
-            eprintln!(
+            tracing::info!(
                 "coverage: {uncovered} follow(s) whose relays all look dead from here; also routing them via the discovery relays"
             );
         }
@@ -663,7 +663,7 @@ impl Ingest {
         }
         while set.join_next().await.is_some() {}
         let skipped = skipped.load(Ordering::Relaxed);
-        eprintln!(
+        tracing::info!(
             "ingest: negentropy reconcile done: {}/{} relays NIP-77 capable, {skipped} skipped (known incapable), +{} events gap-filled",
             capable.load(Ordering::Relaxed),
             routing.len() - skipped,
@@ -756,7 +756,7 @@ impl Ingest {
             total += n.unwrap_or(0);
         }
         if total > 0 {
-            eprintln!("ingest: backfill added {total} historical events");
+            tracing::info!("ingest: backfill added {total} historical events");
         }
     }
 

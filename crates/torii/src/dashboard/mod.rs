@@ -70,8 +70,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         .dns_resolver(Arc::new(PublicOnly))
         .build()
         .inspect_err(|e| {
-            eprintln!(
-                "dashboard: WARNING profile pictures are off: can't set up HTTPS ({e}). Install the system's CA certificates (ca-certificates) to turn them on."
+            tracing::warn!(
+                "dashboard: profile pictures are off: can't set up HTTPS ({e}). Install the system's CA certificates (ca-certificates) to turn them on."
             )
         })
         .ok();
@@ -776,7 +776,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
     out.stored = stored;
     out.db_bytes = view.file_bytes();
     out.used_bytes = tokio::task::block_in_place(|| view.used_bytes())
-        .inspect_err(|e| eprintln!("stats: cannot measure the store: {e}"))
+        .inspect_err(|e| tracing::warn!("stats: cannot measure the store: {e}"))
         .unwrap_or(0);
     out.map_bytes = view.map_bytes();
     out.cap_bytes = cfg.prune_above_bytes(out.map_bytes);

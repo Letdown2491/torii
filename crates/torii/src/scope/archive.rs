@@ -177,7 +177,7 @@ impl View {
         match self.store.query(&f, 1, |_, _| true) {
             Ok(mut evs) => evs.pop(),
             Err(e) => {
-                eprintln!("store: reading kind {} of {pk}: {e}", kind.as_u16());
+                tracing::warn!("store: reading kind {} of {pk}: {e}", kind.as_u16());
                 None
             }
         }

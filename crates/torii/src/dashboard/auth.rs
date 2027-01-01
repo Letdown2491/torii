@@ -153,14 +153,14 @@ pub async fn login(
         Err(e) => {
             // One line per refusal, with the address, for fail2ban. Until
             // the address is throttled; then this would flood the log.
-            eprintln!("dashboard: sign-in refused from {ip}: {e}");
+            tracing::warn!("dashboard: sign-in refused from {ip}: {e}");
             d.app.nip98.failed(ip);
             return text_error(StatusCode::UNAUTHORIZED, &format!("sign-in failed: {e}"));
         }
     };
     let role = Role::of(&cfg, &pk);
     if role == Role::None {
-        eprintln!(
+        tracing::warn!(
             "dashboard: sign-in refused from {ip}: {} is not a member",
             pk.to_hex()
         );

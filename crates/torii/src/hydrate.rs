@@ -97,6 +97,11 @@ impl Hydrator {
         let _ = self.tx.try_send(ev.clone());
     }
 
+    /// Events waiting for their references to be fetched.
+    pub fn depth(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     /// Forget `key`, so a later reference tries again.
     pub fn forget(&self, key: &str) {
         self.seen.locked().remove(key);
@@ -180,7 +185,7 @@ async fn resolve_refs(state: &AppState, ev: &Event) {
     let cap = if list { MAX_LIST_REFS } else { MAX_REFS };
     if ptrs.len() > cap {
         if list {
-            eprintln!(
+            tracing::info!(
                 "resolve: list {} references {} items, hydrating the first {cap}",
                 &ev.id.to_hex()[..8],
                 ptrs.len()
@@ -235,7 +240,7 @@ pub async fn resolve(state: &AppState, p: Pointer) {
     let new = tokio::task::block_in_place(|| view.ingest(&ev));
     if new {
         state.ingest_stats.record();
-        eprintln!(
+        tracing::info!(
             "resolve: hydrated referenced {} (kind {}) into the local feed",
             &ev.id.to_hex()[..8],
             ev.kind.as_u16()

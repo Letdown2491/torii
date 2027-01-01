@@ -119,7 +119,7 @@ async fn call(state: Arc<AppState>, caller: PublicKey, body: Vec<u8>) -> Value {
             // As the dashboard does: members, follows, ingest and the web of
             // trust all take the change now.
             if let Err(e) = state.apply_config() {
-                eprintln!("nip86: applying the member change: {e}");
+                tracing::warn!("nip86: applying the member change: {e}");
                 state.view.set_members(keys);
             }
             json!({"result": true})

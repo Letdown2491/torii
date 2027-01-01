@@ -124,8 +124,8 @@ impl Throttled {
             return;
         }
         match self.held.swap(0, Relaxed) {
-            0 => eprintln!("{}", line()),
-            n => eprintln!("{} (and {n} more like it)", line()),
+            0 => tracing::warn!("{}", line()),
+            n => tracing::warn!("{} (and {n} more like it)", line()),
         }
     }
 }

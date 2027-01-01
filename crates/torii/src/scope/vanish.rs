@@ -133,7 +133,7 @@ impl View {
             let _ = crate::personal::save_atomic(&path, &bytes);
         }
         if self.access.admit(pk).is_some() {
-            eprintln!(
+            tracing::info!(
                 "vanish: member {} asked every relay to erase them; their events are being erased here too",
                 &pk.to_hex()[..8]
             );
@@ -143,7 +143,7 @@ impl View {
         };
         std::thread::spawn(move || {
             let n = view.erase(pk, until);
-            eprintln!(
+            tracing::info!(
                 "vanish: erased {n} events of {} up to {}",
                 &pk.to_hex()[..8],
                 until.as_secs()
@@ -167,7 +167,7 @@ impl View {
                 let page = match self.store.query(&f, ERASE_BATCH, |_, _| true) {
                     Ok(p) => p,
                     Err(e) => {
-                        eprintln!("vanish: reading {}: {e}", &pk.to_hex()[..8]);
+                        tracing::warn!("vanish: reading {}: {e}", &pk.to_hex()[..8]);
                         break;
                     }
                 };

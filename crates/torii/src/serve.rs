@@ -70,6 +70,8 @@ pub enum Port {
     Onion,
     /// `[dashboard] listen_addr`: the dashboard's own.
     Dashboard,
+    /// `[metrics] listen_addr`: Prometheus metrics.
+    Metrics,
 }
 
 impl Port {
@@ -78,6 +80,7 @@ impl Port {
             Port::Relay => "relay listener",
             Port::Onion => "onion listener",
             Port::Dashboard => "dashboard listener",
+            Port::Metrics => "metrics listener",
         }
     }
 }
@@ -109,7 +112,7 @@ pub async fn serve(
                 Ok(x) => x,
                 Err(e) => {
                     // Out of descriptors, most likely: let some close.
-                    eprintln!("http: accept failed: {e}");
+                    tracing::warn!("http: accept failed: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -129,7 +132,7 @@ pub async fn serve(
                 let client = match tokio::time::timeout(PROXY_WAIT, proxy_header(&mut tcp)).await {
                     Ok(Ok(client)) => client.map_or(peer, |ip| SocketAddr::new(ip, 0)),
                     Ok(Err(e)) => {
-                        eprintln!("http: onion connection from {peer} dropped: {e}");
+                        tracing::warn!("http: onion connection from {peer} dropped: {e}");
                         return;
                     }
                     Err(_) => return,
@@ -344,6 +347,21 @@ fn uncount(m: &mut HashMap<IpAddr, usize>, b: IpAddr) {
 }
 
 impl Gate {
+    /// Open connections, and how many of them a member has signed in on.
+    pub fn counts(&self) -> (usize, usize) {
+        let g = self.inner.locked();
+        let members = g
+            .conns
+            .values()
+            .filter(|e| {
+                e.ticket
+                    .upgrade()
+                    .is_some_and(|t| t.member.load(Ordering::Acquire))
+            })
+            .count();
+        (g.conns.len(), members)
+    }
+
     /// `per_addr` of 0 turns the per-address cap off. `total` bounds all
     /// connections.
     pub fn new(per_addr: usize, total: usize, trusted: crate::net::Proxies) -> Arc<Self> {
@@ -393,7 +411,7 @@ impl Gate {
         if g.conns.len() >= self.total && !self.evict_oldest(&mut g, None) {
             if g.last_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
                 g.last_log = Some(Instant::now());
-                eprintln!(
+                tracing::info!(
                     "conn: refusing a connection: all {} are members'",
                     self.total
                 );
@@ -431,7 +449,7 @@ impl Gate {
         self.evict_oldest(g, Some(b));
         if g.last_log.is_none_or(|t| t.elapsed().as_secs() >= 10) {
             g.last_log = Some(Instant::now());
-            eprintln!(
+            tracing::info!(
                 "conn: {b} is holding {per_addr} connections that haven't signed in; closing the oldest"
             );
         }
