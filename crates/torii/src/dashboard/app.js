@@ -169,7 +169,7 @@ function renderOverview(d){
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
   renderClients(d.clients||[]);
   // With a public address, that one may be listed; the rest stay private.
-  if(d.serviceUrl) $('connect-relays').firstChild.textContent='Only the public address may go in the relay lists you publish on the ';
+  if(d.serviceUrl) $('connect-relays').firstChild.textContent='Only add the public address to the relay lists you publish on the ';
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
   const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
 }
@@ -185,7 +185,7 @@ function renderClients(cs){
   const el=$('clients'); if(!el) return;
   el.innerHTML=cs.length
     ?'<span class="k">signed in lately</span>'+cs.map(c=>`<div class="cli"><span class="v" title="${esc(c.agent)}">${esc(c.agent?midTrunc(c.agent,48):'a client that sent no name')}</span><span class="dim">${agoShort(c.at)} ago</span></div>`).join('')
-    :'<p class="hint">No client has signed in as you since torii started. If your client shows nothing from torii, check that it supports signing in to relays (NIP-42) and that it\'s set to do it.</p>';
+    :'<p class="hint">No client has signed in as you yet. If torii shows nothing in your client, check that the client signs in to relays (NIP-42).</p>';
 }
 // Quick toggles: what torii is doing right now, each linking to its section
 // in Settings. Members see the states; only the owner may change them, and
@@ -238,18 +238,18 @@ function renderPublic(){
     h+=`<div class="pubrow"><span class="tgl${pub.enabled?' on':''}" id="pub_on" role="switch" tabindex="0" aria-checked="${pub.enabled}" aria-label="Public mode"></span><span>Public mode</span>`
       +`<input class="field" id="pub_domain" aria-label="Public domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
       +`<button class="btn" id="pub_check"${pub.domain?'':' disabled'}>Check</button></div>`
-      +`<p class="hint">When it's on, anyone may read the public notes of members who opt in below, and people they trust may reply to them. DMs, drafts and everyone else's notes stay private. ${pub.docker?'Start the bundled proxy once with <code>docker compose --profile public up -d</code>, point the domain here, and forward ports 80 and 443.':'Put a TLS proxy in front, as deploy/PUBLIC-DEPLOYMENT.md describes.'}</p>`;
+      +`<p class="hint">Anyone can read the public notes of members who opt in. Everything else stays private.${pub.enabled?'':pub.docker?' To set up, forward ports 80 and 443 and run <code>docker compose --profile public up -d</code>.':' Needs a TLS proxy in front (see PUBLIC-DEPLOYMENT.md).'}</p>`;
     if(pubChecks) h+=`<ul class="pubchecks">${pubChecks.map(s=>`<li class="${s.ok===true?'ok':s.ok===false?'bad':'skip'}"><b>${esc(s.step)}</b> ${esc(s.detail||(s.ok===null?'not checked':''))}</li>`).join('')}</ul>`;
   }
   if(pub.enabled&&pub.url){
     h+=`<div class="pubrow"><span class="tgl${pub.me?' on':''}" id="pub_me" role="switch" tabindex="0" aria-checked="${pub.me}" aria-label="Serve my public notes"></span><span>Serve my public notes at <code>${esc(pub.url)}</code></span></div>`;
-    if(pub.me&&(!pub.inRelays||!pub.inDms)) h+=`<p class="hint">Add it to your relay lists so people's clients find your notes and send you replies and DMs here.`
-      +(!pub.inDms&&pub.dmCount>=3?` NIP-17 suggests one to three DM relays and you list ${pub.dmCount}, so it takes the place of your last one.`:'')
+    if(pub.me&&(!pub.inRelays||!pub.inDms)) h+=`<p class="hint">Add it to your relay lists so people can find your notes and reach you here.`
+      +(!pub.inDms&&pub.dmCount>=3?` It replaces the last of your ${pub.dmCount} DM relays, since clients expect three at most.`:'')
       +`<button class="btn" id="pub_add">Add to my lists</button></p>`;
   } else if(!owner&&!pub.enabled){
-    h+=`<p class="hint">This relay is private. The owner can turn on public mode, and then you can choose to serve your public notes here.</p>`;
+    h+=`<p class="hint">This relay is private. If the owner turns on public mode, you can choose to serve your public notes here.</p>`;
   }
-  if(pub.url&&(pub.inRelays||pub.inDms)&&!(pub.enabled&&pub.me)) h+=`<p class="hint">Your relay lists still name ${esc(pub.url)}, which doesn't serve your notes now.<button class="btn" id="pub_remove">Remove it</button></p>`;
+  if(pub.url&&(pub.inRelays||pub.inDms)&&!(pub.enabled&&pub.me)) h+=`<p class="hint">Your relay lists still include ${esc(pub.url)}, which no longer serves your notes.<button class="btn" id="pub_remove">Remove it</button></p>`;
   $('pubbody').innerHTML=h;
   $('pubcard').hidden=!h;
 }
