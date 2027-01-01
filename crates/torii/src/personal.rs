@@ -63,7 +63,7 @@ pub struct Personal {
 const DISMISSED: &str = "dismissed.json";
 const PRIVATE: &str = "privaterefs.json";
 const BLASTS: &str = "blasts.json";
-const TRUST: &str = "trustoverrides.json";
+pub const TRUST: &str = "trustoverrides.json";
 const COMMENTS: &str = "protectedcomments.json";
 pub const THREADS: &str = "threads.json";
 /// Articles whose comments are kept, in all.
@@ -79,30 +79,24 @@ impl Personal {
     }
 
     /// Point at a moved data directory, and write everything this holds
-    /// there, so nothing saved to the old one meanwhile is lost.
-    pub fn relocate(&self, to: &Path) {
+    /// there, so nothing saved to the old one meanwhile is lost. The files
+    /// that couldn't be written, with why.
+    pub fn relocate(&self, to: &Path) -> Vec<(&'static str, std::io::Error)> {
         *self.dir.locked() = to.to_path_buf();
-        let snapshot = |v: std::io::Result<Vec<u8>>, name: &str| {
-            if let Ok(b) = v {
-                let _ = save_atomic(&to.join(name), &b);
+        let mut failed = Vec::new();
+        let mut snapshot = |v: serde_json::Result<Vec<u8>>, name: &'static str| {
+            if let Err(e) = v
+                .map_err(std::io::Error::other)
+                .and_then(|b| save_atomic(&to.join(name), &b))
+            {
+                failed.push((name, e));
             }
         };
-        snapshot(
-            serde_json::to_vec(&*self.dismissed.locked()).map_err(Into::into),
-            DISMISSED,
-        );
-        snapshot(
-            serde_json::to_vec(&*self.private.locked()).map_err(Into::into),
-            PRIVATE,
-        );
-        snapshot(
-            serde_json::to_vec(&*self.comments.locked()).map_err(Into::into),
-            COMMENTS,
-        );
-        snapshot(
-            serde_json::to_vec(&*self.blasts.locked()).map_err(Into::into),
-            BLASTS,
-        );
+        snapshot(serde_json::to_vec(&*self.dismissed.locked()), DISMISSED);
+        snapshot(serde_json::to_vec(&*self.private.locked()), PRIVATE);
+        snapshot(serde_json::to_vec(&*self.comments.locked()), COMMENTS);
+        snapshot(serde_json::to_vec(&*self.blasts.locked()), BLASTS);
+        failed
     }
 
     pub fn load(dir: &Path) -> Self {

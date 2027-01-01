@@ -79,7 +79,7 @@ pub struct AppState {
     /// The config torii started with. Every setting applies live, so
     /// nothing reads this; [`Self::config`] has the config in effect.
     pub cfg: Config,
-    settings: config::Live,
+    settings: Arc<config::Live>,
     pub wake: stats::Wake,
     pub personal: Arc<personal::Personal>,
     pub ingest_stats: Arc<stats::IngestStats>,
@@ -146,38 +146,58 @@ impl AppState {
 
     /// Move the store to a new `data_dir`, or give it a new `map_size_gb`,
     /// in the background. Both copy or reopen the store while it serves.
+    /// Changes wait their turn, and each applies the config in effect when
+    /// its turn comes, not the one that queued it.
     fn apply_storage(&self, cfg: &Config) {
-        let (map, dir) = (cfg.map_size_gb << 30, cfg.data_dir.clone());
-        if self.view.map_bytes() == map as u64 && self.view.store_dir() == dir.join("store") {
+        if self.view.map_bytes() == cfg.map_bytes() as u64
+            && self.view.store_dir() == cfg.data_dir.join("store")
+        {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (view, personal, reputation) = (
+        let (view, personal, reputation, settings) = (
             self.view.clone(),
             self.personal.clone(),
             self.reputation.clone(),
+            self.settings.clone(),
         );
         let (lock, notes) = (self.storage_change.clone(), self.storage_notes.clone());
         rt.spawn_blocking(move || {
             let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cfg = settings.get();
+            let (map, dir) = (cfg.map_bytes(), cfg.data_dir.clone());
             let mut said = Vec::new();
             let from = view.store_dir();
             let to = dir.join("store");
             if from != to {
+                let old = from.parent().unwrap_or(&from).to_path_buf();
                 match move_data_dir(&view, &personal, &reputation, &from, &dir) {
-                    Ok(()) => {
-                        let old = from.parent().unwrap_or(&from).display().to_string();
+                    Ok(Moved::Whole) => {
                         tracing::info!("settings: data moved to {}, applied live", dir.display());
                         said.push(format!(
-                            "data_dir moved to {}. The old copy at {old} is no longer used and can be deleted.",
-                            dir.display()
+                            "data_dir moved to {}. The old copy at {} is no longer used and can be deleted.",
+                            dir.display(),
+                            old.display()
                         ));
+                    }
+                    Ok(Moved::Partly(missing)) => {
+                        let line = format!(
+                            "data_dir moved to {}, but some state files couldn't be written there ({missing}). Keep the old copy at {}, and copy those files over from it before restarting torii.",
+                            dir.display(),
+                            old.display()
+                        );
+                        tracing::warn!("settings: {line}");
+                        said.push(line);
                     }
                     Err(e) => {
                         tracing::warn!("settings: can't move the data to {}: {e}", dir.display());
-                        said.push(format!("data_dir: can't move the data to {}: {e}", dir.display()));
+                        said.push(format!(
+                            "data_dir: can't move the data to {}: {e}. {}",
+                            dir.display(),
+                            put_data_dir_back(&cfg.path, &old)
+                        ));
                     }
                 }
             }
@@ -515,7 +535,7 @@ async fn upgrade_from_0_38(
         .await
     });
     let data_dir = cfg.data_dir.clone();
-    let (path, map) = (cfg.data_dir.join("store"), cfg.map_size_gb << 30);
+    let (path, map) = (cfg.data_dir.join("store"), cfg.map_bytes());
     let store = tokio::task::spawn_blocking(move || {
         if let Err(e) = upgrade::run(&store, &data_dir) {
             tracing::warn!("upgrade: {e}");
@@ -537,13 +557,19 @@ async fn upgrade_from_0_38(
 }
 
 /// The dashboard's routes on the relay port answer only while it has no
-/// address of its own.
+/// listener of its own: not as soon as the config names an address, which
+/// may not bind, but once that address is actually listening.
 async fn dashboard_here(
     State(state): State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if !state.config().dashboard.listen_addr.trim().is_empty() {
+    let cfg = state.config();
+    let own = match state.listeners.get() {
+        Some(l) => l.dashboard_own(),
+        None => !cfg.dashboard.listen_addr.trim().is_empty(),
+    };
+    if own {
         return StatusCode::NOT_FOUND.into_response();
     }
     next.run(req).await
@@ -554,33 +580,114 @@ async fn preflight() -> Response {
     (StatusCode::NO_CONTENT, cors()).into_response()
 }
 
+/// How a data directory move ended, once the store itself moved.
+enum Moved {
+    /// Everything is in the new directory.
+    Whole,
+    /// The store moved, but these state files didn't make it.
+    Partly(String),
+}
+
 /// Move torii's data to `to` while it serves: the store as a compacted copy,
 /// then the small state files, which are written fresh from memory there.
-/// The old directory is left in place.
+/// The old directory is left in place. An error means nothing moved: torii
+/// still uses the old directory.
 fn move_data_dir(
     view: &View,
     personal: &personal::Personal,
     reputation: &profile::Reputation,
     from_store: &std::path::Path,
     to: &std::path::Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Moved> {
     std::fs::create_dir_all(to)?;
     view.relocate_store(&to.join("store"))?;
-    // Files torii keeps beside the store that nothing holds in memory (the
-    // warm-up marker, the 0.38 move's progress): copied as they are.
+    let mut missing = Vec::new();
+    let mut failed = |name: &std::ffi::OsStr, e: &dyn std::fmt::Display| {
+        tracing::warn!(
+            "settings: can't write {} in the new data_dir: {e}",
+            name.display()
+        );
+        missing.push(name.to_string_lossy().into_owned());
+    };
+    // Every file torii keeps beside the store, copied as it is: the ones
+    // nothing holds in memory (the warm-up marker, the 0.38 move's
+    // progress) stay that way, and the rest are written fresh below.
+    let mut old_files = Vec::new();
+    // Past the store's move, nothing returns an error: the store is in the
+    // new directory now, and a missing file is reported instead.
     if let Some(from) = from_store.parent() {
-        for e in std::fs::read_dir(from)?.flatten() {
-            let (path, name) = (e.path(), e.file_name());
-            if path.is_file() && !to.join(&name).exists() {
-                let _ = std::fs::copy(&path, to.join(&name));
+        match std::fs::read_dir(from) {
+            Ok(dir) => {
+                for e in dir.flatten() {
+                    let (path, name) = (e.path(), e.file_name());
+                    if !path.is_file() {
+                        continue;
+                    }
+                    if !to.join(&name).exists()
+                        && let Err(e) = std::fs::copy(&path, to.join(&name))
+                    {
+                        // A temporary file that was renamed away meanwhile.
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            continue;
+                        }
+                        failed(&name, &e);
+                    }
+                    old_files.push(name);
+                }
             }
+            Err(e) => failed(std::ffi::OsStr::new("the old folder's other files"), &e),
         }
     }
-    personal.relocate(to);
-    reputation.relocate(to.join(profile::REPUTATION_FILE));
+    for (name, e) in personal.relocate(to) {
+        failed(std::ffi::OsStr::new(name), &e);
+    }
+    if let Err(e) = reputation.relocate(to.join(profile::REPUTATION_FILE)) {
+        failed(std::ffi::OsStr::new(profile::REPUTATION_FILE), &e);
+    }
     view.relocate_vanished(to.join(VANISHED_FILE));
-    let _ = personal::save_atomic(&personal.trust_path(), &view.trust_json());
-    Ok(())
+    if let Err(e) = personal::save_atomic(&personal.trust_path(), &view.trust_json()) {
+        failed(std::ffi::OsStr::new(personal::TRUST), &e);
+    }
+    // Whatever the old directory held must be in the new one as a file.
+    for name in old_files {
+        if !to.join(&name).is_file() && !missing.iter().any(|m| *m == *name.to_string_lossy()) {
+            missing.push(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(if missing.is_empty() {
+        Moved::Whole
+    } else {
+        missing.sort();
+        missing.dedup();
+        Moved::Partly(missing.join(", "))
+    })
+}
+
+/// After a failed move, point the config's `data_dir` back at `old`, where
+/// the data still is, so a restart doesn't open an empty store. Says what
+/// happened, for the owner.
+fn put_data_dir_back(path: &std::path::Path, old: &std::path::Path) -> String {
+    let Some(old_text) = old.to_str() else {
+        return format!(
+            "The config still names the new folder: set data_dir back to {} before restarting torii, or it starts with an empty store.",
+            old.display()
+        );
+    };
+    match config::edit(path, |doc| {
+        doc["data_dir"] = toml_edit::value(old_text);
+        Ok(())
+    }) {
+        Ok(()) => {
+            tracing::info!("settings: data_dir put back to {old_text}, where the data still is");
+            format!("data_dir is back to {old_text}, where the data still is.")
+        }
+        Err(e) => {
+            tracing::warn!("settings: can't put data_dir back to {old_text}: {e:#}");
+            format!(
+                "The config still names the new folder, and putting it back failed ({e:#}): set data_dir back to {old_text} before restarting torii, or it starts with an empty store."
+            )
+        }
+    }
 }
 
 /// The requests to vanish torii honours (see scope/vanish.rs).
@@ -665,7 +772,7 @@ async fn run() -> anyhow::Result<()> {
         serve::connection_budget(),
         cfg.proxies.clone(),
     );
-    let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_size_gb << 30)?;
+    let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_bytes())?;
     if upgrade::pending(&cfg.data_dir) {
         store = upgrade_from_0_38(store, &cfg, gate.clone()).await?;
     }
@@ -733,7 +840,7 @@ async fn run() -> anyhow::Result<()> {
         outbox,
         own,
         live,
-        settings: config::Live::new(&path, cfg.clone()),
+        settings: Arc::new(config::Live::new(&path, cfg.clone())),
         config_path: path,
         cfg: cfg.clone(),
         wake: stats::Wake::default(),

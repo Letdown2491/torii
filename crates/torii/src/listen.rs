@@ -12,6 +12,7 @@
 //! 0.0.0.0:3334) can't bind both at once, so there the old loop stops first,
 //! and comes back if the new bind fails.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -50,6 +51,10 @@ pub struct Listeners {
     slots: tokio::sync::Mutex<Slots>,
     /// Why the last change couldn't bind, per listener, for the dashboard.
     errors: Mutex<Vec<(Port, String)>>,
+    /// Whether the dashboard's own listener is bound. Until it is, the
+    /// relay port keeps serving the dashboard, so a new address that fails
+    /// to bind doesn't lock the owner out.
+    dashboard_own: AtomicBool,
 }
 
 /// The addresses a config asks for.
@@ -87,6 +92,7 @@ impl Listeners {
             metrics_app,
             slots: tokio::sync::Mutex::default(),
             errors: Mutex::default(),
+            dashboard_own: AtomicBool::new(false),
         })
     }
 
@@ -114,6 +120,8 @@ impl Listeners {
             );
             s.dashboard = Some(self.run(l, addr, Port::Dashboard));
         }
+        self.dashboard_own
+            .store(s.dashboard.is_some(), Ordering::Release);
         if let Some(addr) = want.metrics {
             let l = TcpListener::bind(&addr).await?;
             tracing::info!("metrics on {addr}/metrics");
@@ -138,9 +146,16 @@ impl Listeners {
             &mut errors,
         )
         .await;
+        self.dashboard_own
+            .store(s.dashboard.is_some(), Ordering::Release);
         self.move_to(&mut s.metrics, want.metrics, Port::Metrics, &mut errors)
             .await;
         *self.errors.locked() = errors;
+    }
+
+    /// Whether the dashboard has a listener of its own, bound now.
+    pub fn dashboard_own(&self) -> bool {
+        self.dashboard_own.load(Ordering::Acquire)
     }
 
     /// Why the last change couldn't move a listener, for the dashboard.

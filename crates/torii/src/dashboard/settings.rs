@@ -184,6 +184,16 @@ impl Settings {
                 "switch on at least one kind; with none, torii would ingest the defaults".into(),
             );
         }
+        if self
+            .retention
+            .as_ref()
+            .is_some_and(|r| r.global_gb > config::MAX_GB as i64)
+        {
+            return Err(format!(
+                "the store size cap can be at most {} GB",
+                config::MAX_GB
+            ));
+        }
         // A malformed key would write a config that fails to load.
         for m in self.members.iter().flatten() {
             if let Err(e) = PublicKey::parse(&m.pubkey) {

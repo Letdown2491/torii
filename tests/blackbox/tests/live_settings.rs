@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use serde_json::json;
+use torii_blackbox::dashboard::Dash;
 use torii_blackbox::http::nip11;
 use torii_blackbox::torii::free_port;
 use torii_blackbox::*;
@@ -152,4 +153,73 @@ async fn the_map_size_and_data_dir_change_live() {
     for ev in [&note, &later, &moved] {
         assert!(has_id(&c.query(json!({"ids": [ev.id.to_hex()]})).await, &ev.id.to_hex()), "lost in the move");
     }
+}
+
+/// A move that fails leaves the data where it was, and the config must say
+/// so: otherwise the next start opens an empty store at the new folder.
+#[tokio::test]
+async fn a_data_dir_move_that_fails_puts_the_config_back() {
+    let a = Keys::generate();
+    let mut t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let mut c = t.authed(&a).await;
+    let note = event(&a, 1, "staying put", &[]);
+    c.publish_ok(&note).await;
+
+    // A folder inside a file can't be made.
+    std::fs::write(t.dir().join("a-file"), b"").unwrap();
+    let old = t.dir().join("data");
+    let new = t.dir().join("a-file").join("data");
+    let (old_line, new_line) =
+        (format!("data_dir = {:?}", old.to_str().unwrap()), format!("data_dir = {:?}", new.to_str().unwrap()));
+    t.edit_config(|cfg| cfg.replace(&old_line, &new_line));
+    let log = t.wait_log("data_dir put back to", 1).await;
+    assert!(log.contains("can't move the data to"), "the move didn't fail:\n{log}");
+    assert!(log.contains("data_dir put back to"), "the config wasn't put back:\n{log}");
+    let cfg = std::fs::read_to_string(t.config_path()).unwrap();
+    assert!(cfg.contains(&old_line) && !cfg.contains(&new_line), "the config names the failed folder:\n{cfg}");
+
+    let o = Dash::signed_in(&t, &a).await;
+    let warnings = o.get("/api/stats").await.json()["configWarnings"].to_string();
+    assert!(warnings.contains("back to"), "the owner wasn't told: {warnings}");
+
+    t.restart().await;
+    let mut c = t.authed(&a).await;
+    assert!(has_id(&c.query(json!({"ids": [note.id.to_hex()]})).await, &note.id.to_hex()), "restarted on an empty store");
+}
+
+/// The store moved but a state file didn't: the old copy still holds it, so
+/// the owner mustn't be told to delete it.
+#[tokio::test]
+async fn a_data_dir_move_with_missing_state_keeps_the_old_copy() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let old = t.dir().join("data");
+    let new = t.dir().join("elsewhere");
+    // A folder where a state file goes: the file can't be written.
+    std::fs::create_dir_all(new.join("privaterefs.json")).unwrap();
+    t.edit_config(|cfg| {
+        cfg.replace(&format!("data_dir = {:?}", old.to_str().unwrap()), &format!("data_dir = {:?}", new.to_str().unwrap()))
+    });
+    let log = t.wait_log("couldn't be written there", 1).await;
+    assert!(log.contains("couldn't be written there (privaterefs.json)"), "the missing file wasn't named:\n{log}");
+    let o = Dash::signed_in(&t, &a).await;
+    let warnings = o.get("/api/stats").await.json()["configWarnings"].to_string();
+    assert!(warnings.contains("Keep the old copy"), "{warnings}");
+    assert!(!warnings.contains("can be deleted"), "told to delete the only copy: {warnings}");
+}
+
+/// A dashboard address that won't bind mustn't take the dashboard off the
+/// relay port, or nobody can reach it to fix the setting.
+#[tokio::test]
+async fn a_dashboard_address_that_fails_to_bind_keeps_it_on_the_relay_port() {
+    let a = Keys::generate();
+    let t = Torii::start(ToriiConfig::members(&[&a])).await;
+    let relay = t.http_url();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    t.edit_config(|c| format!("{c}\n[dashboard]\nlisten_addr = \"127.0.0.1:{port}\"\n"));
+    let log = t.wait_log(&format!("can't listen on 127.0.0.1:{port}"), 1).await;
+    assert!(log.contains(&format!("can't listen on 127.0.0.1:{port}")), "the bind didn't fail:\n{log}");
+    assert_eq!(http_status(&format!("{relay}/api/session")).await, Some(200), "the dashboard left the relay port");
+    drop(taken);
 }
