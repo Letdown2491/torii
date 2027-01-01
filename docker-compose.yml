@@ -34,8 +34,11 @@ services:
       TORII_BIND: "${TORII_BIND:-127.0.0.1}"
       TORII_ENV_FILE: "/etc/torii/host.env"
       # The port the tor sidecar's hidden service connects to (tor/torrc), with
-      # a PROXY header per circuit. Never publish it.
+      # a PROXY header per circuit. Never publish it. torii believes those
+      # headers only from the sidecar (TORII_ONION_FROM, its container name),
+      # so nothing else on torii's networks can pose as an onion visitor.
       TORII_ONION_LISTEN: "0.0.0.0:3335"
+      TORII_ONION_FROM: "torii-tor"
     volumes:
       - torii-data:/data
       # Your config (members, etc.), writable so the dashboard's Settings persist.
@@ -90,3 +93,6 @@ networks:
     ipam:
       config:
         - subnet: 172.31.254.0/24
+          # Containers without a fixed address get one from the upper half,
+          # so torii can't take the proxy's 172.31.254.2 first.
+          ip_range: 172.31.254.128/25

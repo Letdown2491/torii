@@ -166,3 +166,35 @@ async fn relays_on_non_public_addresses_are_never_dialled() {
         assert!(!asked.iter().any(|h| h.contains(host)), "torii asked the proxy for {p}: {asked:?}");
     }
 }
+
+/// What the onion listener answers to `GET /healthz` after `header`; empty
+/// when it closes the connection instead.
+async fn onion_health(port: u16, header: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!("{header}\r\nGET /healthz HTTP/1.1\r\nHost: torii.onion\r\nConnection: close\r\n\r\n");
+    let _ = s.write_all(req.as_bytes()).await;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Only Tor may say which circuit an onion visitor is on. A PROXY header
+/// naming any other address, loopback to skip the per-address cap, or a real
+/// address to get it banned through the sign-in log, is refused.
+#[tokio::test]
+async fn the_onion_listener_takes_only_tor_circuits() {
+    let port = torii_blackbox::torii::free_port();
+    let cfg = ToriiConfig { env: vec![("TORII_ONION_LISTEN".into(), format!("127.0.0.1:{port}"))], ..Default::default() };
+    let _t = Torii::start(cfg).await;
+    let tor = onion_health(port, "PROXY TCP6 fc00:dead:beef:4dad::0:7 ::1 7 80").await;
+    assert!(tor.starts_with("HTTP/1.1 200"), "a Tor circuit was refused: {tor:?}");
+    for forged in [
+        "PROXY TCP4 127.0.0.1 127.0.0.1 5000 80",
+        "PROXY TCP4 203.0.113.9 10.0.0.2 5000 80",
+        "PROXY TCP6 2001:db8::1 ::1 5000 80",
+    ] {
+        let got = onion_health(port, forged).await;
+        assert!(got.is_empty(), "{forged} was served: {got:?}");
+    }
+}
