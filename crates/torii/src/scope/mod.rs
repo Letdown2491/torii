@@ -711,13 +711,15 @@ impl View {
     /// What another relay may make torii store. Upstream data is a
     /// stranger's: no bigger than a client may send, not dated in the
     /// future (it would sit at the top of every feed, and retention measures
-    /// age from it), no gift wrap that no member can open, and no author-only
-    /// kind of someone who isn't a member.
+    /// age from it), no gift wrap that no member can open, no author-only
+    /// kind of someone who isn't a member, and no repost embedding a
+    /// protected event (NIP-70).
     fn worth_keeping(&self, ev: &Event) -> bool {
         let k = ev.kind.as_u16();
         let now = Timestamp::now().as_secs();
         if ev.created_at.as_secs() > now + MAX_FUTURE_SECS
             || ev.as_json().len() > crate::net::MAX_EVENT_BYTES
+            || kinds::embeds_protected(k, &ev.content)
         {
             return false;
         }
