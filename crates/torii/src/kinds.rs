@@ -210,11 +210,17 @@ mod tests {
 
     #[test]
     fn the_sets_agree() {
-        // Every inbox kind is kept by the notes tier, and ingested by default.
+        // Every inbox kind is kept by the notes tier, and ingested by default,
+        // except eCash zaps: they carry the recipient's money, so no tier
+        // ages them out, and torii doesn't fetch the ones others were sent.
         for k in INBOX {
+            let ecash = is_ecash_zap(k);
+            assert_eq!(TIER_NOTES.contains(&k), !ecash, "{k}");
+            assert_eq!(DEFAULT_INGEST.contains(&k), !ecash, "{k}");
+        }
+        for k in [NUTZAP, SCRUPLE_ZAP] {
             assert!(
-                TIER_NOTES.contains(&k) && DEFAULT_INGEST.contains(&k),
-                "{k}"
+                is_inbox(k) && is_zap(k) && !TIER_MEDIA.contains(&k) && !TIER_LONG.contains(&k)
             );
         }
         // Private kinds are never ingested from other relays by default.
