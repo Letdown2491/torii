@@ -187,7 +187,8 @@ pub struct View {
     /// Who each member follows, from their newest kind:3.
     follows: RwLock<HashMap<PublicKey, (Timestamp, HashSet<PublicKey>)>>,
     access: Access,
-    max_limit: usize,
+    /// `max_query_limit`, set live by a settings change.
+    max_limit: std::sync::atomic::AtomicUsize,
     /// `[ingest] wot_inbox`: hide inbox events from outside a member's web of
     /// trust.
     wot_inbox: AtomicBool,
@@ -283,7 +284,7 @@ impl View {
             store,
             follows: RwLock::default(),
             access,
-            max_limit,
+            max_limit: std::sync::atomic::AtomicUsize::new(max_limit),
             wot_inbox: AtomicBool::new(wot_inbox),
             wot: RwLock::default(),
             wot_cover: std::sync::Mutex::default(),
@@ -292,6 +293,16 @@ impl View {
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
             nearly_full: AtomicBool::new(false),
         }
+    }
+
+    /// The most events one REQ filter gets (`max_query_limit`).
+    pub fn max_limit(&self) -> usize {
+        self.max_limit.load(Ordering::Relaxed)
+    }
+
+    /// Take a new `max_query_limit`, for the next query on.
+    pub fn set_max_limit(&self, n: usize) {
+        self.max_limit.store(n, Ordering::Relaxed);
     }
 
     /// Measure the store against its map, and stop or resume storing
@@ -417,7 +428,8 @@ impl View {
 
     /// The page size a REQ gets: the filter's limit, capped by torii's.
     pub fn page_limit(&self, filter: &Filter) -> usize {
-        filter.limit.unwrap_or(self.max_limit).min(self.max_limit)
+        let max = self.max_limit();
+        filter.limit.unwrap_or(max).min(max)
     }
 
     /// The parts of the store a member's matches can be in, for a filter
@@ -825,6 +837,24 @@ impl View {
     }
 
     /// The LMDB map size: saves fail once the used pages reach it.
+    /// Change the store's map size while serving (`map_size_gb`).
+    pub fn resize_store(&self, bytes: usize) -> Result<()> {
+        self.store.resize(bytes)?;
+        // Measure against the new map at once.
+        let _ = self.check_size();
+        Ok(())
+    }
+
+    /// Move the store to `dir` while serving (`data_dir`).
+    pub fn relocate_store(&self, dir: &std::path::Path) -> Result<()> {
+        self.store.relocate(dir)
+    }
+
+    /// Where the store lives now.
+    pub fn store_dir(&self) -> std::path::PathBuf {
+        self.store.dir()
+    }
+
     pub fn map_bytes(&self) -> u64 {
         self.store.map_bytes()
     }

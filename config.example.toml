@@ -2,10 +2,10 @@
 # Copy to config.toml and edit. Run: torii -config config.toml
 #
 # torii notices when this file changes, whether the dashboard saved it or you
-# edited it, and applies the new settings within a few seconds. These need a
-# restart: listen_addr, data_dir, map_size_gb, max_query_limit,
-# max_conns_per_ip, trusted_proxies, service_url, private_hosts,
-# [tor] onion_listen and [dashboard] listen_addr.
+# edited it, and applies the new settings within a few seconds, all of them,
+# with no restart. A new address is bound before the old one closes, and
+# clients already connected stay connected. A new data_dir gets a copy of the
+# store while torii serves; the old one is left for you to delete.
 # If an edit leaves the file unreadable, torii logs why, shows it on the
 # owner's Overview, and carries on with the settings it had.
 
@@ -35,7 +35,7 @@ private_hosts = []
 # IP (per-IP rate limiting). Leave empty for a directly exposed relay: XFF is
 # then ignored so a client can't spoof its address. Set to your proxy's address
 # when running a public instance behind Caddy/nginx (see deploy/Caddyfile.example).
-# Accepts IPs or CIDRs, e.g. trusted_proxies = ["127.0.0.1", "::1"]. Restart to apply.
+# Accepts IPs or CIDRs, e.g. trusted_proxies = ["127.0.0.1", "::1"].
 trusted_proxies = []
 
 # How many connections one client address (IPv6 by /64) may hold open without
@@ -43,7 +43,7 @@ trusted_proxies = []
 # refused, so someone holding sockets open can't lock members out, and members'
 # signed-in connections don't count. Behind a trusted proxy the forwarded address
 # is counted. Loopback is never capped. Unset or 0 means 32; a negative value
-# turns the cap off. Restart to apply.
+# turns the cap off.
 max_conns_per_ip = 32
 
 # Max events returned per REQ.
@@ -117,7 +117,7 @@ socks5 = "127.0.0.1:9050"
 # here, with `HiddenServiceExportCircuitID haproxy` in torrc, and Tor tells
 # torii which circuit each connection came on: each counts against
 # max_conns_per_ip on its own. Only Tor should reach this port. The Docker setup
-# does this for you (TORII_ONION_LISTEN in docker-compose.yml). Restart to apply.
+# does this for you (TORII_ONION_LISTEN in docker-compose.yml).
 #   torrc:   HiddenServicePort 80 127.0.0.1:3335
 #            HiddenServiceExportCircuitID haproxy
 # onion_listen = "127.0.0.1:3335"
@@ -196,5 +196,5 @@ max_authors_per_req = 50
 # On a public instance, bind the dashboard to its own private address so the
 # relay is public but the login/settings control plane is not. Reach it over
 # SSH/Tailscale; the relay port keeps serving the wire protocol + /healthz.
-# Must differ from the top-level listen_addr above. Restart to apply.
+# Must differ from the top-level listen_addr above.
 # listen_addr = "127.0.0.1:3335"

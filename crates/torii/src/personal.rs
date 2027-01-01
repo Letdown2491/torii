@@ -42,7 +42,8 @@ struct PrivateRefs {
 }
 
 pub struct Personal {
-    dir: PathBuf,
+    /// The data directory; a live `data_dir` change moves it.
+    dir: Mutex<PathBuf>,
     /// Comments kept as long as the article they're on: coordinate ->
     /// comment id hex -> true (protectedcomments.json).
     comments: Mutex<HashMap<String, HashMap<String, bool>>>,
@@ -69,9 +70,41 @@ const MAX_PROTECTED_COORDS: usize = 2000;
 const MAX_COMMENTS_PER_COORD: usize = 5000;
 
 impl Personal {
+    /// The data directory now.
+    pub fn dir(&self) -> PathBuf {
+        self.dir.locked().clone()
+    }
+
+    /// Point at a moved data directory, and write everything this holds
+    /// there, so nothing saved to the old one meanwhile is lost.
+    pub fn relocate(&self, to: &Path) {
+        *self.dir.locked() = to.to_path_buf();
+        let snapshot = |v: std::io::Result<Vec<u8>>, name: &str| {
+            if let Ok(b) = v {
+                let _ = save_atomic(&to.join(name), &b);
+            }
+        };
+        snapshot(
+            serde_json::to_vec(&*self.dismissed.locked()).map_err(Into::into),
+            DISMISSED,
+        );
+        snapshot(
+            serde_json::to_vec(&*self.private.locked()).map_err(Into::into),
+            PRIVATE,
+        );
+        snapshot(
+            serde_json::to_vec(&*self.comments.locked()).map_err(Into::into),
+            COMMENTS,
+        );
+        snapshot(
+            serde_json::to_vec(&*self.blasts.locked()).map_err(Into::into),
+            BLASTS,
+        );
+    }
+
     pub fn load(dir: &Path) -> Self {
         Self {
-            dir: dir.to_path_buf(),
+            dir: Mutex::new(dir.to_path_buf()),
             comments: Mutex::new(load_json(&dir.join(COMMENTS))),
             comments_dirty: std::sync::atomic::AtomicBool::new(false),
             dismissed: Mutex::new(load_json(&dir.join(DISMISSED))),
@@ -83,7 +116,7 @@ impl Personal {
 
     /// Where the trust overrides are kept (the WoT filter holds them).
     pub fn trust_path(&self) -> PathBuf {
-        self.dir.join(TRUST)
+        self.dir().join(TRUST)
     }
 
     /// Hide an inbox item from one member's inbox page. The event stays: it
@@ -99,7 +132,7 @@ impl Personal {
             mine.insert(id, true);
             serde_json::to_vec(&*d)?
         };
-        save_atomic(&self.dir.join(DISMISSED), &snapshot)
+        save_atomic(&self.dir().join(DISMISSED), &snapshot)
     }
 
     /// The ids a member has dismissed.
@@ -133,7 +166,7 @@ impl Personal {
             p.insert(member.to_hex(), PrivateRefs { tags: kept });
             serde_json::to_vec(&*p)?
         };
-        save_atomic(&self.dir.join(PRIVATE), &snapshot)
+        save_atomic(&self.dir().join(PRIVATE), &snapshot)
     }
 
     /// Keep `ids`, the current comments on the article at `coord`, from
@@ -189,12 +222,12 @@ impl Personal {
         }
         let bytes = serde_json::to_vec(&*self.comments.locked());
         if let Ok(b) = bytes {
-            let _ = save_atomic(&self.dir.join(COMMENTS), &b);
+            let _ = save_atomic(&self.dir().join(COMMENTS), &b);
         }
     }
 
     pub fn threads_path(&self) -> PathBuf {
-        self.dir.join(THREADS)
+        self.dir().join(THREADS)
     }
 
     /// Every member's private-list references, to fetch at startup.
@@ -271,7 +304,7 @@ impl Personal {
         }
         let snapshot = serde_json::to_vec(&*self.blasts.locked());
         if let Ok(b) = snapshot
-            && save_atomic(&self.dir.join(BLASTS), &b).is_err()
+            && save_atomic(&self.dir().join(BLASTS), &b).is_err()
         {
             // Try again next time.
             self.blasts_dirty

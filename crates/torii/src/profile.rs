@@ -226,7 +226,8 @@ struct Rep {
 }
 
 pub struct Reputation {
-    path: PathBuf,
+    /// Where it's saved; a live `data_dir` change moves it.
+    path: Mutex<PathBuf>,
     inner: Mutex<RepInner>,
 }
 
@@ -250,7 +251,7 @@ impl Reputation {
     pub fn load(path: PathBuf) -> Self {
         let m = crate::personal::load_json(&path);
         Self {
-            path,
+            path: Mutex::new(path),
             inner: Mutex::new(RepInner {
                 m,
                 ..Default::default()
@@ -310,6 +311,13 @@ impl Reputation {
             && rep.ev < EMPTY_BELOW
     }
 
+    /// Save to `path` from now on, starting now.
+    pub fn relocate(&self, path: PathBuf) {
+        *self.path.locked() = path;
+        self.inner.locked().dirty = true;
+        self.save();
+    }
+
     pub fn save(&self) {
         let bytes = {
             let mut r = self.inner.locked();
@@ -320,7 +328,7 @@ impl Reputation {
             serde_json::to_vec(&r.m)
         };
         if let Ok(b) = bytes {
-            let _ = crate::personal::save_atomic(&self.path, &b);
+            let _ = crate::personal::save_atomic(&self.path.locked(), &b);
         }
     }
 }

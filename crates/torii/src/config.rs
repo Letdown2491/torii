@@ -414,8 +414,8 @@ impl Config {
     /// past 90% of the store's map. Used pages can't exceed the map, and once
     /// they reach it every write fails, deletes included, so the cap has to
     /// act with room to spare.
-    /// `map` is the size the store was opened with (a changed map_size_gb
-    /// takes a restart).
+    /// `map` is the store's map size now (a changed map_size_gb applies
+    /// live).
     pub fn prune_above_bytes(&self, map: u64) -> u64 {
         let room = map / 10 * 9;
         match self.global_max_bytes() {
