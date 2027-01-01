@@ -56,14 +56,14 @@ pub async fn run(state: Arc<AppState>) {
             // the per-member cap.
             let gone = s.view.prune_threads();
             if gone > 0 {
-                eprintln!("gc: dropped {gone} thread-context ids whose events are gone");
+                tracing::info!("gc: dropped {gone} thread-context ids whose events are gone");
             }
             r
         })
         .await
         {
-            Ok(Ok(n)) if n > 0 => eprintln!("gc: pruned {n} aged-out events"),
-            Ok(Err(e)) => eprintln!("gc: pass failed: {e}"),
+            Ok(Ok(n)) if n > 0 => tracing::info!("gc: pruned {n} aged-out events"),
+            Ok(Err(e)) => tracing::warn!("gc: pass failed: {e}"),
             _ => {}
         }
         // A pass that couldn't get under the cap isn't retried by size: the
@@ -94,9 +94,9 @@ pub async fn compact_loop(state: Arc<AppState>) {
         match tokio::task::spawn_blocking(move || s.view.compact(COMPACT_FLOOR, COMPACT_FREE)).await
         {
             Ok(Ok(Some((before, after)))) => {
-                eprintln!("store: compacted {} MB to {} MB", before >> 20, after >> 20)
+                tracing::info!("store: compacted {} MB to {} MB", before >> 20, after >> 20)
             }
-            Ok(Err(e)) => eprintln!("store: compaction failed: {e}"),
+            Ok(Err(e)) => tracing::warn!("store: compaction failed: {e}"),
             _ => {}
         }
         tokio::time::sleep(COMPACT_EVERY).await;
@@ -128,8 +128,8 @@ fn pass_under(
         view.listed_ids(&members, &crate::kinds::CONTENT_LISTS, LIST_SCAN_CAP)?;
     listed.extend(protected.iter().copied());
     if capped {
-        eprintln!(
-            "gc: WARNING read the first {LIST_SCAN_CAP} member lists only; some listed events may age out"
+        tracing::warn!(
+            "gc: read the first {LIST_SCAN_CAP} member lists only; some listed events may age out"
         );
     }
     let windows = cfg.retention_windows();
@@ -144,8 +144,8 @@ fn pass_under(
     // kind deeper, halving the window each round down to nothing, so events
     // fetched for members go whatever their age.
     if view.used_bytes()? > limit {
-        eprintln!(
-            "gc: WARNING the store is over its {} MB size cap; pruning fetched events, oldest first, except members' own and listed ones",
+        tracing::warn!(
+            "gc: the store is over its {} MB size cap; pruning fetched events, oldest first, except members' own and listed ones",
             limit >> 20
         );
         let mut days = cfg.max_retention_days() / 2;
@@ -160,8 +160,8 @@ fn pass_under(
             days /= 2;
         }
         if view.used_bytes()? > limit {
-            eprintln!(
-                "gc: WARNING the store is still over its size cap: what's left is members' own events, the events they list, and kinds that never age out. Raise map_size_gb or global_max_gb."
+            tracing::warn!(
+                "gc: the store is still over its size cap: what's left is members' own events, the events they list, and kinds that never age out. Raise map_size_gb or global_max_gb."
             );
         }
     }

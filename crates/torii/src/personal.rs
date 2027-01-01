@@ -184,7 +184,7 @@ impl Personal {
     pub fn protect_comments(&self, coord: &str, ids: &[EventId]) {
         let mut c = self.comments.locked();
         if !c.contains_key(coord) && c.len() >= MAX_PROTECTED_COORDS {
-            eprintln!(
+            tracing::info!(
                 "comments: at the {MAX_PROTECTED_COORDS}-coordinate protection cap; {coord} not kept past pruning"
             );
             return;
@@ -375,13 +375,13 @@ pub fn set_aside(path: &Path, why: &str) {
     ));
     let to = PathBuf::from(to);
     match std::fs::rename(path, &to) {
-        Ok(()) => eprintln!(
-            "state: WARNING {} doesn't parse ({why}); moved it to {} and starting empty",
+        Ok(()) => tracing::warn!(
+            "state: {} doesn't parse ({why}); moved it to {} and starting empty",
             path.display(),
             to.display()
         ),
-        Err(e) => eprintln!(
-            "state: WARNING {} doesn't parse ({why}) and couldn't be moved aside ({e}); the next save will overwrite it",
+        Err(e) => tracing::warn!(
+            "state: {} doesn't parse ({why}) and couldn't be moved aside ({e}); the next save will overwrite it",
             path.display()
         ),
     }
@@ -391,7 +391,7 @@ pub fn set_aside(path: &Path, why: &str) {
 /// a failure.
 pub fn save_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::util::write_atomic(path, bytes)
-        .inspect_err(|e| eprintln!("state: cannot write {}: {e}", path.display()))
+        .inspect_err(|e| tracing::warn!("state: cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]

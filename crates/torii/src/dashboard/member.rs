@@ -282,7 +282,7 @@ pub async fn lists(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         match tokio::task::block_in_place(|| view.member_lists(&m, &crate::kinds::PRIVATE_LISTS)) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("dashboard: cannot read lists: {e}");
+                tracing::warn!("dashboard: cannot read lists: {e}");
                 return text_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot read your lists");
             }
         };
@@ -517,7 +517,7 @@ pub async fn export(
             tx.blocking_send(Ok(Bytes::from(line))).is_ok()
         });
         if let Err(e) = r {
-            eprintln!("export: {e}");
+            tracing::warn!("export: {e}");
             // An error in the stream aborts the response before its end, so
             // the browser reports a failed download instead of saving a file
             // that looks complete.

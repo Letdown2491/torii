@@ -78,6 +78,11 @@ impl Default for Threads {
 }
 
 impl Threads {
+    /// Threads waiting to be completed.
+    pub fn depth(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     /// Queue the conversation `ev` belongs to, for `member`. `trust_root`
     /// only for the member's own note: then its root and parent tags are
     /// followed; otherwise the thread is rooted at `ev` itself.
@@ -300,7 +305,7 @@ async fn fetch_comments(state: &AppState, member: PublicKey, coord: &str, relays
                 continue;
             }
             if seen.len() >= MAX_EVENTS {
-                eprintln!(
+                tracing::info!(
                     "comments: {coord} has more than {MAX_EVENTS} comments; keeping the newest"
                 );
                 break 'tags;

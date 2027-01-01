@@ -227,7 +227,9 @@ pub async fn serve(
         }
     };
     tokio::pin!(evicted);
+    let mut subs = crate::metrics::SubGauge::default();
     loop {
+        subs.set(s.subs.len());
         if !member && s.members(&state.view).is_ok() {
             member = true;
             if let Some(t) = &ticket {
@@ -253,26 +255,38 @@ pub async fn serve(
                 // Anything but an EVENT sees this connection's earlier EVENTs
                 // stored (a REQ right after publishing finds the note), and
                 // EVENTs wait their turn past the in-flight cap.
-                let wait_for = if is_event(t.as_str()) {
+                let event = is_event(t.as_str());
+                let wait_for = if event {
                     saving.saturating_sub(MAX_SAVING - 1)
                 } else {
                     saving
                 };
                 for _ in 0..wait_for {
-                    out.extend(saved_rx.recv().await.unwrap_or_default());
+                    let r = saved_rx.recv().await.unwrap_or_default();
+                    crate::metrics::count_oks(&r);
+                    out.extend(r);
                     saving -= 1;
                 }
                 // Store reads block briefly.
                 match tokio::task::block_in_place(|| handle(&mut s, &state, t.as_str())) {
-                    Handled::Reply(r) => out.extend(r),
+                    Handled::Reply(r) => {
+                        if event {
+                            crate::metrics::count_oks(&r);
+                        }
+                        out.extend(r)
+                    }
                     // A deletion waits for this connection's earlier EVENTs,
                     // and the next message waits for it.
                     Handled::Publish(m, ev) if ev.kind == Kind::EventDeletion => {
                         for _ in 0..saving {
-                            out.extend(saved_rx.recv().await.unwrap_or_default());
+                            let r = saved_rx.recv().await.unwrap_or_default();
+                            crate::metrics::count_oks(&r);
+                            out.extend(r);
                         }
                         saving = 0;
-                        out.extend(tokio::task::block_in_place(|| publish(&state, m, ev)));
+                        let r = tokio::task::block_in_place(|| publish(&state, m, ev));
+                        crate::metrics::count_oks(&r);
+                        out.extend(r);
                     }
                     Handled::Publish(m, ev) => {
                         saving += 1;
@@ -287,6 +301,7 @@ pub async fn serve(
             },
             Some(r) = saved_rx.recv(), if saving > 0 => {
                 saving -= 1;
+                crate::metrics::count_oks(&r);
                 r.into_iter().map(Message::text).collect()
             },
             ev = live.recv() => match ev {
@@ -344,6 +359,7 @@ fn lagged(n: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static MISSED: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(0);
+    crate::metrics::LAGGED.fetch_add(n, Ordering::Relaxed);
     let missed = MISSED.fetch_add(n, Ordering::Relaxed) + n;
     let now = Timestamp::now().as_secs();
     let last = LAST.load(Ordering::Relaxed);
@@ -353,7 +369,7 @@ fn lagged(n: u64) {
             .is_ok()
     {
         MISSED.fetch_sub(missed, Ordering::Relaxed);
-        eprintln!(
+        tracing::info!(
             "live: slow connections missed {missed} live events; their subscriptions were closed so they resubscribe"
         );
     }
@@ -427,7 +443,9 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<String> {
         ClientMessage::Req {
             subscription_id,
             filters,
-        } => req(s, state, subscription_id.to_string(), filters),
+        } => crate::metrics::timed(&crate::metrics::REQ, || {
+            req(s, state, subscription_id.to_string(), filters)
+        }),
         ClientMessage::Close(id) => {
             s.subs.remove(&id.to_string());
             Vec::new()
@@ -435,22 +453,28 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<String> {
         ClientMessage::Count {
             subscription_id,
             filter,
-        } => count(s, &state.view, subscription_id.to_string(), &filter),
+        } => crate::metrics::timed(&crate::metrics::COUNT, || {
+            count(s, &state.view, subscription_id.to_string(), &filter)
+        }),
         ClientMessage::NegOpen {
             subscription_id,
             filter,
             initial_message,
-        } => neg_open_msg(
-            s,
-            &state.view,
-            subscription_id.to_string(),
-            &filter,
-            &initial_message,
-        ),
+        } => crate::metrics::timed(&crate::metrics::NEG, || {
+            neg_open_msg(
+                s,
+                &state.view,
+                subscription_id.to_string(),
+                &filter,
+                &initial_message,
+            )
+        }),
         ClientMessage::NegMsg {
             subscription_id,
             message,
-        } => neg_msg(s, &state.view, subscription_id.to_string(), &message),
+        } => crate::metrics::timed(&crate::metrics::NEG, || {
+            neg_msg(s, &state.view, subscription_id.to_string(), &message)
+        }),
         ClientMessage::NegClose { subscription_id } => {
             s.neg.remove(&subscription_id.to_string());
             Vec::new()
@@ -480,6 +504,14 @@ fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<String> {
         }
         Ok(())
     });
+    match &ok {
+        Ok(()) => tracing::debug!(
+            "conn: {} signed in as {}",
+            s.client,
+            &ev.pubkey.to_hex()[..8]
+        ),
+        Err(e) => tracing::debug!("conn: sign-in from {} refused: {e}", s.client),
+    }
     if ok.is_ok() && !s.authed.contains(&ev.pubkey) {
         s.authed.push(ev.pubkey);
     }

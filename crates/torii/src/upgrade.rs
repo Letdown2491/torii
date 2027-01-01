@@ -110,7 +110,7 @@ pub fn delete_old(data_dir: &Path) -> Result<u64, String> {
     let old = data_dir.join(OLD_DIR);
     let bytes = Legacy::data_bytes(&old);
     std::fs::remove_dir_all(&old).map_err(|e| format!("can't delete {}: {e}", old.display()))?;
-    eprintln!(
+    tracing::info!(
         "upgrade: deleted 0.38's store ({}), freeing {} MB",
         old.display(),
         bytes >> 20
@@ -155,7 +155,7 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
     let legacy = Legacy::open(&old)
         .map_err(|e| format!("can't open 0.38's store in {}: {e}", old.display()))?;
     let total = legacy.len().unwrap_or(0);
-    eprintln!(
+    tracing::info!(
         "upgrade: moving {total} events from 0.38's store ({}) into {}; torii starts when this is done",
         old.display(),
         data_dir.join("store").display()
@@ -176,8 +176,8 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
                     _ => 1,
                 };
                 if tries >= STUCK_STARTS {
-                    eprintln!(
-                        "upgrade: WARNING skipping 0.38 record {} after {tries} failed reads ({e})",
+                    tracing::warn!(
+                        "upgrade: skipping 0.38 record {} after {tries} failed reads ({e})",
                         p.next
                     );
                     p.unreadable += 1;
@@ -209,7 +209,7 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
                         Ok(_) => p.moved += 1,
                         Err(e) if e.is_full() => return Err(format!("saving 0.38's events: {e}")),
                         Err(e) => {
-                            eprintln!("upgrade: WARNING couldn't move event {}: {e}", ev.id);
+                            tracing::warn!("upgrade: couldn't move event {}: {e}", ev.id);
                             p.failed += 1;
                         }
                     }
@@ -230,13 +230,13 @@ fn run_once(store: &Store, data_dir: &Path) -> Result<Progress, String> {
             let seen = p.moved + p.expired + p.unreadable;
             let rate = seen as f64 / started.elapsed().as_secs_f64().max(0.001);
             let left = total.saturating_sub(seen) as f64 / rate.max(1.0);
-            eprintln!(
+            tracing::info!(
                 "upgrade: {seen} of {total} events read ({rate:.0}/s, about {left:.0} s to go)"
             );
             last_report = Instant::now();
         }
     }
-    eprintln!(
+    tracing::warn!(
         "upgrade: done in {:.0?}: {} events moved, {} expired ones left behind, {} unreadable, {} refused by the new store. {} can be deleted.",
         started.elapsed(),
         p.moved,

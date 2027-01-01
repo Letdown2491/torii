@@ -41,7 +41,7 @@ The dashboard is at `http://127.0.0.1:3334/`, and nostr clients reach the relay 
 ## Guidelines
 
 - **Keep it plain.** torii prefers simple, durable mechanisms to clever ones, and extends what's there rather than adding a parallel system. A new dependency should earn its place.
-- **Match the code around you:** its naming, error handling, log lines (prefixed with the subsystem, such as `ingest:`) and doc comments.
+- **Match the code around you:** its naming, error handling, log lines (through `tracing`, at the right level, and prefixed with the subsystem, such as `ingest:`) and doc comments.
 - **Keep the core promises** that [SECURITY.md](SECURITY.md) lists: NIP-42 gating, members kept apart, DMs carried blind, and torii never announcing itself. A change that touches one should say how it keeps it.
 - **Test what matters.** Add tests for anything to do with access, isolation or abuse, and for anything that behaves in a way you wouldn't guess. Keep CI green.
 - **Write commit messages that explain why,** not only what changed.

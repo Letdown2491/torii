@@ -37,8 +37,8 @@ fn tls() -> Option<tokio_tungstenite::Connector> {
         || match rustls::ClientConfig::with_platform_verifier() {
             Ok(c) => Some(Arc::new(c)),
             Err(e) => {
-                eprintln!(
-                    "net: WARNING the platform's TLS verifier failed ({e}); reading the system's roots on each dial instead"
+                tracing::warn!(
+                    "net: the platform's TLS verifier failed ({e}); reading the system's roots on each dial instead"
                 );
                 None
             }

@@ -9,6 +9,7 @@ mod hydrate;
 mod ingest;
 mod kinds;
 mod listen;
+mod metrics;
 mod net;
 mod nip86;
 mod nip98;
@@ -167,23 +168,23 @@ impl AppState {
                 match move_data_dir(&view, &personal, &reputation, &from, &dir) {
                     Ok(()) => {
                         let old = from.parent().unwrap_or(&from).display().to_string();
-                        eprintln!("settings: data moved to {}, applied live", dir.display());
+                        tracing::info!("settings: data moved to {}, applied live", dir.display());
                         said.push(format!(
                             "data_dir moved to {}. The old copy at {old} is no longer used and can be deleted.",
                             dir.display()
                         ));
                     }
                     Err(e) => {
-                        eprintln!("settings: can't move the data to {}: {e}", dir.display());
+                        tracing::warn!("settings: can't move the data to {}: {e}", dir.display());
                         said.push(format!("data_dir: can't move the data to {}: {e}", dir.display()));
                     }
                 }
             }
             if view.map_bytes() != map as u64 {
                 match view.resize_store(map) {
-                    Ok(()) => eprintln!("settings: map_size_gb now {}, applied live", map >> 30),
+                    Ok(()) => tracing::info!("settings: map_size_gb now {}, applied live", map >> 30),
                     Err(e) => {
-                        eprintln!("settings: can't change map_size_gb: {e}");
+                        tracing::warn!("settings: can't change map_size_gb: {e}");
                         said.push(format!("map_size_gb: {e}"));
                     }
                 }
@@ -215,8 +216,8 @@ impl AppState {
                 rt.spawn(pool::close_rerouted());
             }
             match proxy {
-                Some(p) => eprintln!("tor: outbound routing through {p}, applied live"),
-                None => eprintln!(
+                Some(p) => tracing::info!("tor: outbound routing through {p}, applied live"),
+                None => tracing::info!(
                     "tor: outbound routing off, applied live; relays are dialled directly"
                 ),
             }
@@ -231,7 +232,7 @@ impl AppState {
         self.apply_storage(cfg);
         self.wake.resolve.notify_one();
         self.wake.wot.notify_one();
-        eprintln!("settings: reloaded and applied live");
+        tracing::info!("settings: reloaded and applied live");
     }
 }
 
@@ -240,12 +241,15 @@ struct Args {
     config: PathBuf,
     /// Probe `/healthz` and exit 0 or 1, for container health checks.
     health: bool,
+    /// `-verbose`: torii's own debug messages too.
+    verbose: bool,
 }
 
 fn args() -> Args {
     let mut out = Args {
         config: PathBuf::from("config.toml"),
         health: false,
+        verbose: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut it = args.iter();
@@ -260,11 +264,9 @@ fn args() -> Args {
                     }
                 }
                 "health" => out.health = true,
-                // 0.38's switch for its library's logs. Accepted and ignored,
-                // so service files that pass it still start.
-                "verbose" => {}
+                "verbose" => out.verbose = true,
                 _ => {
-                    eprintln!("unknown flag {a}; usage: torii [-config path] [-health]");
+                    eprintln!("unknown flag {a}; usage: torii [-config path] [-health] [-verbose]");
                     std::process::exit(2);
                 }
             },
@@ -329,27 +331,27 @@ fn non_loopback(addr: &str) -> bool {
 fn warn_about(cfg: &Config) {
     let tls = cfg.service_url.starts_with("wss") || cfg.service_url.starts_with("https");
     if !cfg.trusted_proxies.is_empty() && !tls {
-        eprintln!(
-            "config: WARNING trusted_proxies is set (public TLS front) but service_url={:?} is not wss://, so clients' sign-ins for the public address will be refused. Set service_url to your public wss:// URL.",
+        tracing::warn!(
+            "config: trusted_proxies is set (public TLS front) but service_url={:?} is not wss://, so clients' sign-ins for the public address will be refused. Set service_url to your public wss:// URL.",
             cfg.service_url
         );
     }
     if cfg.service_url.is_empty() && cfg.private_hosts.is_empty() && non_loopback(&cfg.listen_addr)
     {
-        eprintln!(
+        tracing::warn!(
             "config: NOTE listen_addr={:?} is not loopback, and neither service_url nor private_hosts is set. torii accepts sign-ins for localhost, its onion address and this machine's own addresses. If clients reach it by any other name (a LAN hostname, a MagicDNS name, a TLS proxy's domain, or the host's address when torii runs in Docker), add that to private_hosts, or set service_url to the public wss:// URL, or every AUTH will be refused.",
             cfg.listen_addr
         );
     }
     if let Some(note) = cfg.cap_warning() {
-        eprintln!("config: NOTE {note}");
+        tracing::info!("config: NOTE {note}");
     }
     for w in &cfg.warnings {
-        eprintln!("config: WARNING {w}");
+        tracing::warn!("config: {w}");
     }
     if cfg.member_keys().is_empty() {
-        eprintln!(
-            "config: WARNING no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
+        tracing::warn!(
+            "config: no [[members]] configured; every read will be rejected as unauthorized. Add at least your own npub to config."
         );
     }
 }
@@ -514,7 +516,7 @@ async fn upgrade_from_0_38(
     let (path, map) = (cfg.data_dir.join("store"), cfg.map_size_gb << 30);
     let store = tokio::task::spawn_blocking(move || {
         if let Err(e) = upgrade::run(&store, &data_dir) {
-            eprintln!("upgrade: {e}");
+            tracing::warn!("upgrade: {e}");
         }
         // LMDB keeps the pages of the move's large transactions for reuse,
         // tens of MB the relay never needs again: reopening lets them go.
@@ -582,6 +584,33 @@ fn move_data_dir(
 /// The requests to vanish torii honours (see scope/vanish.rs).
 const VANISHED_FILE: &str = "vanished.json";
 
+/// Logs go to stderr, one line each, with a timestamp and level. `RUST_LOG`
+/// picks what's shown, per module (`RUST_LOG=torii::outbox=debug`);
+/// without it, info and up, or torii's own debug messages too with
+/// `-verbose`. `TORII_LOG_FORMAT=json` writes JSON lines, with each
+/// message's module, for log collectors.
+fn init_logging(verbose: bool) {
+    use tracing_subscriber::EnvFilter;
+    let default = if verbose {
+        "info,torii=debug,torii_store=debug"
+    } else {
+        "info"
+    };
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
+    let json = std::env::var("TORII_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"));
+    let fmt = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false);
+    // Messages name their subsystem already ("ingest: ..."), so the plain
+    // format leaves the module out, as the lines read before.
+    let _ = if json {
+        fmt.json().with_target(true).try_init()
+    } else {
+        fmt.with_target(false).try_init()
+    };
+}
+
 fn main() -> anyhow::Result<()> {
     limit_arenas();
     run()
@@ -606,6 +635,8 @@ fn limit_arenas() {
 #[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let args = args();
+    init_logging(args.verbose);
+    metrics::started();
     let path = args.config;
     let cfg = Config::load(&path)?;
     // rustls needs a crypto provider chosen before any HTTP client is built.
@@ -616,13 +647,13 @@ async fn run() -> anyhow::Result<()> {
     }
     warn_about(&cfg);
     if net::loopback_relays_allowed() {
-        eprintln!(
+        tracing::warn!(
             "WARNING: TORII_TEST_ALLOW_LOOPBACK_RELAYS=1: dialing relays on loopback IPs. Black-box suite only."
         );
     }
     if cfg.tor.enabled {
         net::route_via_tor(Some(&cfg.tor.socks5));
-        eprintln!(
+        tracing::info!(
             "tor: outbound connections routed through SOCKS5 {}",
             cfg.tor.socks5
         );
@@ -768,6 +799,9 @@ async fn run() -> anyhow::Result<()> {
         gate.clone(),
         relay_app,
         dashboard::own_router(state.clone()),
+        Router::new()
+            .route("/metrics", get(metrics::serve))
+            .with_state(state.clone()),
     );
     listeners.start(&cfg).await?;
     let _ = state.listeners.set(listeners.clone());
@@ -777,13 +811,13 @@ async fn run() -> anyhow::Result<()> {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    eprintln!("torii: shutting down");
+    tracing::info!("torii: shutting down");
     // A second signal, or a shutdown that overruns, ends it at once.
     tokio::spawn(async move {
         tokio::select! {
-            _ = term.recv() => eprintln!("torii: second signal, exiting now"),
-            _ = tokio::signal::ctrl_c() => eprintln!("torii: second signal, exiting now"),
-            _ = tokio::time::sleep(SHUTDOWN_DEADLINE) => eprintln!("torii: shutdown took too long, exiting now"),
+            _ = term.recv() => tracing::warn!("torii: second signal, exiting now"),
+            _ = tokio::signal::ctrl_c() => tracing::warn!("torii: second signal, exiting now"),
+            _ = tokio::time::sleep(SHUTDOWN_DEADLINE) => tracing::warn!("torii: shutdown took too long, exiting now"),
         }
         std::process::exit(1);
     });

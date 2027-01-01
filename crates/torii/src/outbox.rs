@@ -307,7 +307,7 @@ impl Outbox {
             failed = failed2;
         }
         self.personal.record_blast(&ev, &ok, &failed);
-        eprintln!(
+        tracing::warn!(
             "outbox: blasted {short} (kind {}) to {}/{} relays",
             ev.kind.as_u16(),
             ok.len(),
@@ -349,7 +349,7 @@ impl Outbox {
         // since each would multiply what one DM costs.
         let to = tagged(&ev);
         if to.len() != 1 {
-            eprintln!(
+            tracing::warn!(
                 "dm: gift wrap {} names {} recipients, not routed",
                 &ev.id.to_hex()[..8],
                 to.len()
@@ -362,14 +362,14 @@ impl Outbox {
         }
         let short = &ev.id.to_hex()[..8];
         if set.out.is_empty() {
-            eprintln!("dm: no DM relays for gift wrap {short}, not routed");
+            tracing::warn!("dm: no DM relays for gift wrap {short}, not routed");
             return;
         }
         // Unlike a blast, nothing is saved about where it went: the
         // dashboard's delivery record would be a trail of who gets DMs. The
         // log line says only how many relays took it.
         let (ok, failed) = pool::publish_many(&set.out, &ev).await;
-        eprintln!(
+        tracing::warn!(
             "dm: routed a gift wrap to {}/{} DM relays",
             ok.len(),
             ok.len() + failed.len()
@@ -416,7 +416,7 @@ impl Outbox {
         announce: bool,
     ) -> (Vec<String>, Vec<String>) {
         if self.names_private_address(ev) {
-            eprintln!(
+            tracing::info!(
                 "outbox: not publishing kind {} {}: it names one of torii's private addresses",
                 ev.kind.as_u16(),
                 &ev.id.to_hex()[..8]

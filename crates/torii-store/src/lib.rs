@@ -43,6 +43,9 @@ use nostr::prelude::*;
 use sha2::{Digest, Sha256};
 
 pub mod legacy;
+mod stats;
+
+pub use stats::{Histogram, Snapshot, WriteStats};
 
 /// The on-disk layout this code reads and writes.
 pub const SCHEMA: u32 = 1;
@@ -928,6 +931,8 @@ pub struct Store {
     /// While compacting: the writes made since the copy began, replayed onto
     /// the copy before the swap (see [`Store::compact`]).
     journal: Mutex<Journal>,
+    /// Commit times, batch sizes and save results, for metrics.
+    stats: WriteStats,
 }
 
 /// Writes made during a compaction's copy.
@@ -1011,6 +1016,7 @@ impl Store {
             writes: Mutex::new(()),
             queue: Mutex::new(Queue::default()),
             journal: Mutex::new(Journal::default()),
+            stats: WriteStats::default(),
         })
     }
 
@@ -1058,6 +1064,11 @@ impl Store {
         if let Some(inner) = inner {
             inner.close();
         }
+    }
+
+    /// What the writers have done since the store opened.
+    pub fn write_stats(&self) -> &WriteStats {
+        &self.stats
     }
 
     /// Save one event, replacing older versions of a replaceable or
@@ -1128,10 +1139,14 @@ impl Store {
             let results: Vec<Result<Saved>> = {
                 let _w = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
                 let evs: Vec<&Event> = batch.iter().map(|p| &p.ev).collect();
+                let began = std::time::Instant::now();
                 let results: Vec<Result<Saved>> = match self.with(|i| i.save_many(&evs)) {
                     Ok(saved) => saved.into_iter().map(Ok).collect(),
                     Err(_) => evs.iter().map(|ev| self.with(|i| i.save(ev))).collect(),
                 };
+                self.stats.commit.observe(began.elapsed());
+                self.stats.batch.add(evs.len() as f64);
+                results.iter().for_each(|r| self.stats.saved(r));
                 self.note_saved(
                     evs.iter()
                         .zip(&results)
@@ -1347,7 +1362,7 @@ impl Store {
             if let Some(avail) = available_bytes(&dir)
                 && avail < used + used / 5
             {
-                eprintln!("store: compaction deferred: not enough free disk for the copy");
+                tracing::warn!("store: compaction deferred: not enough free disk for the copy");
                 return Ok(None);
             }
             Ok(Some(file))
@@ -1377,7 +1392,7 @@ impl Store {
             std::mem::take(&mut *self.journal.lock().unwrap_or_else(PoisonError::into_inner));
         let Some(ops) = journal.ops.filter(|_| !journal.overflow) else {
             let _ = std::fs::remove_dir_all(&tmp);
-            eprintln!(
+            tracing::info!(
                 "store: compaction skipped: more than {JOURNAL_MAX} writes came in during the copy"
             );
             return Ok(None);
@@ -1411,7 +1426,7 @@ impl Store {
             if dir.join("data.mdb").exists() {
                 *g = Some(Inner::open(&dir, map)?);
             } else {
-                eprintln!(
+                tracing::warn!(
                     "store: compaction swap failed and the original couldn't be put back; it is at {}, and the next start restores it",
                     old.display()
                 );
@@ -1617,8 +1632,8 @@ fn corrupt(id: &[u8]) {
             .is_ok()
     {
         SEEN.fetch_sub(seen, Ordering::Relaxed);
-        eprintln!(
-            "store: WARNING skipped {seen} record(s) that don't decode (latest {}); they are left out of results",
+        tracing::warn!(
+            "store: skipped {seen} record(s) that don't decode (latest {}); they are left out of results",
             hex(id)
         );
     }
@@ -1644,7 +1659,7 @@ fn recover_swap(dir: &Path) -> Result<()> {
             // schema and hold events, rather than trusting that whatever is
             // at `dir` is the store.
             if !opens_with_events(dir, events_in(&old).unwrap_or(0)) {
-                eprintln!(
+                tracing::info!(
                     "store: {} doesn't open, or is empty, after an interrupted compaction; restoring the original",
                     dir.display()
                 );

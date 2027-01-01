@@ -56,7 +56,7 @@ impl View {
         let f = Filter::new().authors(members).kind(Kind::from(MUTE_LIST));
         match self.store.query(&f, usize::MAX, |_, _| true) {
             Ok(lists) => lists.iter().for_each(|ev| self.note_mutes(ev)),
-            Err(e) => eprintln!("store: loading mute lists: {e}"),
+            Err(e) => tracing::warn!("store: loading mute lists: {e}"),
         }
     }
 

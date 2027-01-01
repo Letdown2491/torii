@@ -42,6 +42,9 @@ pub struct Config {
     /// `[public]`: public mode (see scope/public.rs).
     #[serde(default)]
     pub public: Public,
+    /// `[metrics]`: Prometheus metrics on a listener of their own.
+    #[serde(default)]
+    pub metrics: Metrics,
     /// Proxies whose X-Forwarded-For is believed (CIDRs or addresses).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
@@ -312,6 +315,13 @@ pub struct Dashboard {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct Metrics {
+    /// Serve `/metrics` on this address; empty for none.
+    #[serde(default)]
+    pub listen_addr: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Discovery {
     #[serde(default)]
     pub relays: Vec<String>,
@@ -368,6 +378,12 @@ impl Config {
             anyhow::bail!(
                 "[dashboard] listen_addr is the relay's own listen_addr ({}); leave it empty to serve the dashboard on the relay's port, or pick another",
                 cfg.listen_addr
+            );
+        }
+        let m = cfg.metrics.listen_addr.trim();
+        if !m.is_empty() && (m == cfg.listen_addr || m == cfg.dashboard.listen_addr.trim()) {
+            anyhow::bail!(
+                "[metrics] listen_addr ({m}) is already the relay's or the dashboard's; metrics need an address of their own"
             );
         }
         cfg.trusted_proxies.retain(|p| {
@@ -617,8 +633,8 @@ impl Live {
         match Config::load(&self.path) {
             Ok(cfg) => Some(self.set(cfg)),
             Err(e) => {
-                eprintln!(
-                    "config: WARNING {} doesn't load ({e:#}); keeping the settings torii had",
+                tracing::warn!(
+                    "config: {} doesn't load ({e:#}); keeping the settings torii had",
                     self.path.display()
                 );
                 let mut cfg = (*self.get()).clone();

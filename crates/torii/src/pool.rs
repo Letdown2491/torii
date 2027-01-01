@@ -40,6 +40,11 @@ pub const MAX_OUTBOUND: usize = 1024;
 /// Relay connections open now.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
+/// Connections to other relays open now.
+pub fn open_count() -> usize {
+    OPEN.load(Ordering::Relaxed)
+}
+
 /// Counts one open relay connection while it lives.
 struct Open;
 
@@ -151,7 +156,7 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
         let mut last = LOGGED.locked();
         if last.is_none_or(|t| t.elapsed().as_secs() >= 60) {
             *last = Some(Instant::now());
-            eprintln!(
+            tracing::info!(
                 "pool: {MAX_OUTBOUND} relay connections open; not dialling more until one closes"
             );
         }
@@ -159,6 +164,7 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
     };
     match net::connect(url, isolation).await {
         Ok(ws) => {
+            tracing::debug!("pool: connected to {url}");
             POOL.penalty.locked().remove(&host);
             let c = run_conn(ws, via, open);
             *slot = Some(c.clone());
@@ -171,6 +177,7 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
                 let stale = Instant::now() - Duration::from_secs_f64(PENALTY_MAX * 2.0);
                 p.retain(|_, (_, until)| *until > stale);
             }
+            tracing::debug!("pool: can't connect to {url}: {e}");
             let entry = p.entry(host).or_insert((0, Instant::now()));
             entry.0 += 1;
             let secs = (PENALTY_BASE * 1.5f64.powi(entry.0 as i32)).min(PENALTY_MAX);
@@ -246,7 +253,7 @@ pub async fn close_rerouted() {
         } else {
             "directly"
         };
-        eprintln!("tor: closed {n} relay connections; they reconnect {how}");
+        tracing::info!("tor: closed {n} relay connections; they reconnect {how}");
     }
 }
 
@@ -589,7 +596,10 @@ pub async fn publish_many(urls: &[String], ev: &Event) -> (Vec<String>, Vec<Stri
     for (u, r) in results {
         match r {
             Ok(()) => ok.push(u),
-            Err(_) => failed.push(u),
+            Err(e) => {
+                tracing::debug!("pool: {u} didn't take {}: {e}", &ev.id.to_hex()[..8]);
+                failed.push(u);
+            }
         }
     }
     (ok, failed)

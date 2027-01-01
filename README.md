@@ -55,6 +55,18 @@ The dashboard's Settings write to the config file, and torii also notices when y
 
 If an edit leaves the file unreadable, torii keeps the settings it had, logs why, and shows the problem on the owner's Overview.
 
+## Logs
+
+torii logs to stderr (`docker logs torii`, or the journal under systemd), one line per message, with a timestamp and a level, and each message names the part of torii it comes from, such as `ingest:` or `outbox:`. Info and up are shown by default.
+
+- **More detail:** run with `-verbose` for torii's debug messages too, or set `RUST_LOG` to choose per module, for example `RUST_LOG=info,torii::outbox=debug` to follow relay routing alone.
+- **For log collectors:** `TORII_LOG_FORMAT=json` writes one JSON object per line, with the level, the module and the message.
+- **Never logged,** at any level: private keys, dashboard sessions or the content of DMs.
+
+## Metrics
+
+Set `[metrics] listen_addr` (for example `127.0.0.1:9334`) and torii serves Prometheus metrics at `/metrics` on that address: connections, subscriptions, EVENTs by outcome, query and commit times, store size, background queues, memory and file descriptors. The address is torii's alone for metrics, never the relay's or the dashboard's, so keep it private. Like every setting, it applies without a restart.
+
 ## Backups
 
 Everything torii keeps is in its data directory (`data_dir`, or the `torii-data` volume under Docker): the event store in `store/`, and small JSON files beside it with dashboard state such as trust lists, dismissed notifications and thread context. Back up the whole directory, and your config file too (plus `.env` under Docker).

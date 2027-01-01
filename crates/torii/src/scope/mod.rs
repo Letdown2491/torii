@@ -121,7 +121,7 @@ fn or_log<T: Default>(what: &str, r: Result<T>) -> T {
     r.unwrap_or_else(|e| {
         let now = Timestamp::now().as_secs();
         if LAST.swap(now, Ordering::Relaxed) != now {
-            eprintln!("store: {what} failed: {e}");
+            tracing::warn!("store: {what} failed: {e}");
         }
         T::default()
     })
@@ -341,13 +341,13 @@ impl View {
         let was = self.nearly_full.swap(used > stop, Ordering::Relaxed);
         if was != (used > stop) {
             if used > stop {
-                eprintln!(
-                    "store: WARNING {} MB used of a {} MB map; not storing fetched events until retention frees room. Raise map_size_gb or lower global_max_gb.",
+                tracing::warn!(
+                    "store: {} MB used of a {} MB map; not storing fetched events until retention frees room. Raise map_size_gb or lower global_max_gb.",
                     used >> 20,
                     self.store.map_bytes() >> 20
                 );
             } else {
-                eprintln!("store: back under the map's limit; storing fetched events again");
+                tracing::info!("store: back under the map's limit; storing fetched events again");
             }
         }
         Ok(used)
@@ -754,7 +754,7 @@ impl View {
                 Ingested::Failed(e.to_string())
             }
             Err(e) => {
-                eprintln!("store: saving {}: {e}", ev.id);
+                tracing::warn!("store: saving {}: {e}", ev.id);
                 Ingested::Failed(e.to_string())
             }
         }
@@ -898,6 +898,10 @@ impl View {
 
     pub fn map_bytes(&self) -> u64 {
         self.store.map_bytes()
+    }
+
+    pub fn write_stats(&self) -> &torii_store::WriteStats {
+        self.store.write_stats()
     }
 
     pub fn compact(&self, floor_bytes: u64, min_free: f64) -> Result<Option<(u64, u64)>> {

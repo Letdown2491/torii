@@ -64,7 +64,7 @@ impl View {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if capped {
-            eprintln!(
+            tracing::info!(
                 "thread: member {} at thread-context cap ({MAX_THREAD_IDS_PER_MEMBER}); older threads stay inbox-only",
                 &member.to_hex()[..8]
             );
