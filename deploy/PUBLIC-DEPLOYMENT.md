@@ -4,7 +4,9 @@ torii is private first: by default it listens on localhost only, and you reach i
 
 ## What changes when you go public
 
-Access doesn't change. Reads, counts and writes still need a member's NIP-42 sign-in, and the dashboard still needs a member's NIP-98 sign-in, so going public doesn't expose anyone's data. What changes is that strangers can now open connections, so the steps below are about coping with that: TLS, timeouts, seeing each client's real address, and limiting connections.
+Access doesn't change unless you turn on public mode. Reads, counts and writes still need a member's NIP-42 sign-in, and the dashboard still needs a member's NIP-98 sign-in, so going public doesn't expose anyone's data. What changes is that strangers can now open connections, so the steps below are about coping with that: TLS, timeouts, seeing each client's real address, and limiting connections.
+
+With `[public] enabled` on, torii is also a public outbox and inbox for each member who sets `public = true`: anyone may read their public events, and accounts in their web of trust may send them replies. Readers who don't sign in may stay connected, so the connection cap in step 5 matters more, and they are held to 120 REQs and 30 EVENTs a minute per address (per /64 for IPv6), four filters a REQ and 100 events a filter. NIP-11 then says `auth_required: false`. The README's "Public mode" section has the details.
 
 ## Steps
 

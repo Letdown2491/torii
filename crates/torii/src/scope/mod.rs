@@ -12,10 +12,12 @@ use nostr::prelude::*;
 
 mod archive;
 mod mutes;
+mod public;
 mod threads;
 mod vanish;
 mod wot;
 
+pub use public::PUBLIC_LIMIT;
 pub use wot::TrustMode;
 
 use crate::kinds;
@@ -203,6 +205,8 @@ pub struct View {
     wot_cover: std::sync::Mutex<HashMap<PublicKey, WotCover>>,
     /// Each member's own allow and block lists, refining the filter.
     trust: RwLock<HashMap<PublicKey, Trust>>,
+    /// With public mode on, the members who opted in (see public.rs).
+    public: RwLock<Option<std::sync::Arc<HashSet<PublicKey>>>>,
     /// Each member's mute list (see mutes.rs).
     mutes: RwLock<HashMap<PublicKey, mutes::Mutes>>,
     /// Requests to vanish (see vanish.rs).
@@ -311,6 +315,7 @@ impl View {
             mutes: RwLock::default(),
             vanish_setup: std::sync::OnceLock::new(),
             vanished: RwLock::default(),
+            public: RwLock::default(),
             threads: RwLock::default(),
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
             nearly_full: AtomicBool::new(false),

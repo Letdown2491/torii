@@ -39,6 +39,8 @@ Some of torii's features reach further than a relay usually does. This is how ea
 
 Put a TLS reverse proxy in front (`deploy/Caddyfile.example` is a starting point), set `trusted_proxies` so per-address limits see real clients, keep `max_conns_per_ip` on, and keep the dashboard off the public address with `[dashboard] listen_addr`, reached over SSH or Tailscale. The deployment guide goes through each step.
 
+In public mode (`[public] enabled`), anyone may read the public events of members who opted in, and the replies to them that passed their filters, and accounts in those members' webs of trust may write replies to them. DMs, drafts, app data, members who didn't opt in, and everything torii gathered from other relays stay behind sign-in. A report that public mode serves or accepts more than that is in scope.
+
 ## Out of scope
 
 - Running torii's port directly on the internet with no reverse proxy.

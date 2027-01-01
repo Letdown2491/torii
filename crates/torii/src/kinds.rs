@@ -96,6 +96,8 @@ pub const PRIVATE_LISTS: [u16; 8] = [10001, 10003, 30001, 30003, 30004, 30005, 3
 
 /// NIP-62's request to vanish.
 pub const VANISH: u16 = 62;
+/// NIP-57's zap receipt, signed by the recipient's wallet service.
+pub const ZAP_RECEIPT: u16 = 9735;
 
 /// What torii ingests when `[ingest] kinds` is empty.
 pub const DEFAULT_INGEST: [u16; 19] = [

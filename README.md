@@ -110,12 +110,23 @@ The owner is the key set as `owner` under `[dashboard]` in the config, or the fi
 
 torii isn't a general public relay, and on purpose it behaves differently from one:
 
-- **Use it as your only relay, or at least your main one.** torii serves a curated mirror of your world: your events, your follows' events and your notifications. Added as one relay among many, its scoped results mix confusingly with other relays' full ones. It never appears in your NIP-65 relay list, so it stays your private back end.
-- **Your client must support NIP-42.** Every read needs a member's sign-in, so a client that can't authenticate sees an empty relay. Most current clients sign in automatically.
+- **Use it as your only relay, or at least your main one.** torii serves a curated mirror of your world: your events, your follows' events and your notifications. Added as one relay among many, its scoped results mix confusingly with other relays' full ones. Unless you turn on public mode (below), it never appears in your NIP-65 relay list, so it stays your private back end.
+- **Your client must support NIP-42.** Every read needs a member's sign-in, so a client that can't authenticate sees an empty relay, or only members' public events in public mode. Most current clients sign in automatically.
 - **A global or explore feed will be empty**, and the profile of a stranger you don't follow won't load. torii mirrors your follow graph and your notifications, not the whole network. A note torii already holds can still be fetched by its id.
 - **Notifications are filtered to your web of trust.** A mention, reaction or zap from an account outside it is held back; review it on the WoT tab, or switch the filter off in Settings. A direct reply to one of your notes always comes through, and an account you've blocked stays blocked.
 - **Your mute list is honoured.** Anyone on your NIP-51 mute list is hidden from everything torii serves you, whether or not the filter is on. Private mutes count too: the dashboard decrypts them with your signer when you sign in.
 - **Reaction and zap counts reflect your circle**, since torii gathers your follows' reactions and zaps, not everyone's.
+
+## Public mode
+
+torii can also be a public relay for you, the way Haven is. Turn on `[public] enabled` and set `public = true` under your `[[members]]` entry, and torii serves your public events to anyone and takes replies addressed to you, so you can list it in your NIP-65 relay list. Members who don't opt in stay private.
+
+- **Anyone may read** your public events, and the replies, mentions, reactions, reposts and zaps to you that passed your filters. Never a DM, a draft, app data, or your follows' notes.
+- **Your web of trust may write.** Replies and mentions for you are accepted from accounts in it, and a stranger's direct reply to one of your notes is accepted too. Blocked and muted accounts are refused. Gift wraps need the sender to sign in as someone you trust.
+- **Nothing else is accepted**, and readers who don't sign in are rate-limited per address.
+- **Signing in changes nothing** for members: they still see their whole feed.
+
+Public mode needs torii reachable over TLS: see [deploy/PUBLIC-DEPLOYMENT.md](deploy/PUBLIC-DEPLOYMENT.md).
 
 ## Supported NIPs
 

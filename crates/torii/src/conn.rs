@@ -66,6 +66,56 @@ pub mod limits {
     pub const NEGENTROPY: usize = 8;
 }
 
+/// What a reader who isn't a member may ask for in public mode, per client
+/// address (IPv6 by /64), in a sliding minute.
+pub mod public_limits {
+    /// REQs a minute.
+    pub const REQS: usize = 120;
+    /// EVENTs a minute.
+    pub const EVENTS: usize = 30;
+    /// Filters in one REQ.
+    pub const FILTERS: usize = 4;
+}
+
+/// Per-address rates for readers and writers who aren't members (public
+/// mode). Members are never counted.
+#[derive(Default)]
+pub struct PublicRate {
+    seen: std::sync::Mutex<HashMap<(std::net::IpAddr, bool), std::collections::VecDeque<Instant>>>,
+}
+
+impl PublicRate {
+    /// Whether `client` may make one more request of this kind (`event` or
+    /// REQ) this minute.
+    fn allow(&self, client: std::net::IpAddr, event: bool) -> bool {
+        const WINDOW: Duration = Duration::from_secs(60);
+        let max = if event {
+            public_limits::EVENTS
+        } else {
+            public_limits::REQS
+        };
+        let now = Instant::now();
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.len() > 50_000 {
+            seen.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < WINDOW));
+        }
+        let q = seen
+            .entry((crate::serve::bucket(client), event))
+            .or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= max {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
 /// Why a subscription id or filter is refused, if it is.
 fn check_query(sub: &str, filters: &[&Filter]) -> Result<(), String> {
     use limits::*;
@@ -92,6 +142,8 @@ fn check_query(sub: &str, filters: &[&Filter]) -> Result<(), String> {
 }
 
 struct Session {
+    /// The client's address, for public mode's rates.
+    client: std::net::IpAddr,
     challenge: String,
     /// Every key this connection authenticated as, in order.
     authed: Vec<PublicKey>,
@@ -134,10 +186,16 @@ fn gate_reason(g: &Gate, verb: &str) -> String {
     }
 }
 
-pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticket>>) {
+pub async fn serve(
+    ws: WebSocket,
+    state: Arc<AppState>,
+    ticket: Option<Arc<Ticket>>,
+    client: std::net::IpAddr,
+) {
     let mut challenge = [0u8; 16];
     getrandom(&mut challenge);
     let mut s = Session {
+        client,
         challenge: hex::encode(challenge),
         authed: Vec::new(),
         auth_tries: 0,
@@ -177,7 +235,9 @@ pub async fn serve(ws: WebSocket, state: Arc<AppState>, ticket: Option<Arc<Ticke
             }
         }
         let out: Vec<Message> = tokio::select! {
-            _ = &mut deadline, if !member => {
+            // In public mode, readers who never sign in are welcome; the
+            // per-address cap still bounds how many sockets they hold.
+            _ = &mut deadline, if !member && !state.view.public_mode() => {
                 let _ = tokio::time::timeout(WRITE_WAIT, tx.send(Message::Close(None))).await;
                 return;
             },
@@ -313,10 +373,11 @@ fn deliver(s: &Session, view: &View, live: &LiveEvent) -> Vec<String> {
     if wanted.is_empty() {
         return Vec::new();
     }
-    let Ok(ms) = s.members(view) else {
-        return Vec::new();
+    let served = match s.members(view) {
+        Ok(ms) => view.can_serve(&ms, ev),
+        Err(_) => view.can_serve_public(ev),
     };
-    if !view.can_serve(&ms, ev) {
+    if !served {
         return Vec::new();
     }
     wanted
@@ -347,7 +408,12 @@ fn handle(s: &mut Session, state: &AppState, text: &str) -> Handled {
         }
     };
     match msg {
-        ClientMessage::Event(ev) => event(s, &state.view, &ev),
+        ClientMessage::Event(ev) => {
+            if s.members(&state.view).is_err() && state.view.public_mode() {
+                return Handled::Reply(inbound(s, state, &ev));
+            }
+            event(s, &state.view, &ev)
+        }
         msg => Handled::Reply(reply(s, state, msg)),
     }
 }
@@ -361,7 +427,7 @@ fn reply(s: &mut Session, state: &AppState, msg: ClientMessage) -> Vec<String> {
         ClientMessage::Req {
             subscription_id,
             filters,
-        } => req(s, &state.view, subscription_id.to_string(), filters),
+        } => req(s, state, subscription_id.to_string(), filters),
         ClientMessage::Close(id) => {
             s.subs.remove(&id.to_string());
             Vec::new()
@@ -422,7 +488,13 @@ fn auth(s: &mut Session, state: &AppState, ev: &Event) -> Vec<String> {
 
 /// REQ: the stored events each filter matches, EOSE, and a live
 /// subscription for the filters that can still match something new.
-fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>) -> Vec<String> {
+fn req(
+    s: &mut Session,
+    state: &AppState,
+    sub: String,
+    filters: Vec<Cow<'_, Filter>>,
+) -> Vec<String> {
+    let view = &state.view;
     // NIP-01: a REQ replaces any subscription with the same id, whatever
     // becomes of the new one.
     s.subs.remove(&sub);
@@ -432,6 +504,7 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
     }
     let ms = match s.members(view) {
         Ok(ms) => ms,
+        Err(_) if view.public_mode() => return public_req(s, state, sub, filters),
         Err(g) => return closed(s, &sub, &g, "read from"),
     };
     let mut out = Vec::new();
@@ -478,6 +551,100 @@ fn req(s: &mut Session, view: &View, sub: String, filters: Vec<Cow<'_, Filter>>)
         }
     }
     out
+}
+
+/// A REQ from a reader who isn't a member, in public mode: the public view
+/// (see scope/public.rs), under tighter limits.
+fn public_req(
+    s: &mut Session,
+    state: &AppState,
+    sub: String,
+    filters: Vec<Cow<'_, Filter>>,
+) -> Vec<String> {
+    if !state.public_rate.allow(s.client, false) {
+        return vec![
+            json!([
+                "CLOSED",
+                sub,
+                "rate-limited: too many requests from your address; sign in as a member, or slow down"
+            ])
+            .to_string(),
+        ];
+    }
+    if filters.len() > public_limits::FILTERS {
+        return vec![
+            json!([
+                "CLOSED",
+                sub,
+                format!(
+                    "blocked: at most {} filters per REQ without signing in",
+                    public_limits::FILTERS
+                )
+            ])
+            .to_string(),
+        ];
+    }
+    let view = &state.view;
+    let mut out = Vec::new();
+    let mut finished = true;
+    for f in &filters {
+        match view.read_public(f) {
+            Ok((evs, cut)) => {
+                let page = view.page_limit(f).min(crate::scope::PUBLIC_LIMIT);
+                finished &= !cut && (matches_nothing(f) || evs.len() < page);
+                out.extend(evs.iter().map(|ev| event_frame(&sub, ev)));
+            }
+            Err(e) => return vec![json!(["CLOSED", sub, format!("error: {e}")]).to_string()],
+        }
+    }
+    out.push(if finished {
+        json!(["EOSE", sub, ["finish"]]).to_string()
+    } else {
+        json!(["EOSE", sub]).to_string()
+    });
+    let live: Vec<Filter> = filters
+        .into_iter()
+        .map(|f| f.into_owned())
+        .filter(|f| f.ids.is_none() && !matches_nothing(f))
+        .collect();
+    if !live.is_empty() && s.subs.len() < limits::SUBSCRIPTIONS {
+        s.subs.insert(sub, live);
+    }
+    out
+}
+
+/// An EVENT from someone who isn't signed in as a member, in public mode:
+/// what it is and whom it's for first, then its signature, then the store.
+/// Nothing accepted here is sent on by the outbox.
+fn inbound(s: &Session, state: &AppState, ev: &Event) -> Vec<String> {
+    let no = |why: String| vec![json!(["OK", ev.id, false, why]).to_string()];
+    if !state.public_rate.allow(s.client, true) {
+        return no("rate-limited: too many events from your address; slow down".into());
+    }
+    if let Err(why) = state.view.inbound(ev, &s.authed) {
+        let mut out = no(why.clone());
+        if why.starts_with("auth-required:") {
+            out.insert(0, json!(["AUTH", s.challenge]).to_string());
+        }
+        return out;
+    }
+    if let Err(e) = ev.verify() {
+        return no(format!("invalid: {e}"));
+    }
+    match state.view.save_inbound(ev) {
+        Ok(new) => {
+            if new {
+                let _ = state.live.send(Arc::new(LiveEvent::new(ev.clone())));
+            }
+            let why = if new {
+                ""
+            } else {
+                "duplicate: already have this event"
+            };
+            vec![json!(["OK", ev.id, true, why]).to_string()]
+        }
+        Err(e) => no(e),
+    }
 }
 
 /// NIP-45 COUNT.

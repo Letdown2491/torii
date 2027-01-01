@@ -33,6 +33,9 @@ pub struct ToriiConfig {
     pub discovery: Vec<String>,
     /// `[ingest] wot_inbox`.
     pub wot_inbox: bool,
+    /// Public mode: Some turns `[public] enabled` on, with these members
+    /// (hex) opted in.
+    pub public: Option<Vec<String>>,
     pub max_query_limit: u32,
     /// `[[retention.tiers]]` as (days, kinds). None keeps torii's defaults.
     pub retention_tiers: Option<Vec<(u32, Vec<u16>)>>,
@@ -68,6 +71,7 @@ impl Default for ToriiConfig {
             owner: None,
             discovery: vec!["ws://127.0.0.2:9".into()],
             wot_inbox: false,
+            public: None,
             max_query_limit: 500,
             retention_tiers: None,
             retention_default_days: None,
@@ -98,6 +102,12 @@ impl ToriiConfig {
 
     pub fn discovery(mut self, urls: &[&str]) -> Self {
         self.discovery = urls.iter().map(|u| u.to_string()).collect();
+        self
+    }
+
+    /// Public mode on, with these members opted in.
+    pub fn public(mut self, opted: &[&Keys]) -> Self {
+        self.public = Some(opted.iter().map(|k| pk(k)).collect());
         self
     }
 
@@ -164,6 +174,9 @@ impl ToriiConfig {
         }
         for (m, ingest) in &self.members {
             let _ = writeln!(s, "\n[[members]]\npubkey = \"{m}\"\ningest = {ingest}");
+            if self.public.as_ref().is_some_and(|p| p.contains(m)) {
+                let _ = writeln!(s, "public = true");
+            }
         }
         if let Some(o) = &self.owner {
             let _ = writeln!(s, "\n[dashboard]\nowner = \"{o}\"");
@@ -172,7 +185,8 @@ impl ToriiConfig {
         let _ = writeln!(s, "\n[discovery]\nrelays = [{}]", disc.join(", "));
         let _ = writeln!(
             s,
-            "\n[ingest]\nnegentropy_sync = {}\nwot_inbox = {}\nthread_completion = {}\ncomment_backfill = {}\navoid_dead_relays = {}",
+            "{}\n[ingest]\nnegentropy_sync = {}\nwot_inbox = {}\nthread_completion = {}\ncomment_backfill = {}\navoid_dead_relays = {}",
+            if self.public.is_some() { "\n[public]\nenabled = true\n" } else { "" },
             self.negentropy_sync,
             self.wot_inbox,
             self.thread_completion,

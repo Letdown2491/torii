@@ -39,6 +39,9 @@ pub struct Config {
     pub retention: Retention,
     #[serde(default)]
     pub tor: Tor,
+    /// `[public]`: public mode (see scope/public.rs).
+    #[serde(default)]
+    pub public: Public,
     /// Proxies whose X-Forwarded-For is believed (CIDRs or addresses).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
@@ -76,6 +79,10 @@ pub struct Member {
     /// Whether this member's follows drive ingestion (default true).
     #[serde(default)]
     pub ingest: Option<bool>,
+    /// Whether this member opted in to public mode: anyone may read the
+    /// events they wrote, and send them replies and mentions (default no).
+    #[serde(default)]
+    pub public: Option<bool>,
 }
 
 /// `[ingest]`. Zero or missing values take the defaults in [`Config::load`].
@@ -239,6 +246,14 @@ fn default_tiers() -> Vec<RetentionTier> {
             kinds: TIER_LONG.to_vec(),
         },
     ]
+}
+
+/// `[public]`. Off by default; each member opts in as well.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Public {
+    /// The operator's switch for the whole relay.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -461,6 +476,17 @@ impl Config {
             .iter()
             .filter_map(|m| PublicKey::parse(&m.pubkey).ok())
             .collect()
+    }
+
+    /// With public mode on, the members who opted in to it. None with it off.
+    pub fn public_members(&self) -> Option<Vec<PublicKey>> {
+        self.public.enabled.then(|| {
+            self.members
+                .iter()
+                .filter(|m| m.public == Some(true))
+                .filter_map(|m| PublicKey::parse(&m.pubkey).ok())
+                .collect()
+        })
     }
 
     /// The owner: `[dashboard] owner`, else the first member.
