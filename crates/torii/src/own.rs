@@ -144,6 +144,17 @@ impl OwnHosts {
             .is_some_and(|h| self.public_host().as_ref() != Some(&h) && self.is_private_host(&h))
     }
 
+    /// An event that names one of torii's addresses other than its public
+    /// `service_url` in a relay tag: a relay list (NIP-65, NIP-17 DM relays),
+    /// a request to vanish (NIP-62) sent only to torii, or anything else.
+    /// torii stores it, but sending it on, or serving it to strangers, would
+    /// publish a private address.
+    pub fn names_private_address(&self, ev: &nostr::prelude::Event) -> bool {
+        ev.tags.iter().any(|t| {
+            matches!(t.kind(), "r" | "relay") && t.content().is_some_and(|u| self.is_private_url(u))
+        })
+    }
+
     /// Should a relay URL be skipped as torii itself? Any port of torii's
     /// hosts counts. Loopback doesn't: the SSRF guard already refuses it
     /// outside the test suite, whose fake relays live there.

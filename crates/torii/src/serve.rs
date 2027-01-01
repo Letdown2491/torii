@@ -484,6 +484,24 @@ impl Gate {
 /// `HiddenServiceExportCircuitID haproxy`: fc00:dead:beef:4dad::/64.
 const TOR_CIRCUITS: [u16; 4] = [0xfc00, 0xdead, 0xbeef, 0x4dad];
 
+/// Whether `ip` is a Tor circuit's address, from the onion listener.
+pub fn is_tor_circuit(ip: IpAddr) -> bool {
+    matches!(ip.to_canonical(), IpAddr::V6(v6) if v6.segments()[..4] == TOR_CIRCUITS)
+}
+
+/// The one address all Tor circuits are counted under for public mode's
+/// rates: the circuits' own prefix.
+pub const TOR_SHARED: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(
+    TOR_CIRCUITS[0],
+    TOR_CIRCUITS[1],
+    TOR_CIRCUITS[2],
+    TOR_CIRCUITS[3],
+    0,
+    0,
+    0,
+    0,
+));
+
 /// The address a client is counted under: IPv4 as is, IPv6 by its /64, which
 /// one subscriber usually holds whole. A Tor circuit counts on its own.
 pub fn bucket(ip: IpAddr) -> IpAddr {

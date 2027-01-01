@@ -68,52 +68,95 @@ pub mod limits {
 }
 
 /// What a reader who isn't a member may ask for in public mode, per client
-/// address (IPv6 by /64), in a sliding minute.
+/// address (IPv6 by /64), in each minute.
 pub mod public_limits {
     /// REQs a minute.
     pub const REQS: usize = 120;
     /// EVENTs a minute.
     pub const EVENTS: usize = 30;
+    /// Requests to vanish a minute (they count as EVENTs too).
+    pub const VANISH: usize = 2;
     /// Filters in one REQ.
     pub const FILTERS: usize = 4;
+    /// Live subscriptions one connection may hold.
+    pub const SUBSCRIPTIONS: usize = 16;
+    /// Every Tor circuit comes from a different address, and a client can
+    /// open a new one at will, so the onion listener's readers share one
+    /// allowance, this many times an address's.
+    pub const ONION_SHARE: usize = 8;
+    /// Addresses counted at once. Past this, a new address is refused
+    /// until the minute turns.
+    pub const ADDRESSES: usize = 100_000;
+}
+
+/// What a reader who isn't a member is asking for, each with its own rate.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Ask {
+    Req,
+    Event,
+    Vanish,
+}
+
+impl Ask {
+    fn per_minute(self) -> usize {
+        match self {
+            Ask::Req => public_limits::REQS,
+            Ask::Event => public_limits::EVENTS,
+            Ask::Vanish => public_limits::VANISH,
+        }
+    }
 }
 
 /// Per-address rates for readers and writers who aren't members (public
-/// mode). Members are never counted.
+/// mode), counted in fixed one-minute windows: each minute starts a fresh
+/// count, and the last minute's is dropped whole, so no call walks the map.
+/// Members are never counted.
 #[derive(Default)]
 pub struct PublicRate {
-    seen: std::sync::Mutex<HashMap<(std::net::IpAddr, bool), std::collections::VecDeque<Instant>>>,
+    window: std::sync::Mutex<RateWindow>,
+}
+
+#[derive(Default)]
+struct RateWindow {
+    started: Option<Instant>,
+    counts: HashMap<(std::net::IpAddr, Ask), usize>,
 }
 
 impl PublicRate {
-    /// Whether `client` may make one more request of this kind (`event` or
-    /// REQ) this minute.
-    fn allow(&self, client: std::net::IpAddr, event: bool) -> bool {
+    /// Whether `client` may make one more request of this kind this minute.
+    pub fn allow(&self, client: std::net::IpAddr, ask: Ask) -> bool {
+        self.allow_at(client, ask, Instant::now())
+    }
+
+    fn allow_at(&self, client: std::net::IpAddr, ask: Ask, now: Instant) -> bool {
         const WINDOW: Duration = Duration::from_secs(60);
-        let max = if event {
-            public_limits::EVENTS
+        let (key, share) = if crate::serve::is_tor_circuit(client) {
+            (crate::serve::TOR_SHARED, public_limits::ONION_SHARE)
         } else {
-            public_limits::REQS
+            (crate::serve::bucket(client), 1)
         };
-        let now = Instant::now();
-        let mut seen = self
-            .seen
+        let max = ask.per_minute() * share;
+        let mut w = self
+            .window
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.len() > 50_000 {
-            seen.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < WINDOW));
+        if w.started.is_none_or(|t| now.duration_since(t) >= WINDOW) {
+            w.started = Some(now);
+            w.counts = HashMap::new();
         }
-        let q = seen
-            .entry((crate::serve::bucket(client), event))
-            .or_default();
-        while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
-            q.pop_front();
+        let full = w.counts.len() >= public_limits::ADDRESSES;
+        match w.counts.get_mut(&(key, ask)) {
+            Some(n) if *n >= max => false,
+            Some(n) => {
+                *n += 1;
+                true
+            }
+            None if full => false,
+            None => {
+                w.counts.insert((key, ask), 1);
+                true
+            }
         }
-        if q.len() >= max {
-            return false;
-        }
-        q.push_back(now);
-        true
     }
 }
 
@@ -654,7 +697,7 @@ fn public_req(
     sub: String,
     filters: Vec<Cow<'_, Filter>>,
 ) -> Vec<String> {
-    if !state.public_rate.allow(s.client, false) {
+    if !state.public_rate.allow(s.client, Ask::Req) {
         return vec![
             json!([
                 "CLOSED",
@@ -700,41 +743,70 @@ fn public_req(
         .map(|f| f.into_owned())
         .filter(|f| f.ids.is_none() && !matches_nothing(f))
         .collect();
-    if !live.is_empty() && s.subs.len() < limits::SUBSCRIPTIONS {
-        s.subs.insert(sub, live);
+    if !live.is_empty() {
+        if s.subs.len() >= public_limits::SUBSCRIPTIONS {
+            out.push(
+                json!([
+                    "CLOSED",
+                    sub,
+                    format!(
+                        "blocked: at most {} open subscriptions without signing in; close one first",
+                        public_limits::SUBSCRIPTIONS
+                    )
+                ])
+                .to_string(),
+            );
+        } else {
+            s.subs.insert(sub, live);
+        }
     }
     out
 }
 
 /// An EVENT from someone who isn't signed in as a member, in public mode:
-/// what it is and whom it's for first, then its signature, then the store.
-/// Nothing accepted here is sent on by the outbox.
+/// its signature first, so nothing below is spent on a forgery, then what
+/// it is and whom it's for, then the store. Nothing accepted here is sent
+/// on by the outbox.
 fn inbound(s: &Session, state: &AppState, ev: &Event) -> Vec<String> {
     let no = |why: String| vec![json!(["OK", ev.id, false, why]).to_string()];
-    if !state.public_rate.allow(s.client, true) {
+    if !state.public_rate.allow(s.client, Ask::Event) {
         return no("rate-limited: too many events from your address; slow down".into());
-    }
-    if let Err(why) = state.view.inbound(ev, &s.authed) {
-        let mut out = no(why.clone());
-        if why.starts_with("auth-required:") {
-            out.insert(0, json!(["AUTH", s.challenge]).to_string());
-        }
-        return out;
     }
     if let Err(e) = ev.verify() {
         return no(format!("invalid: {e}"));
+    }
+    let taken = match state.view.inbound(ev, &s.authed) {
+        Ok(t) => t,
+        Err(why) => {
+            let mut out = no(why.clone());
+            if why.starts_with("auth-required:") {
+                out.insert(0, json!(["AUTH", s.challenge]).to_string());
+            }
+            return out;
+        }
+    };
+    let accepted = |why: &str| vec![json!(["OK", ev.id, true, why]).to_string()];
+    match taken {
+        // Muted or blocked: answered as if taken, so a stranger can't tell
+        // a private mute or block from an acceptance.
+        crate::scope::Inbound::Dropped => return accepted(""),
+        crate::scope::Inbound::Vanish if !state.public_rate.allow(s.client, Ask::Vanish) => {
+            return no(
+                "rate-limited: too many requests to vanish from your address; slow down".into(),
+            );
+        }
+        _ => {}
     }
     match state.view.save_inbound(ev) {
         Ok(new) => {
             if new {
                 let _ = state.live.send(Arc::new(LiveEvent::new(ev.clone())));
             }
-            let why = if new {
+            accepted(if new {
                 ""
             } else {
                 "duplicate: already have this event"
-            };
-            vec![json!(["OK", ev.id, true, why]).to_string()]
+            })
         }
         Err(e) => no(e),
     }
@@ -1037,4 +1109,51 @@ fn check_auth(s: &Session, own: &crate::own::OwnHosts, ev: &Event) -> Result<(),
 
 fn getrandom(buf: &mut [u8]) {
     rand::fill(buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tor_circuit_shares_one_allowance() {
+        let rate = PublicRate::default();
+        let now = Instant::now();
+        let circuit = |n: u16| std::net::IpAddr::from([0xfc00, 0xdead, 0xbeef, 0x4dad, 0, 0, 0, n]);
+        let share = public_limits::EVENTS * public_limits::ONION_SHARE;
+        for n in 0..share {
+            assert!(rate.allow_at(circuit(n as u16), Ask::Event, now));
+        }
+        assert!(
+            !rate.allow_at(circuit(60_000), Ask::Event, now),
+            "a fresh circuit got a fresh allowance"
+        );
+        // An ordinary address has its own.
+        let home = std::net::IpAddr::from([192, 0, 2, 1]);
+        assert!(rate.allow_at(home, Ask::Event, now));
+        // A new minute starts a new count.
+        assert!(rate.allow_at(circuit(1), Ask::Event, now + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn each_ask_has_its_own_rate_and_the_map_is_bounded() {
+        let rate = PublicRate::default();
+        let now = Instant::now();
+        let home = std::net::IpAddr::from([192, 0, 2, 1]);
+        for _ in 0..public_limits::VANISH {
+            assert!(rate.allow_at(home, Ask::Vanish, now));
+        }
+        assert!(!rate.allow_at(home, Ask::Vanish, now));
+        assert!(rate.allow_at(home, Ask::Req, now));
+        // Fill the map: a new address is refused until the minute turns,
+        // and the ones counted keep their allowance.
+        for n in 0..public_limits::ADDRESSES as u32 {
+            let ip = std::net::IpAddr::from((0x0a00_0000 + n).to_be_bytes());
+            rate.allow_at(ip, Ask::Req, now);
+        }
+        let late = std::net::IpAddr::from([198, 51, 100, 7]);
+        assert!(!rate.allow_at(late, Ask::Req, now));
+        assert!(rate.allow_at(home, Ask::Req, now));
+        assert!(rate.allow_at(late, Ask::Req, now + Duration::from_secs(60)));
+    }
 }

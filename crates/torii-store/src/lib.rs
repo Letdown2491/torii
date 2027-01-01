@@ -841,28 +841,33 @@ impl Inner {
         parts: &[Part],
         limit: usize,
         budget: usize,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        self.query_json_in(r, filter, parts, limit, Limits::bodies(budget), keep)
+    }
+
+    fn query_json_in(
+        &self,
+        r: &RoTxn,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        limits: Limits,
         mut keep: impl FnMut(&Event, &Reader) -> bool,
     ) -> Result<(Vec<String>, bool)> {
         let mut out = Vec::new();
         if limit == 0 {
             return Ok((out, false));
         }
-        let cut = self.scan(
-            r,
-            filter,
-            parts,
-            Limits::bodies(budget),
-            None,
-            |found, rd| {
-                if let Some((ev, raw)) = found.body
-                    && keep(&ev, rd)
-                    && let Ok(json) = std::str::from_utf8(raw)
-                {
-                    out.push(json.to_owned());
-                }
-                out.len() < limit
-            },
-        )?;
+        let cut = self.scan(r, filter, parts, limits, None, |found, rd| {
+            if let Some((ev, raw)) = found.body
+                && keep(&ev, rd)
+                && let Ok(json) = std::str::from_utf8(raw)
+            {
+                out.push(json.to_owned());
+            }
+            out.len() < limit
+        })?;
         Ok((out, cut))
     }
 
@@ -1623,6 +1628,22 @@ impl Store {
         self.with(|i| {
             let r = i.env.read_txn()?;
             i.query_json(&r, filter, parts, limit, budget, keep)
+        })
+    }
+
+    /// [`Self::query_json`] within `limits`: index entries passed as well
+    /// as bodies read. True with the events if either ran out first.
+    pub fn query_json_within(
+        &self,
+        filter: &Filter,
+        parts: &[Part],
+        limit: usize,
+        limits: Limits,
+        keep: impl FnMut(&Event, &Reader) -> bool,
+    ) -> Result<(Vec<String>, bool)> {
+        self.with(|i| {
+            let r = i.env.read_txn()?;
+            i.query_json_in(&r, filter, parts, limit, limits, keep)
         })
     }
 
@@ -2488,6 +2509,11 @@ mod budget_tests {
             .count_within(&f, &[part], few, |_| Some(true), |_, _| true)
             .unwrap();
         assert_eq!((n, cut), (0, true), "a sieve walked past the entry cap");
+        // A JSON query passes no more entries than it may either.
+        let (got, cut) = store
+            .query_json_within(&f, &[], 10, few, |_, _| false)
+            .unwrap();
+        assert!(got.is_empty() && cut, "a query past its entry cap");
         let (got, cut) = store.query_json(&f, &[], 3, 3, |_, _| true).unwrap();
         assert_eq!(
             (got.len(), cut),
