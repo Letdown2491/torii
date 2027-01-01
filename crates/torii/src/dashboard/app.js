@@ -204,7 +204,7 @@ function renderQuick(d){
   $('qtoggles').hidden=!owner; if(!owner) return;
   $('qtoggles').innerHTML=QUICK.map(([k,label,tab,on,yes,no])=>{ const v=!!on(d);
     const stateText=k==='public'&&v&&pub&&pub.domain?'Serving at wss://'+pub.domain:(v?yes:no);
-    const link=tab?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:`<button class="qlink" type="button" data-pubcard>${pub&&pub.domain?'details':'set up'}</button>`;
+    const link=tab?`<button class="qlink" type="button" data-settab="${tab}">settings</button>`:`<button class="qlink" type="button" data-pubcard aria-expanded="${pubOpen}">${pubOpen?'hide details':pub&&pub.domain?'details':'set up'}</button>`;
     return `<div class="qt${v?' on':''}${k==='pause'?' warn':''}"><div class="qth"><span class="ql" id="ql_${k}">${esc(label)}</span><span class="tgl${v?' on':''}" role="switch" tabindex="0" aria-checked="${v}" aria-labelledby="ql_${k}" data-quick="${k}" title="${esc(stateText)}"></span></div>${link}</div>`; }).join('')
     +(quickNote?`<span class="qnote" role="status">${esc(quickNote)}</span>`:'');
 }
@@ -221,17 +221,20 @@ async function flipQuick(t){
   quickNote=quickNote==='applied live'?'':quickNote;
   quickBusy=false; await tick();
 }
-function showPubcard(){ pubOpen=true; if(pub) renderPublic(); const c=$('pubcard'); c.scrollIntoView({behavior:'smooth',block:'center'}); const f=$('pub_domain'); if(f) f.focus(); }
+// The owner's public card opens and closes from the Public mode tile, and
+// remembers which it was.
+function setPubOpen(open){ pubOpen=open; try{ localStorage.setItem('torii.pubOpen',open?'1':''); }catch(e){} if(pub) renderPublic(); renderQuick(null); }
+function showPubcard(){ setPubOpen(true); const c=$('pubcard'); c.scrollIntoView({behavior:'smooth',block:'center'}); const f=$('pub_domain'); if(f) f.focus(); }
 $('qtoggles').addEventListener('click',e=>{
   const t=e.target.closest('.tgl[data-quick]');
   if(t){ flipQuick(t); return; }
-  if(e.target.closest('[data-pubcard]')){ showPubcard(); return; }
+  if(e.target.closest('[data-pubcard]')){ if(pubOpen) setPubOpen(false); else showPubcard(); return; }
   const b=e.target.closest('[data-settab]'); if(!b) return; showTop('settings'); showTab(b.dataset.settab);
 });
 // ---- Public relay: the owner's public mode switch, each member's opt-in,
 // and torii in the member's relay lists (NIP-65 and NIP-17). Lists are
 // signed here with the member's signer; torii never holds a key.
-let pub=null,pubChecks=null,pubBusy=false,pubOpen=false;
+let pub=null,pubChecks=null,pubBusy=false,pubOpen=(()=>{ try{ return !!localStorage.getItem('torii.pubOpen'); }catch(e){ return false; } })();
 async function loadPublic(){
   try{ const r=await fetch('/api/public'); if(!r.ok){ $('pubcard').hidden=true; return; } pub=await r.json(); }catch(e){ return; }
   renderPublic(); renderQuick(null);
@@ -240,8 +243,11 @@ function pubSay(msg,bad){ const n=$('pubnote'); n.textContent=msg||''; n.style.c
 function renderPublic(){
   const owner=role==='owner';
   let h='';
-  // Until the owner sets public mode up, the card waits behind the "set up" link.
-  if(owner&&(pub.enabled||pub.domain||pubOpen)){
+  // The owner's card waits behind the Public mode tile's link, unless their
+  // relay lists need fixing.
+  const listsNeedWork=!!pub.url&&(pub.enabled&&pub.me?(!pub.inRelays||!pub.inDms):(pub.inRelays||pub.inDms));
+  if(owner&&!pubOpen&&!listsNeedWork){ $('pubbody').innerHTML=''; $('pubcard').hidden=true; return; }
+  if(owner){
     h+=`<div class="pubrow"><label class="lab" for="pub_domain" style="margin:0">Domain</label>`
       +`<input class="field" id="pub_domain" placeholder="relay.example.com" value="${esc(pub.domain||'')}">`
       +(pub.enabled?`<button class="btn" id="pub_save">Save</button>`:'')
@@ -312,6 +318,7 @@ function togglePublic(){
   if(!pub) return;
   pubAct(async()=>{
     const on=!pub.enabled, field=$('pub_domain'), domain=field?field.value.trim():'';
+    if(!pubOpen) setPubOpen(true);
     if(on&&!domain&&!pub.domain){ showPubcard(); throw new Error('Type your domain first, such as relay.example.com.'); }
     pubSay(await pubPost({on,domain})||'');
     if(on){ pub.domain=domain||pub.domain; setTimeout(runPubCheck,0); } else { pubChecks=null; pubSay('Public mode is off. Members are reminded to take it out of their relay lists.'); }
