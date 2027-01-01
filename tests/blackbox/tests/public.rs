@@ -117,9 +117,11 @@ async fn a_stranger_whose_reply_got_in_can_vanish() {
     let mut anon = w.t.connect().await;
     let reply = event(&w.s, 1, "a reply", &[&["e", &own.id.to_hex(), "", "root"], &["p", &a_hex]]);
     anon.publish_ok(&reply).await;
+    let rid = reply.id.to_hex();
+    let before = w.t.authed(&w.a).await.query(json!({"ids": [rid]})).await;
+    assert!(has_id(&before, &rid), "the reply wasn't stored, so its erase would prove nothing");
 
     anon.publish_ok(&event(&w.s, 62, "", &[&["relay", "ALL_RELAYS"]])).await;
-    let rid = reply.id.to_hex();
     eventually(Duration::from_secs(10), "the stranger's reply to be erased", || async {
         let got = w.t.authed(&w.a).await.query(json!({"ids": [rid]})).await;
         got.is_empty().then_some(())
@@ -184,4 +186,126 @@ async fn off_by_default_and_switched_live() {
     let mut anon = t.connect().await;
     let got = anon.query(json!({"kinds": [1]})).await;
     assert!(has_id(&got, &note.id.to_hex()), "A's note isn't public after the switch");
+}
+
+#[tokio::test]
+async fn a_strangers_request_to_vanish_is_held_to_the_usual_checks_and_a_rate() {
+    let w = world().await;
+    let mut anon = w.t.connect().await;
+    let ahead = event_at(&Keys::generate(), 62, "", &[&["relay", "ALL_RELAYS"]], now() + 3600);
+    let (ok, why) = anon.publish(&ahead).await.unwrap();
+    assert!(!ok && why.starts_with("invalid:"), "a request dated an hour ahead: {ok} {why}");
+    let big = event(&Keys::generate(), 62, &"x".repeat(20_000), &[&["relay", "ALL_RELAYS"]]);
+    let (ok, why) = anon.publish(&big).await.unwrap();
+    assert!(!ok && why.starts_with("invalid:"), "a 20 KB request: {ok} {why}");
+    // Each from a fresh key: one address gets a couple a minute.
+    let mut refused = None;
+    for _ in 0..4 {
+        let (ok, why) = anon.publish(&event(&Keys::generate(), 62, "", &[&["relay", "ALL_RELAYS"]])).await.unwrap();
+        if !ok {
+            refused = Some(why);
+            break;
+        }
+    }
+    let why = refused.expect("four requests to vanish from one address in a minute were all taken");
+    assert!(why.starts_with("rate-limited:"), "{why}");
+}
+
+#[tokio::test]
+async fn a_forged_event_is_refused_for_its_signature_before_anything_else() {
+    let w = world().await;
+    let a_hex = pk(&w.a);
+    let mut anon = w.t.connect().await;
+    let ev = event(&w.s, 1, "hi", &[&["p", &a_hex]]);
+    let mut forged = serde_json::to_value(&ev).unwrap();
+    forged["sig"] = json!("00".repeat(64));
+    let (ok, why) = anon.publish_raw(forged).await.unwrap();
+    assert!(!ok && why.starts_with("invalid:"), "a forged mention: {ok} {why}");
+}
+
+#[tokio::test]
+async fn a_zap_receipt_counts_as_its_signers() {
+    let w = world().await;
+    let a_hex = pk(&w.a);
+    let mut anon = w.t.connect().await;
+    // F, whom A follows, once signed a zap request. S wraps it in a receipt
+    // of S's own, with content of S's choosing.
+    let request = event(&w.f, 9734, "", &[&["p", &a_hex], &["amount", "21000"]]);
+    let receipt = event(&w.s, 9735, "buy my coin", &[&["p", &a_hex], &["description", &request.as_json()]]);
+    let (ok, why) = anon.publish(&receipt).await.unwrap();
+    assert!(!ok && why.starts_with("blocked:"), "a stranger's receipt wrapping a follow's request: {ok} {why}");
+    // Signed by someone A trusts, it gets in.
+    let trusted = event(&w.f, 9735, "", &[&["p", &a_hex], &["description", &request.as_json()]]);
+    let (ok, why) = anon.publish(&trusted).await.unwrap();
+    assert!(ok, "a receipt signed by a follow: {why}");
+}
+
+#[tokio::test]
+async fn a_muted_senders_event_is_answered_as_if_taken_and_dropped() {
+    let w = world().await;
+    let a_hex = pk(&w.a);
+    let mut ca = w.t.authed(&w.a).await;
+    // A follows F, publicly, and mutes F.
+    ca.publish_ok(&event_at(&w.a, 10000, "", &[&["p", &pk(&w.f)]], now() - 10)).await;
+    let mut anon = w.t.connect().await;
+    let mention = event(&w.f, 1, "hi A", &[&["p", &a_hex]]);
+    let (ok, why) = anon.publish(&mention).await.unwrap();
+    assert!(ok && why.is_empty(), "a muted follow's mention was told apart from an accepted one: {ok} {why}");
+    let mut cb = w.t.authed(&w.b).await;
+    let got = cb.query(json!({"ids": [mention.id.to_hex()]})).await;
+    assert!(got.is_empty(), "a muted sender's mention was stored");
+    // A wrap from a muted sender, signed in, is answered the same way.
+    let mut follow = w.t.connect().await;
+    assert!(follow.auth(&w.f).await.unwrap().0);
+    let wrap = event(&Keys::generate(), 1059, "sealed", &[&["p", &a_hex]]);
+    let (ok, why) = follow.publish(&wrap).await.unwrap();
+    assert!(ok && why.is_empty(), "a muted sender's wrap: {ok} {why}");
+    let got = ca.query(json!({"ids": [wrap.id.to_hex()]})).await;
+    assert!(got.is_empty(), "a muted sender's wrap was stored");
+}
+
+#[tokio::test]
+async fn relay_lists_naming_a_private_address_are_not_public() {
+    let w = world().await;
+    let mut ca = w.t.authed(&w.a).await;
+    let a_hex = pk(&w.a);
+    let private = relay_list(&w.a, &[&w.t.ws_url(), "wss://relay.example.com"], &[]);
+    ca.publish_ok(&private).await;
+    let dm_relays = dm_relay_list(&w.a, &["wss://relay.example.com"]);
+    ca.publish_ok(&dm_relays).await;
+    let mut anon = w.t.connect().await;
+    let got = anon.query(json!({"kinds": [10002, 10050], "authors": [a_hex]})).await;
+    assert!(!has_id(&got, &private.id.to_hex()), "a relay list naming torii's private address was public");
+    assert!(has_id(&got, &dm_relays.id.to_hex()), "a relay list naming only other relays wasn't public");
+}
+
+#[tokio::test]
+async fn a_public_reader_gets_closed_past_its_subscriptions() {
+    let w = world().await;
+    let a_hex = pk(&w.a);
+    let mut anon = w.t.connect().await;
+    for i in 0..16 {
+        anon.subscribe(json!({"authors": [a_hex], "kinds": [1], "#t": [format!("t{i}")]})).await.unwrap();
+    }
+    let (sub, _) = anon.subscribe(json!({"authors": [a_hex], "kinds": [1]})).await.unwrap();
+    let closed = anon.wait_for(Duration::from_secs(3), |v| v[0] == "CLOSED" && v[1] == sub.as_str()).await;
+    let closed = closed.expect("the 17th public subscription wasn't CLOSED");
+    assert!(closed[2].as_str().unwrap_or("").starts_with("blocked:"), "{closed}");
+}
+
+#[tokio::test]
+async fn gift_wraps_are_held_to_the_tag_cap() {
+    let w = world().await;
+    let a_hex = pk(&w.a);
+    let mut follow = w.t.connect().await;
+    assert!(follow.auth(&w.f).await.unwrap().0);
+    let others: Vec<String> = (0..16).map(|_| pk(&Keys::generate())).collect();
+    let mut tags: Vec<&[&str]> = vec![];
+    let a_tag = ["p", a_hex.as_str()];
+    tags.push(&a_tag);
+    let other_tags: Vec<[&str; 2]> = others.iter().map(|o| ["p", o.as_str()]).collect();
+    tags.extend(other_tags.iter().map(|t| &t[..]));
+    let wrap = event(&Keys::generate(), 1059, "sealed", &tags);
+    let (ok, why) = follow.publish(&wrap).await.unwrap();
+    assert!(!ok && why.starts_with("blocked:"), "a wrap tagging 17 people: {ok} {why}");
 }

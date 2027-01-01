@@ -17,7 +17,7 @@ mod threads;
 mod vanish;
 mod wot;
 
-pub use public::PUBLIC_LIMIT;
+pub use public::{Inbound, PUBLIC_LIMIT};
 pub use wot::TrustMode;
 
 use crate::kinds;
@@ -140,8 +140,11 @@ fn or_log<T: Default>(what: &str, r: Result<T>) -> T {
 /// holds them, but no tags. Each answers None where it can't say.
 trait Facts {
     fn id(&self) -> EventId;
+    fn created_at(&self) -> Timestamp;
     fn kind(&self) -> Option<u16>;
     fn author(&self) -> Option<PublicKey>;
+    /// The keys its p-tags name.
+    fn tagged(&self) -> Option<Vec<PublicKey>>;
     /// Whether a p-tag names `pk`.
     fn tags_name(&self, pk: &PublicKey) -> Option<bool>;
     /// Whether it replies to one of `me`'s notes or comments.
@@ -154,9 +157,25 @@ struct Body<'a, L> {
     lookup: L,
 }
 
+impl<'a> Body<'a, fn(&EventId) -> Option<Event>> {
+    /// A body whose references are never looked up.
+    fn of(ev: &'a Event) -> Self {
+        Body {
+            ev,
+            lookup: |_| None,
+        }
+    }
+}
+
 impl<L: Fn(&EventId) -> Option<Event>> Facts for Body<'_, L> {
     fn id(&self) -> EventId {
         self.ev.id
+    }
+    fn created_at(&self) -> Timestamp {
+        self.ev.created_at
+    }
+    fn tagged(&self) -> Option<Vec<PublicKey>> {
+        Some(self.ev.tags.public_keys().collect())
     }
     fn kind(&self) -> Option<u16> {
         Some(self.ev.kind.as_u16())
@@ -178,6 +197,12 @@ impl<L: Fn(&EventId) -> Option<Event>> Facts for Body<'_, L> {
 impl Facts for Entry {
     fn id(&self) -> EventId {
         self.id
+    }
+    fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+    fn tagged(&self) -> Option<Vec<PublicKey>> {
+        None
     }
     fn kind(&self) -> Option<u16> {
         self.kind
@@ -207,16 +232,29 @@ fn replies_to_own_note(
     if !kinds::is_threadable(ev.kind.as_u16()) {
         return false;
     }
-    ev.tags
+    let mut parents: Vec<EventId> = Vec::new();
+    for id in ev
+        .tags
         .iter()
         .filter(|t| t.kind() == "e")
         .filter_map(|t| t.content().and_then(|v| EventId::from_hex(v).ok()))
-        .any(|id| {
-            lookup(&id).is_some_and(|parent| {
-                parent.pubkey == me && kinds::is_threadable(parent.kind.as_u16())
-            })
-        })
+    {
+        if parents.len() == MAX_PARENTS {
+            break;
+        }
+        if !parents.contains(&id) {
+            parents.push(id);
+        }
+    }
+    parents.iter().any(|id| {
+        lookup(id)
+            .is_some_and(|parent| parent.pubkey == me && kinds::is_threadable(parent.kind.as_u16()))
+    })
 }
+
+/// The e-tags [`replies_to_own_note`] looks up, at most: a NIP-10 reply
+/// needs two (its root and its parent), and each is a store read.
+const MAX_PARENTS: usize = 16;
 
 /// What the WoT inbox filter does with an inbox event.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -302,6 +340,7 @@ fn vanish_answer(g: vanish::Gate) -> Saved {
     match g {
         // Acted on, and sent on to the member's relays like any post.
         vanish::Gate::Vanished => Saved::New,
+        vanish::Gate::Invalid(why) | vanish::Gate::Unsaved(why) => Saved::Rejected(why),
         vanish::Gate::Refused => {
             Saved::Rejected("blocked: its author asked this relay to erase them".into())
         }
@@ -440,6 +479,10 @@ impl View {
     /// The one rule for bodies and index entries alike.
     fn visible_by(&self, m: &Member, ev: &impl Facts) -> Option<bool> {
         let me = m.pubkey();
+        // What an unfinished erase will remove is already gone.
+        if self.vanishing(ev)? {
+            return Some(false);
+        }
         let (k, author) = (ev.kind()?, ev.author()?);
         // A mute is the member's own decision, filter on or off.
         if self.mute_hides(&me, &author, k) {
@@ -743,7 +786,9 @@ impl View {
         let by_id = filter.ids.is_some();
         let parts = self.parts(ms, filter);
         r.query_json(filter, &parts, limit, SCAN_BUDGET, |e, r| {
-            (by_id && !kinds::is_private(e.kind.as_u16()))
+            (by_id
+                && !kinds::is_private(e.kind.as_u16())
+                && self.vanishing(&Body::of(e)) != Some(true))
                 || self.visible_any(ms, e, |id| or_log("get", r.get(id)))
         })
     }
@@ -1085,7 +1130,7 @@ impl View {
 mod tests {
     use super::*;
 
-    fn view() -> (View, std::path::PathBuf) {
+    pub(super) fn view() -> (View, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "torii-scope-{}-{:?}",
             std::process::id(),
@@ -1093,6 +1138,32 @@ mod tests {
         ));
         let store = Store::open(&dir, 1 << 24).unwrap();
         (View::new(store, Access::default(), 500, true), dir)
+    }
+
+    #[test]
+    fn a_reply_check_reads_a_bounded_number_of_parents() {
+        let me = Keys::generate().public_key();
+        let id = |n: u8| EventId::from_byte_array([n; 32]);
+        let mut b = EventBuilder::new(Kind::TextNote, "");
+        // The same id many times, then many others.
+        for _ in 0..1000 {
+            b = b.tag(Tag::event(id(0)));
+        }
+        for n in 1..=200 {
+            b = b.tag(Tag::event(id(n)));
+        }
+        let ev = b.finalize(&Keys::generate()).unwrap();
+        let reads = std::cell::Cell::new(0);
+        assert!(!replies_to_own_note(me, &ev, |_| {
+            reads.set(reads.get() + 1);
+            None
+        }));
+        assert_eq!(
+            reads.get(),
+            MAX_PARENTS,
+            "one event made the check read {} parents",
+            reads.get()
+        );
     }
 
     #[test]

@@ -273,18 +273,12 @@ impl Outbox {
             && !kinds::is_dm(k)
             && !kinds::is_author_only(k)
             && !ev.is_protected()
-            && !self.names_private_address(ev)
+            && !self.own.names_private_address(ev)
     }
 
-    /// An event that names one of torii's addresses other than its public
-    /// `service_url` in a relay tag: a relay list (NIP-65, NIP-17 DM relays),
-    /// a request to vanish (NIP-62) sent only to torii, or anything else.
-    /// torii stores it, but sending it on would publish a private address.
+    /// See [`OwnHosts::names_private_address`](crate::own::OwnHosts::names_private_address).
     pub fn names_private_address(&self, ev: &Event) -> bool {
-        ev.tags.iter().any(|t| {
-            matches!(t.kind(), "r" | "relay")
-                && t.content().is_some_and(|u| self.own.is_private_url(u))
-        })
+        self.own.names_private_address(ev)
     }
 
     async fn blast(&self, ev: Event) {
@@ -415,7 +409,7 @@ impl Outbox {
         relays: Vec<String>,
         announce: bool,
     ) -> (Vec<String>, Vec<String>) {
-        if self.names_private_address(ev) {
+        if self.own.names_private_address(ev) {
             tracing::info!(
                 "outbox: not publishing kind {} {}: it names one of torii's private addresses",
                 ev.kind.as_u16(),

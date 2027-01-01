@@ -24,6 +24,14 @@ use crate::util::Shared as _;
 
 /// The most events one public REQ filter gets.
 pub const PUBLIC_LIMIT: usize = 100;
+/// What one public REQ filter may walk: index entries, and event bodies
+/// read. A filter whose matches are mostly outside the public view (a tag
+/// nothing public carries, over every stored follow list) stops here,
+/// rather than reading the store.
+const PUBLIC_WALK: Limits = Limits {
+    entries: 50_000,
+    bodies: 5_000,
+};
 /// The most distinct p-tags an inbound event may carry: past that it's a
 /// broadcast at members, not a reply to one.
 pub const MAX_INBOUND_P: usize = 16;
@@ -39,6 +47,19 @@ pub enum Inbound {
     Rebroadcast,
     /// A request to vanish that names this relay (NIP-62), from anyone.
     Vanish,
+    /// Refused because a member muted or blocked its sender, which is
+    /// answered as if it were taken and not kept, so the mute or block
+    /// stays private.
+    Dropped,
+}
+
+/// What a member's filters make of someone's event.
+enum Verdict {
+    Let,
+    /// Muted or blocked.
+    Silenced,
+    /// Not from their web of trust, nor a reply to them.
+    Outside,
 }
 
 impl View {
@@ -69,6 +90,18 @@ impl View {
         if kinds::is_private(k) || ev.kind.is_ephemeral() {
             return false;
         }
+        // Not until an erase that would remove it has finished.
+        if self.vanishing(&Body::of(ev)) != Some(false) {
+            return false;
+        }
+        // torii's private addresses are never published, here included.
+        if self
+            .vanish_setup
+            .get()
+            .is_some_and(|r| r.own().names_private_address(ev))
+        {
+            return false;
+        }
         if set.contains(&ev.pubkey) {
             return true;
         }
@@ -92,13 +125,28 @@ impl View {
         ev: &Event,
         lookup: impl Fn(&EventId) -> Option<Event>,
     ) -> bool {
+        matches!(self.verdict(m, author, ev, lookup), Verdict::Let)
+    }
+
+    /// [`Self::lets_through`], saying why not.
+    fn verdict(
+        &self,
+        m: PublicKey,
+        author: PublicKey,
+        ev: &Event,
+        lookup: impl Fn(&EventId) -> Option<Event>,
+    ) -> Verdict {
         if author == m {
-            return true;
+            return Verdict::Let;
         }
         if self.blocked(&m, &author) || self.muted(&m, &author) {
-            return false;
+            return Verdict::Silenced;
         }
-        self.trusts(m, author) || replies_to_own_note(m, ev, lookup)
+        if self.trusts(m, author) || replies_to_own_note(m, ev, lookup) {
+            Verdict::Let
+        } else {
+            Verdict::Outside
+        }
     }
 
     /// Whether `author` is in member `m`'s web of trust: allowed by hand, a
@@ -138,7 +186,7 @@ impl View {
             return Ok((Vec::new(), false));
         };
         self.store
-            .query_json(filter, &parts, limit, SCAN_BUDGET, |e, r| {
+            .query_json_within(filter, &parts, limit, PUBLIC_WALK, |e, r| {
                 self.public_visible(&set, e, |id| or_log("get", r.get(id)))
             })
     }
@@ -151,9 +199,10 @@ impl View {
             && self.public_visible(&set, ev, |id| or_log("get", self.store.get(id)))
     }
 
-    /// Whether anyone may publish `ev` here, checked before its signature:
-    /// what it is and whom it's for. `signed_in` are the keys the connection
-    /// signed in as, members or not. The answer is a client's `OK` reason.
+    /// Whether anyone may publish `ev` here: what it is and whom it's for.
+    /// `signed_in` are the keys the connection signed in as, members or
+    /// not. The answer is a client's `OK` reason. Its signature is checked
+    /// first, by the caller: this may read the store.
     pub fn inbound(
         &self,
         ev: &Event,
@@ -170,6 +219,14 @@ impl View {
         if ev.kind.is_ephemeral() {
             return Err(refuse());
         }
+        // What upstream data is held to: not dated in the future, and no
+        // bigger than a client may send.
+        if ev.created_at.as_secs() > Timestamp::now().as_secs() + MAX_FUTURE_SECS {
+            return Err("invalid: created_at is too far in the future".into());
+        }
+        if ev.as_json().len() > crate::net::MAX_EVENT_BYTES {
+            return Err("invalid: event too large".into());
+        }
         // NIP-70: only its author may publish a protected event.
         if ev.is_protected() && !signed_in.contains(&ev.pubkey) {
             return Err(
@@ -181,16 +238,25 @@ impl View {
             return Ok(Inbound::Vanish);
         }
         let tagged: HashSet<PublicKey> = ev.tags.public_keys().collect();
+        let too_many = || format!("blocked: at most {MAX_INBOUND_P} people tagged in one event");
         if k == kinds::GIFT_WRAP {
+            if tagged.len() > MAX_INBOUND_P {
+                return Err(too_many());
+            }
             // A wrap's author is a throwaway key: who sent it is who the
             // connection signed in as.
-            let ok = tagged.iter().filter(|p| set.contains(p)).any(|m| {
-                signed_in
-                    .iter()
-                    .any(|s| !self.blocked(m, s) && !self.muted(m, s) && self.trusts(*m, *s))
-            });
-            return if ok {
-                Ok(Inbound::Wrap)
+            let mut silenced = false;
+            for m in tagged.iter().filter(|p| set.contains(p)) {
+                for s in signed_in {
+                    if self.blocked(m, s) || self.muted(m, s) {
+                        silenced = true;
+                    } else if self.trusts(*m, *s) {
+                        return Ok(Inbound::Wrap);
+                    }
+                }
+            }
+            return if silenced {
+                Ok(Inbound::Dropped)
             } else if signed_in.is_empty() {
                 Err("auth-required: sign in to send a direct message here".into())
             } else {
@@ -209,24 +275,33 @@ impl View {
             return Err(refuse());
         }
         if tagged.len() > MAX_INBOUND_P {
-            return Err(format!(
-                "blocked: at most {MAX_INBOUND_P} people tagged in one event"
-            ));
+            return Err(too_many());
         }
-        // A zap receipt is signed by the recipient's wallet service; the
-        // zapper is the one who signed the request inside it.
-        let sender = if k == kinds::ZAP_RECEIPT {
-            zapper(ev)
-                .ok_or_else(|| "invalid: a zap receipt without its zap request".to_string())?
-        } else {
-            ev.pubkey
+        // A zap receipt counts as its signer's: the wallet service's. The
+        // zap request inside names the zapper, but anyone can wrap a
+        // request someone trusted once signed in a receipt of their own,
+        // and which wallet serves a member can't be known without asking
+        // it. A member who wants zaps in allows their wallet's key.
+        let sender = ev.pubkey;
+        // Each parent is read once, however many members it's checked for.
+        let parents = std::cell::RefCell::new(HashMap::<EventId, Option<Event>>::new());
+        let lookup = |id: &EventId| {
+            parents
+                .borrow_mut()
+                .entry(*id)
+                .or_insert_with(|| or_log("get", self.store.get(id)))
+                .clone()
         };
-        let ok = tagged
-            .iter()
-            .filter(|p| set.contains(p))
-            .any(|m| self.lets_through(*m, sender, ev, |id| or_log("get", self.store.get(id))));
-        if ok {
-            Ok(Inbound::Addressed)
+        let mut silenced = false;
+        for m in tagged.iter().filter(|p| set.contains(p)) {
+            match self.verdict(*m, sender, ev, lookup) {
+                Verdict::Let => return Ok(Inbound::Addressed),
+                Verdict::Silenced => silenced = true,
+                Verdict::Outside => {}
+            }
+        }
+        if silenced {
+            Ok(Inbound::Dropped)
         } else {
             Err("blocked: only people the members here trust may reply to them".into())
         }
@@ -237,6 +312,9 @@ impl View {
     pub fn save_inbound(&self, ev: &Event) -> std::result::Result<bool, String> {
         match self.vanish_gate(ev) {
             Some(super::vanish::Gate::Vanished) => return Ok(false),
+            Some(super::vanish::Gate::Invalid(why) | super::vanish::Gate::Unsaved(why)) => {
+                return Err(why);
+            }
             Some(super::vanish::Gate::Refused) => {
                 return Err("blocked: its author asked this relay to erase them".into());
             }
@@ -248,14 +326,6 @@ impl View {
             Ingested::Failed(e) => Err(format!("error: {e}")),
         }
     }
-}
-
-/// The zapper in a zap receipt: the author of the signed zap request in its
-/// `description` tag. Anyone can sign a receipt, so the request's own
-/// signature is what names the zapper.
-fn zapper(ev: &Event) -> Option<PublicKey> {
-    let req = Event::from_json(crate::util::tag_value(ev, "description")?).ok()?;
-    (req.kind == Kind::ZapRequest && req.verify().is_ok()).then_some(req.pubkey)
 }
 
 /// The index walks for a public filter: what the opted-in members wrote, and
@@ -294,37 +364,4 @@ fn public_parts(set: &HashSet<PublicKey>, f: &Filter) -> Option<Vec<Part>> {
         out.push(Part::new(tagged.pubkeys(set.iter().copied())));
     }
     (!out.is_empty()).then_some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_zap_receipts_sender_is_the_zapper() {
-        let (wallet, zapper_keys) = (Keys::generate(), Keys::generate());
-        let request = EventBuilder::new(Kind::ZapRequest, "")
-            .finalize(&zapper_keys)
-            .unwrap();
-        let receipt = EventBuilder::new(Kind::ZapReceipt, "")
-            .tag(Tag::parse(["description", &request.as_json()]).unwrap())
-            .finalize(&wallet)
-            .unwrap();
-        assert_eq!(zapper(&receipt), Some(zapper_keys.public_key()));
-        let bare = EventBuilder::new(Kind::ZapReceipt, "")
-            .finalize(&wallet)
-            .unwrap();
-        assert_eq!(zapper(&bare), None);
-        let mut forged: serde_json::Value = serde_json::from_str(&request.as_json()).unwrap();
-        forged["pubkey"] = serde_json::json!(wallet.public_key().to_hex());
-        let forged = EventBuilder::new(Kind::ZapReceipt, "")
-            .tag(Tag::parse(["description", &forged.to_string()]).unwrap())
-            .finalize(&wallet)
-            .unwrap();
-        assert_eq!(
-            zapper(&forged),
-            None,
-            "an unsigned request named the zapper"
-        );
-    }
 }

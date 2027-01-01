@@ -62,3 +62,22 @@ async fn a_request_fetched_from_a_follows_relay_is_honoured() {
     f_write.push(&event(&f, 62, "", &[&["relay", "ALL_RELAYS"]]));
     ca.query_until(feed, ROUTE, "F's note erased after F's request to vanish", |got| !has_id(got, &oid)).await;
 }
+
+#[tokio::test]
+async fn an_erase_cut_short_is_finished_at_the_next_start() {
+    let (a, s) = (Keys::generate(), Keys::generate());
+    let mut t = Torii::start(ToriiConfig::members(&[&a]).wot_inbox(false)).await;
+    let mut ca = t.authed(&a).await;
+    ca.publish_ok(&follow_list(&a, &[&s])).await;
+    let note = event_at(&s, 1, "should go", &[], now() - 60);
+    ca.publish_ok(&note).await;
+    // A request saved, as if torii stopped before its erase reached the note.
+    let req = event(&s, 62, "", &[&["relay", "ALL_RELAYS"]]);
+    std::fs::write(t.dir().join("data").join("vanished.json"), serde_json::to_vec(&vec![&req]).unwrap()).unwrap();
+    t.restart().await;
+    let mut ca = t.authed(&a).await;
+    let nid = note.id.to_hex();
+    ca.query_until(json!({"authors": [pk(&s)]}), ROUTE, "the saved request's erase to finish", |got| !has_id(got, &nid)).await;
+    // Gone from the store, not only hidden.
+    assert!(t.wait_log("vanish: erased 1 events", 1).await.contains("vanish: erased 1 events"), "the note wasn't erased");
+}
