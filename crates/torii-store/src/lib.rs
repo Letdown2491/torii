@@ -393,20 +393,28 @@ impl Inner {
             o.open(dir)?
         };
         let w = env.write_txn()?;
+        // Set while a schema 1 store is being upgraded: the map running out
+        // anywhere in this transaction (the new entries, or the commit that
+        // writes them) is then the upgrade's doing.
+        let mut upgrading = false;
         let tables = env
             .create_databases_and_commit(w, |o, w| -> Result<_> {
                 let meta: Database<Bytes, Bytes> = o.create_database(w, Some("meta"))?;
                 let on_disk = match meta.get(w, b"schema")? {
-                    None => SCHEMA,
-                    Some(v) => v
-                        .try_into()
-                        .map(u32::from_be_bytes)
-                        .map_err(|_| Error::Meta("schema version"))?,
+                    None => None,
+                    Some(v) => Some(
+                        v.try_into()
+                            .map(u32::from_be_bytes)
+                            .map_err(|_| Error::Meta("schema version"))?,
+                    ),
                 };
                 // Schema 1 is schema 2 without two indexes, added below.
                 // Anything else is a layout this build doesn't know.
-                if on_disk != SCHEMA && on_disk != 1 {
-                    return Err(Error::Schema(on_disk));
+                if let Some(v) = on_disk
+                    && v != SCHEMA
+                    && v != 1
+                {
+                    return Err(Error::Schema(v));
                 }
                 let t: [Database<Bytes, Bytes>; 8] = [
                     o.create_database(w, Some("events"))?,
@@ -418,12 +426,23 @@ impl Inner {
                     o.create_database(w, Some("expiry"))?,
                     o.create_database(w, Some("addr"))?,
                 ];
-                if on_disk == 1 {
-                    upgrade_from_1(w, &t[0], &t[6], &t[7])
-                        .map_err(|e| if e.is_full() { Error::UpgradeFull } else { e })?;
+                if on_disk == Some(1) {
+                    upgrading = true;
+                    upgrade_from_1(w, &t[0], &t[6], &t[7])?;
                 }
-                meta.put(w, b"schema", &SCHEMA.to_be_bytes())?;
+                // Written only when it changes: a store already at SCHEMA
+                // opens without dirtying a page, even with its map full.
+                if on_disk != Some(SCHEMA) {
+                    meta.put(w, b"schema", &SCHEMA.to_be_bytes())?;
+                }
                 Ok(CommitOrAbort::<_, ()>::Commit(t))
+            })
+            .map_err(|e| {
+                if upgrading && e.is_full() {
+                    Error::UpgradeFull
+                } else {
+                    e
+                }
             })?
             .unwrap_commit();
         let [
