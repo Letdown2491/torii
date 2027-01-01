@@ -109,7 +109,8 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert!(acts["relays"].as_str().unwrap().contains("published"), "the relay list wasn't published: {acts}");
     assert!(acts["settings"].as_str().unwrap().starts_with('✓'), "settings didn't save: {acts}");
     assert!(acts["export"].as_str().unwrap().ends_with(".jsonl"), "no export: {acts}");
-    assert_eq!(acts["deleted"], true, "the note wasn't deleted: {acts}");
+    assert_eq!(acts["cardGone"], true, "the deleted note's card stayed: {acts}");
+    assert_eq!(acts["deleted"], 1, "the server didn't delete the note: {acts}");
 
     let r = browse(&t, "member", &member).await;
     assert_eq!(r["role"], "member", "{r}");

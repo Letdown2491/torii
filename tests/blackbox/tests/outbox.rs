@@ -192,8 +192,11 @@ async fn relay_lists_naming_torii_privately_are_not_forwarded() {
     a.publish_ok(&list).await;
     let dm = event(&w.a, 10050, "", &[&["relay", &w.t.ws_url()]]);
     a.publish_ok(&dm).await;
-    never(SETTLE, "a relay list naming torii's address forwarded", || async {
-        w.a_write.got(&list.id.to_hex()) || w.a_write.got(&dm.id.to_hex())
+    // A request to vanish sent to torii alone names it too.
+    let vanish = event(&w.a, 62, "", &[&["relay", &w.t.ws_url()]]);
+    a.publish_ok(&vanish).await;
+    never(SETTLE, "an event naming torii's address forwarded", || async {
+        [&list, &dm, &vanish].iter().any(|e| w.a_write.got(&e.id.to_hex()))
     })
     .await;
 }

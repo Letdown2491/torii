@@ -218,6 +218,18 @@ async fn export_and_import_round_trip() {
     assert_eq!(r.json(), json!({"imported": 3, "duplicate": 0, "invalid": 1, "failed": 0, "truncated": false}), "{}", r.text);
     let r = d2.post_raw("/api/import/file", export).await;
     assert_eq!(r.json(), json!({"imported": 0, "duplicate": 3, "invalid": 0, "failed": 0, "truncated": false}), "{}", r.text);
+    // A line that isn't JSON costs only itself: the events after it load.
+    let after = signed(&event(&a, 1, "after the broken line", &[]));
+    let broken = format!(
+        "{}
+{{\"id\": \"cut off
+{}
+",
+        signed(&event(&a, 1, "before", &[])),
+        after
+    );
+    let r = d2.post_raw("/api/import/file", broken).await;
+    assert_eq!(r.json(), json!({"imported": 2, "duplicate": 0, "invalid": 1, "failed": 0, "truncated": false}), "{}", r.text);
     let mut c2 = t2.authed(&a).await;
     let got = c2.query(json!({"authors": [a_hex]})).await;
     assert!(mine.iter().all(|e| has_id(&got, &e.id.to_hex())), "imported notes aren't readable");

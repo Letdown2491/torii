@@ -117,9 +117,13 @@ async function act(page, acts) {
   if (await card.count().catch(() => 0) === 0) await card.first().waitFor({ timeout: 10000 }).catch(() => {});
   if (await card.count()) {
     page.once('dialog', (d) => d.accept());
+    // The card goes at once; what the server did comes back later.
+    const answer = page.waitForResponse((r) => r.url().endsWith('/api/delete'), { timeout: 60000 });
     await card.first().locator('[data-del]').click();
     await card.first().waitFor({ state: 'detached', timeout: 10000 }).catch(() => {});
-    acts.deleted = await card.count() === 0;
+    acts.cardGone = await card.count() === 0;
+    const r = await answer;
+    acts.deleted = r.ok() ? (await r.json()).deleted : 'HTTP ' + r.status();
   }
   acts.deleteNote = await note('#outbox-count');
   if (shots) await page.screenshot({ path: `${shots}/${expectRole}-desktop-40-deleted.png`, fullPage: true });

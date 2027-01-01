@@ -73,7 +73,8 @@ function pullRelay(url,filter,signer,auth,onEvent){
         ws.send(JSON.stringify(['CLOSE',sub]));
         // Same-second events straddle pages, so `until` is inclusive and
         // repeats are dropped; a page with nothing new is the end.
-        if(!fresh||oldest===null||seen.size>=MAX) end(); else { until=oldest; req(); }
+        if(seen.size>=MAX) end(new Error(url+' holds more than '+MAX+' events: the older ones were left behind'));
+        else if(!fresh||oldest===null) end(); else { until=oldest; req(); }
       } else if(v[0]==='CLOSED'){
         end(new Error(url+' refused: '+(v[2]||'no reason given')));
       }

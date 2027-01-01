@@ -168,8 +168,16 @@ function renderOverview(d){
   rows.push([d.serviceUrl?'local':'address',(location.protocol==='https:'?'wss://':'ws://')+location.host]);
   if(d.onion) rows.push(['onion','ws://'+d.onion]);
   renderClients(d.clients||[]);
+  // With a public address, that one may be listed; the rest stay private.
+  if(d.serviceUrl) $('connect-relays').firstChild.textContent='Only the public address may go in the relay lists you publish on the ';
   $('addresses').innerHTML=rows.map(([k,v])=>`<div class="addrline"><span class="k">${k}</span><span class="v" title="${esc(v)}">${esc(midTrunc(v,40))}</span><button class="btn cp" data-copy="${esc(v)}">copy</button></div>`).join('');
   const pk=document.getElementById('n11pubkey'); if(pk&&d.owner) pk.textContent=d.owner;
+}
+// What a relay list's save did. One naming torii's private address is kept
+// here only: sending it on would publish that address.
+function pubNote(j){
+  if(j.private) return '✓ saved on torii only: it names torii\'s private address, so it isn\'t published';
+  return `✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''}`;
 }
 // The clients that signed in as you lately (#7). None is the usual reason
 // for "I added torii and see nothing".
@@ -248,7 +256,10 @@ function renderPublic(){
 async function pubPost(body){
   const r=await fetch('/api/public',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   if(!r.ok) throw new Error(await errText(r));
-  return (await r.json()).note||'';
+  const j=await r.json();
+  // Written but not applied: the relay still runs the old setting.
+  if(j.status==='saved') throw new Error(j.note);
+  return j.note||'';
 }
 // Sign and publish the member's kind 10002 and 10050 with `url` added (as
 // read and write) or removed. A DM list of three loses its last relay to
@@ -310,17 +321,24 @@ $('pubcard').addEventListener('keydown',e=>{ if((e.key===' '||e.key==='Enter')&&
 $('haven_btn').onclick=async function(){
   const note=$('haven_note'), S=signer();
   if(!S||!myPub){ note.textContent='Sign in with an extension or remote signer first.'; return; }
+  // The page's CSP allows only wss:, so say so rather than fail like a network error.
+  if(/^\s*ws:\/\//i.test($('haven_url').value)){ note.textContent='The dashboard can only reach a Haven over wss://.'; return; }
   this.disabled=true;
-  const totals={imported:0,duplicate:0,invalid:0};
+  const totals={imported:0,duplicate:0,invalid:0,failed:0,skipped:0}; let trouble='';
   const upload=async(lines)=>{
     const r=await fetch('/api/import/file',{method:'POST',headers:{'content-type':'application/x-ndjson'},body:lines});
     if(!r.ok) throw new Error('import failed: '+await errText(r));
     const j=await r.json(); for(const k in totals) totals[k]+=j[k]||0;
+    if(!trouble&&j.error) trouble=j.error;
+    if(!trouble&&j.truncated) trouble='a batch was cut short at the import limit';
   };
   try{
     const {error}=await window.toriiHaven.pull($('haven_url').value,myPub,S,upload,t=>{ note.textContent=t; });
     let t='imported '+fmt(totals.imported)+' · '+fmt(totals.duplicate)+' already present';
     if(totals.invalid) t+=' · '+fmt(totals.invalid)+' with bad signatures skipped';
+    if(totals.skipped) t+=' · '+fmt(totals.skipped)+' not yours skipped';
+    if(totals.failed) t+=' · '+fmt(totals.failed)+' refused by the store';
+    if(trouble) t+=' · '+trouble;
     await loadPublic();
     if(pub&&pub.enabled&&pub.url&&!pub.me) t+=' · to move your relay lists too, turn on "Serve my public notes" on the Overview';
     note.textContent=t+(error?' · stopped early: '+error:'');
@@ -596,7 +614,15 @@ $('opt_settings').onclick=()=>{ toggleMenu(false); showTop('settings'); };
 $('opt_data').onclick=()=>{ toggleMenu(false); showTop('data'); };
 $('opt_logout').onclick=signOut;
 // Forget the remote signer, staying signed in to the dashboard.
-$('opt_disconnect').onclick=()=>{ toggleMenu(false); n46Drop(); showSigner(); };
+// It's gone from the page at once; the signer is told (NIP-46 logout) in
+// the background, then the session closes, failing any request still waiting.
+$('opt_disconnect').onclick=()=>{
+  toggleMenu(false);
+  const S=window.toriiSigner; window.toriiSigner=null;
+  if(window.toriiNip46) toriiNip46.forget();
+  showSigner();
+  if(S) (S.logout?S.logout():Promise.resolve()).catch(()=>{}).finally(()=>S.close());
+};
 // ---- import / export ----
 $('exp_btn').onclick=()=>{
   const scope=document.querySelector('input[name=expscope]:checked').value;
@@ -718,7 +744,7 @@ $('relaysave').onclick=async()=>{
   try{
     const signed=await signer().signEvent({kind:10002,created_at:Math.floor(Date.now()/1000),tags,content:''});
     const r=await fetch('/api/relays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
-    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''}`; note.style.color='var(--jade)'; }
+    if(r.ok){ const j=await r.json(); note.textContent=pubNote(j); note.style.color='var(--jade)'; }
     else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
   }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
 };
@@ -737,7 +763,7 @@ $('dmrelaysave').onclick=async()=>{
   try{
     const signed=await signer().signEvent({kind:10050,created_at:Math.floor(Date.now()/1000),tags,content:''});
     const r=await fetch('/api/dmrelays',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)});
-    if(r.ok){ const j=await r.json(); note.textContent=`✓ published to ${j.published} relay${j.published===1?'':'s'}${j.failed?` · ${j.failed} failed`:''} · applied now`; note.style.color='var(--jade)'; }
+    if(r.ok){ const j=await r.json(); note.textContent=pubNote(j)+' · applied now'; note.style.color='var(--jade)'; }
     else { note.textContent='Error: '+((await r.text())||r.status); note.style.color='var(--shu-ink)'; }
   }catch(e){ note.textContent='Signing cancelled or failed.'; note.style.color='var(--shu-ink)'; }
 };
@@ -806,6 +832,7 @@ async function deleteEvent(id){
   // the card goes now and the relays' answer follows.
   const st=EVLIST.outbox; st.items=st.items.filter(m=>m.id!==id); evRender('outbox');
   let j; try{ const r=await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ evNote('outbox','delete failed: '+await errText(r)); evFetch('outbox',false); return; } j=await r.json(); }catch(e){ evNote('outbox','delete failed'); evFetch('outbox',false); return; }
+  if(!j.deleted){ evNote('outbox','torii held no copy to delete · told '+j.published+' of '+(j.published+j.failed)+' relays'); evFetch('outbox',false); return; }
   evNote('outbox','deleted · told '+j.published+' of '+(j.published+j.failed)+' relays');
 }
 async function dismissInbox(id){
