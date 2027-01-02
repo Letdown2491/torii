@@ -47,9 +47,10 @@ COPY --from=dirs --chown=${UID}:${GID} /skel/etc/torii /etc/torii
 USER ${UID}:${GID}
 VOLUME /data
 EXPOSE 3334
-# A long start period: upgrading the store's layout (0.42's schema 2) runs
-# before torii listens, and takes a while on a large store. A passing check
-# ends the start period early, so a normal start is marked healthy at its first check.
+# A long start period, for a first start that takes a while: moving 0.38's
+# events over, or rewriting the store in a new layout (0.44's schema 3).
+# /healthz answers "upgrading" during both, so the check passes once torii
+# listens, and a passing check ends the start period early.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
     CMD ["torii", "-config", "/etc/torii/config.toml", "-health"]
 ENTRYPOINT ["torii", "-config", "/etc/torii/config.toml"]

@@ -196,9 +196,9 @@ impl<L: Fn(&EventId) -> Option<Event>> Facts for Body<'_, L> {
 /// The p-tags and e-tags the rule may ask about are in the body only. A
 /// p-tag the entry was found under would do for most events, but not for
 /// one whose p-tag doesn't parse as a key, so the body decides.
-impl Facts for Entry {
+impl Facts for Entry<'_> {
     fn id(&self) -> EventId {
-        self.id
+        Entry::id(self)
     }
     fn created_at(&self) -> Timestamp {
         self.created_at

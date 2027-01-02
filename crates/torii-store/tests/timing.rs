@@ -48,6 +48,84 @@ fn timings() {
         store.save_many(&evs).unwrap();
     }
     println!("load: 100000 notes in {:.1?}", t.elapsed());
+    // Each author's other kinds, so an author-only filter has several to
+    // merge: a profile, a follow list, reactions, reposts and articles.
+    for (a, k) in keys.iter().enumerate() {
+        let at = |i: u64| Timestamp::from(BASE + i * 997 + a as u64);
+        let mut evs = vec![
+            EventBuilder::new(Kind::Metadata, "{}")
+                .custom_created_at(at(1))
+                .finalize(k)
+                .unwrap(),
+            EventBuilder::new(Kind::ContactList, "")
+                .tag(Tag::public_key(keys[(a + 3) % keys.len()].public_key()))
+                .custom_created_at(at(2))
+                .finalize(k)
+                .unwrap(),
+        ];
+        for i in 0..20u64 {
+            evs.push(
+                EventBuilder::new(Kind::Reaction, "+")
+                    .custom_created_at(at(3 + i))
+                    .finalize(k)
+                    .unwrap(),
+            );
+        }
+        for i in 0..10u64 {
+            evs.push(
+                EventBuilder::new(Kind::Repost, "")
+                    .custom_created_at(at(30 + i))
+                    .finalize(k)
+                    .unwrap(),
+            );
+        }
+        for i in 0..5u64 {
+            evs.push(
+                EventBuilder::new(Kind::LongFormTextNote, "article")
+                    .tag(Tag::identifier(format!("a{i}")))
+                    .custom_created_at(at(50 + i))
+                    .finalize(k)
+                    .unwrap(),
+            );
+        }
+        store.save_many(&evs).unwrap();
+    }
+
+    // Filters naming authors and no kinds, as a profile page asks.
+    for (n, limit) in [(1usize, 50usize), (1, 500), (100, 500), (500, 500)] {
+        let f = Filter::new().authors(keys[..n].iter().map(|k| k.public_key()));
+        let took = best_of(20, || {
+            let (got, _) = store
+                .query_json(&f, &[], limit, usize::MAX, |_, _| true)
+                .unwrap();
+            assert_eq!(got.len(), limit.min(n * 237));
+        });
+        println!("authors only, {n} author(s), limit {limit}: {took:.1?}");
+    }
+
+    let recent = Filter::new().kind(Kind::TextNote);
+    let took = best_of(20, || {
+        let (got, _) = store
+            .query_json(&recent, &[], 500, usize::MAX, |_, _| true)
+            .unwrap();
+        assert_eq!(got.len(), 500);
+    });
+    println!("latest 500 notes: {took:.1?}");
+    let some: Vec<EventId> = store
+        .query(&recent, 2000, |_, _| true)
+        .unwrap()
+        .iter()
+        .step_by(100)
+        .map(|e| e.id)
+        .collect();
+    let by_id = Filter::new().ids(some);
+    let took = best_of(20, || {
+        let (got, _) = store
+            .query_json(&by_id, &[], 20, usize::MAX, |_, _| true)
+            .unwrap();
+        assert_eq!(got.len(), 20);
+    });
+    println!("20 events by id: {took:.1?}");
 
     let f = Filter::new().kind(Kind::TextNote);
     let body = best_of(5, || {

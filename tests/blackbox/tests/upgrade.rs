@@ -119,3 +119,50 @@ async fn a_fresh_install_has_nothing_to_move() {
     let r = o.post("/api/control?action=delete-old-store", &json!({})).await;
     assert_eq!(r.status, 409, "deleting a store that never moved: {}", r.text);
 }
+
+/// The store 0.43.1 wrote (schema 2), which the store's own tests upgrade
+/// too: see crates/torii-store/tests/fixtures/schema2.
+fn store_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/../../crates/torii-store/tests/fixtures/schema2/{name}", env!("CARGO_MANIFEST_DIR")))
+        .expect("fixture")
+}
+
+/// Upgrading from 0.42 or 0.43: the first start rewrites the store in
+/// schema 3, and everything is served as before, in the same order.
+#[tokio::test]
+async fn a_0_43_store_is_rewritten_and_serves_the_same_events() {
+    let key = |n: u8| Keys::parse(&format!("{n}{n}").repeat(32)).unwrap();
+    let (a, b) = (key(1), key(2));
+    let mut cfg = ToriiConfig::members(&[&a, &b]).owner(&a).data_file("store/data.mdb", &store_fixture("data.mdb"));
+    cfg.retention_default_days = Some(36500);
+    cfg.retention_tiers = Some(vec![(36500, vec![1])]);
+    let mut t = Torii::start(cfg).await;
+    let log = t.wait_log("store: upgraded to schema 3", 1).await;
+    assert!(log.contains("store: upgrading from schema 2 to 3"), "{log}");
+
+    let stored: Vec<Value> =
+        String::from_utf8(store_fixture("events.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // A follows B and C: every note, newest first, ties by id, as before.
+    let notes: Vec<&Value> = stored.iter().filter(|e| e["kind"] == 1).collect();
+    let mut ca = t.authed(&a).await;
+    let got = ca.query(json!({"kinds": [1]})).await;
+    assert_eq!(got.len(), notes.len());
+    for (g, w) in got.iter().zip(&notes) {
+        assert!(same(g, w), "the order or an event changed:\n got {g}\nwant {w}");
+    }
+    assert_eq!(ca.count(json!({"kinds": [1]})).await.unwrap(), CountResult::Count(notes.len() as u64));
+    // B's article and the DM A sent B.
+    let mut cb = t.authed(&b).await;
+    assert_eq!(cb.query(json!({"kinds": [30023], "authors": [pk(&b)]})).await.len(), 1);
+    assert_eq!(cb.query(json!({"kinds": [4], "#p": [pk(&b)]})).await.len(), 1);
+    // Everything an author posted, without naming kinds.
+    let by_a = stored.iter().filter(|e| e["pubkey"] == pk(&a).as_str()).count();
+    assert_eq!(ca.query(json!({"authors": [pk(&a)]})).await.len(), by_a);
+
+    // Once is enough.
+    t.restart().await;
+    let log = t.log_tail(200);
+    assert_eq!(log.matches("store: upgrading from").count(), 1, "{log}");
+    let mut ca = t.authed(&a).await;
+    assert_eq!(ca.query(json!({"kinds": [1]})).await.len(), notes.len());
+}

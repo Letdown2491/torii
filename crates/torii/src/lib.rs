@@ -541,26 +541,27 @@ fn cors() -> [(header::HeaderName, &'static str); 3] {
     ]
 }
 
-/// Move 0.38's events into `store` before torii serves. Meanwhile the
-/// relay address answers `/healthz` with 200 and `{"status": "upgrading"}`
-/// (so a container health check doesn't restart torii partway) and 503 to
-/// everything else.
-async fn upgrade_from_0_38(
-    store: torii_store::Store,
+/// Run `work` on a blocking thread before torii serves: an upgrade.
+/// Meanwhile the relay address answers `/healthz` with 200 and
+/// `{"status": "upgrading"}` (so a container health check doesn't restart
+/// torii partway) and 503, saying `busy`, to everything else.
+async fn while_upgrading<T: Send + 'static>(
     cfg: &Config,
     gate: Arc<serve::Gate>,
-) -> anyhow::Result<torii_store::Store> {
+    busy: &'static str,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     let waiting = Router::new()
         .route(
             "/healthz",
             get(|| async { Json(serde_json::json!({"status": "upgrading"})) }),
         )
-        .fallback(|| async {
+        .fallback(move || async move {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::RETRY_AFTER, "30")],
-                "torii is moving its events over from 0.38 and will be back shortly.\n",
+                busy,
             )
         });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -570,9 +571,23 @@ async fn upgrade_from_0_38(
         })
         .await
     });
+    let done = tokio::task::spawn_blocking(work).await;
+    let _ = stop.send(());
+    server.await??;
+    done?
+}
+
+/// Move 0.38's events into `store` before torii serves (see
+/// [`while_upgrading`]).
+async fn upgrade_from_0_38(
+    store: torii_store::Store,
+    cfg: &Config,
+    gate: Arc<serve::Gate>,
+) -> anyhow::Result<torii_store::Store> {
     let data_dir = cfg.data_dir.clone();
     let (path, map) = (cfg.data_dir.join("store"), cfg.map_bytes());
-    let store = tokio::task::spawn_blocking(move || {
+    let busy = "torii is moving its events over from 0.38 and will be back shortly.\n";
+    while_upgrading(cfg, gate, busy, move || {
         if let Err(e) = upgrade::run(&store, &data_dir) {
             tracing::warn!("upgrade: {e}");
         }
@@ -584,12 +599,23 @@ async fn upgrade_from_0_38(
         unsafe {
             libc::malloc_trim(0);
         }
-        torii_store::Store::open(&path, map)
+        Ok(torii_store::Store::open(&path, map)?)
     })
-    .await??;
-    let _ = stop.send(());
-    server.await??;
-    Ok(store)
+    .await
+}
+
+/// Open the store, first rewriting it in this release's layout if an
+/// older release wrote it (see [`while_upgrading`]).
+async fn open_store(cfg: &Config, gate: Arc<serve::Gate>) -> anyhow::Result<torii_store::Store> {
+    let (path, map) = (cfg.data_dir.join("store"), cfg.map_bytes());
+    if !torii_store::needs_upgrade(&path)? {
+        return Ok(torii_store::Store::open(&path, map)?);
+    }
+    let busy = "torii is upgrading its store and will be back shortly.\n";
+    while_upgrading(cfg, gate, busy, move || {
+        Ok(torii_store::Store::open(&path, map)?)
+    })
+    .await
 }
 
 /// The dashboard's routes on the relay port answer only while it has no
@@ -815,7 +841,7 @@ async fn run() -> anyhow::Result<()> {
         serve::connection_budget(),
         cfg.proxies.clone(),
     );
-    let mut store = torii_store::Store::open(&cfg.data_dir.join("store"), cfg.map_bytes())?;
+    let mut store = open_store(&cfg, gate.clone()).await?;
     if upgrade::pending(&cfg.data_dir) {
         store = upgrade_from_0_38(store, &cfg, gate.clone()).await?;
     }
