@@ -1,10 +1,15 @@
 name: CI
 
+# A change that touches only Markdown or the licence can't break a build, so
+# it skips CI. Release commits always change Cargo.toml, so the release
+# workflow still finds a green run on the commit it tags.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "LICENSE"]
   pull_request:
     branches: [main]
+    paths-ignore: ["**.md", "LICENSE"]
 
 permissions:
   contents: read
