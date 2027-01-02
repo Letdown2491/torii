@@ -4,7 +4,7 @@ torii is a private nostr relay for you and people you trust. Point your client a
 
 ## What it does
 
-- **Your feed in one place.** torii reads everyone you follow from the relays they publish to (their NIP-65 write relays) and keeps a local copy, so your client gets one complete, deduplicated feed from a single connection.
+- **Your feed in one place.** torii reads everyone you follow from the relays they publish to (their NIP-65 write relays) and keeps a local copy, so your client gets one complete, deduplicated feed from a single connection. When someone you follow can't be read (they publish no relay list, or their relays are down or turn torii away), the dashboard says who and why.
 - **Your notes go where they belong.** When you publish, torii passes your signed event on to your own write relays, and sends replies and mentions to the read relays of the people they tag. A relay that was down gets it on a later try.
 - **Notifications from your circle.** torii collects the replies, comments, mentions, reposts, reactions and zaps (Lightning, nutzaps and Scruple eCash) addressed to you from your read relays, and shows what each zap brought. It holds back the ones from accounts outside your web of trust (the people you follow and the people they follow), except direct replies to your own notes, and you can review what it held back.
 - **Private messages.** torii collects your NIP-17 DMs from your DM relays and delivers the ones you send to your recipients' DM relays. It can't read them, and it serves each one only to the person it's addressed to.
@@ -122,17 +122,17 @@ Open torii's address in a browser to get the dashboard; nostr clients get the re
 
 Every member gets:
 
-- **Overview:** your own numbers, and how to connect a nostr client to torii, with its address to copy. Hover over a number to see what it counts. Right after setup it also shows what torii is doing while it fills in: finding the members' follows, looking up their relays and fetching recent history.
+- **Overview:** your own numbers, how many people you follow may be missing notes (when any are), and how to connect a nostr client to torii, with its address to copy. Hover over a number to see what it counts. Right after setup it also shows what torii is doing while it fills in: finding the members' follows, looking up their relays and fetching recent history.
 - **Notifications:** what torii collected for you, searchable and paged. Remove what you don't want, or switch the web-of-trust filter off to see everything.
 - **Archive:** your own events, with whether each reached your relays, and for each relay that didn't take one, why. torii retries a relay that was down or busy after a minute, ten minutes, an hour and six hours, but not one that refused the event for good, and "retry failed" sends it again at once. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
-- **Relays:** your relay lists, the outbox and inbox relays (NIP-65) and your DM relays (NIP-17). Saving signs the new list with your signer and publishes it.
+- **Relays:** your relay lists, the outbox and inbox relays (NIP-65) and your DM relays (NIP-17). Saving signs the new list with your signer and publishes it. Below them, **Feed coverage** counts how many of the people you follow torii can read, partly read or not read at all, and names the unreachable ones (the first 200) with the reason: no relay list, no usable relays, or relays that are offline, refuse torii or send nothing. It is worked out from what torii already knows, without asking any relay.
 - **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
 - **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in. You can also bring everything from Haven here, from its backup file or from the running relay (see "Coming from Haven" below).
 
 The owner also gets:
 
 - **Overview switches:** whether torii routes over Tor, filters inboxes by web of trust, or has paused fetching, flipped right there, and the public mode switch.
-- **Sources:** every relay torii reads from and how much each delivers, what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now.
+- **Sources:** every relay torii reads from and how much each delivers, what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now. The owner's Feed coverage sits here rather than on Relays. It covers the owner's own follows, like everyone else's, since members' follows are their own.
 - **Settings** (in the account menu): members, which kinds torii gathers, retention, network access, and the switches for the web-of-trust filter, thread completion and the rest. Every change applies straight away.
 
 The owner is the key set as `owner` under `[dashboard]` in the config, or the first member listed if that's empty.

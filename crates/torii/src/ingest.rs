@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 use crate::AppState;
 use crate::config::Config;
 use crate::util::Locked as _;
-use crate::{kinds, net, pool, scope};
+use crate::{coverage, kinds, net, pool, scope};
 
 /// The SOCKS username that keeps a member's subscriptions on a Tor circuit
 /// of their own. It only goes to the local proxy.
@@ -44,9 +44,8 @@ fn isolation(member: &PublicKey) -> String {
 /// live window for them must reach further.
 const DM_LOOKBACK: Duration = Duration::from_secs(72 * 3600);
 
-const MAX_FOLLOWS_PER_MEMBER: usize = 100_000;
+pub const MAX_FOLLOWS_PER_MEMBER: usize = 100_000;
 const MAX_CONCURRENT_DIALS: usize = 24;
-const RELAYS_PER_AUTHOR: usize = 2;
 const MAX_READ_RELAYS: usize = 10;
 const MAX_DM_RELAYS: usize = 8;
 /// Authors per relay-list prefetch query.
@@ -498,6 +497,8 @@ impl Ingest {
                     this.state.profiler.on_eose(&url, started.elapsed());
                 }
                 pool::Got::Eose => {}
+                pool::Got::Closed if profiled => this.state.profiler.on_closed(&url),
+                pool::Got::Closed => {}
             },
         ));
     }
@@ -519,22 +520,7 @@ impl Ingest {
     fn feed_routing(&self, authors: &BTreeSet<PublicKey>, disc: &[String]) -> Routing {
         let avoid = self.conf().ingest.avoid_dead_relays;
         let rep = &self.state.reputation;
-        let pick = |urls: Vec<String>| -> Vec<String> {
-            let live: Vec<String> = if avoid {
-                urls.iter()
-                    .filter(|u| !rep.is_empty(u))
-                    .take(RELAYS_PER_AUTHOR)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if live.is_empty() {
-                urls.into_iter().take(RELAYS_PER_AUTHOR).collect()
-            } else {
-                live
-            }
-        };
+        let pick = |urls: Vec<String>| coverage::feed_relays(urls, avoid, |u| rep.is_empty(u));
         let mut routing: Routing = HashMap::new();
         let mut uncovered = 0;
         for a in authors {

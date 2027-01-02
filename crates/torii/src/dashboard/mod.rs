@@ -35,6 +35,12 @@ use auth::{Role, Sessions, session_token};
 
 const INDEX_HTML: &str = include_str!("index.html");
 const KIND_COUNT_TTL: Duration = Duration::from_secs(120);
+/// A member's feed coverage walks their whole follow list, so the stats
+/// poll reuses it this long.
+const COVERAGE_TTL: Duration = Duration::from_secs(60);
+/// Asked for directly, a coverage report is made afresh, but no more often
+/// than this.
+pub(super) const COVERAGE_FRESH: Duration = Duration::from_secs(5);
 
 pub struct Dash {
     app: Arc<AppState>,
@@ -53,6 +59,8 @@ pub struct Dash {
     private_fetches: Mutex<HashMap<PublicKey, tokio::task::JoinHandle<()>>>,
     /// The avatar client through the Tor proxy, and which proxy it uses.
     tor_avatars: Mutex<Option<(String, reqwest::Client)>>,
+    /// Each member's last coverage report, and when it was made.
+    coverage: Mutex<HashMap<PublicKey, (Instant, Arc<crate::coverage::Report>)>>,
 }
 
 impl Dash {
@@ -88,6 +96,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         private_fetches: Mutex::default(),
         tor_avatars: Mutex::default(),
         imports: Mutex::default(),
+        coverage: Mutex::default(),
     });
     Router::new()
         .route("/assets/signer.js", get(signer_js))
@@ -120,6 +129,7 @@ pub fn router(app: Arc<AppState>) -> Router {
             get(member::dm_relays).post(member::dm_relays),
         )
         .route("/api/follows", get(member::follows).post(member::follows))
+        .route("/api/coverage", get(member::coverage))
         .route("/api/delete", post(member::delete))
         .route("/api/lists", get(member::lists))
         .route(
@@ -722,6 +732,10 @@ struct StatsResponse {
     inbox_total: usize,
     #[serde(rename = "wotSize", skip_serializing_if = "is_zero")]
     wot_size: usize,
+    /// How many of the caller's own follows torii can't read: theirs, for
+    /// the owner too, never the relay's.
+    #[serde(skip_serializing_if = "is_zero")]
+    unreachable: usize,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -758,6 +772,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
         ..Default::default()
     };
     out.clients = d.app.clients.of(&pk);
+    out.unreachable = d.coverage(pk, COVERAGE_TTL).unreachable;
     out.warmup = d.app.warmup.view(d.app.ingest_stats.ingested());
     let view = d.app.view.clone();
     if Role::of(&cfg, &pk) < Role::Owner {
@@ -846,6 +861,23 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
 }
 
 impl Dash {
+    /// `pk`'s feed coverage, made at most `max_age` ago. Only ever for the
+    /// signed-in member's own follows.
+    fn coverage(&self, pk: PublicKey, max_age: Duration) -> Arc<crate::coverage::Report> {
+        if let Some((at, r)) = self.coverage.locked().get(&pk)
+            && at.elapsed() < max_age
+        {
+            return r.clone();
+        }
+        let r = Arc::new(tokio::task::block_in_place(|| {
+            crate::coverage::report(&self.app, pk)
+        }));
+        let mut c = self.coverage.locked();
+        c.retain(|_, (at, _)| at.elapsed() < COVERAGE_TTL);
+        c.insert(pk, (Instant::now(), r.clone()));
+        r
+    }
+
     /// Stored events per ingested kind, plus gift wraps (shown as DMs).
     /// Counted without the cache's lock held, so a slow count doesn't hold
     /// up every other stats request; two at once may both count.

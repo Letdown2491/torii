@@ -187,6 +187,19 @@ async fn conn_as(url: &str, isolation: Option<&str>) -> Result<Conn, String> {
     }
 }
 
+/// Whether torii's last dial to `url`'s host failed, within the longest
+/// penalty: a relay it can't reach now. Sends nothing.
+pub fn failing(url: &str) -> bool {
+    let Some(host) = host_key(url) else {
+        return false;
+    };
+    let grace = Duration::from_secs_f64(PENALTY_MAX);
+    POOL.penalty
+        .locked()
+        .get(&host)
+        .is_some_and(|(n, until)| *n > 0 && *until + grace > Instant::now())
+}
+
 /// Past this many slots (or penalties), unused ones are swept before
 /// another is added, so hint URLs with made-up paths can't grow the pool
 /// without end.
@@ -698,6 +711,9 @@ pub enum Got {
     Event(Event),
     /// The relay has sent everything it had stored (on each connection).
     Eose,
+    /// The relay ended the subscription with CLOSED: it refuses it, for
+    /// want of auth, payment or anything else. It is asked again later.
+    Closed,
 }
 
 /// Bounds how many subscriptions connect at once. A subscription holds a
@@ -738,7 +754,11 @@ pub async fn subscribe(
                 }
                 match next {
                     Err(_) => continue,
-                    Ok(None) | Ok(Some(Msg::Closed)) | Ok(Some(Msg::NegErr(_))) => break,
+                    Ok(None) | Ok(Some(Msg::NegErr(_))) => break,
+                    Ok(Some(Msg::Closed)) => {
+                        on(Got::Closed);
+                        break;
+                    }
                     Ok(Some(Msg::Neg(_))) => {}
                     Ok(Some(Msg::Eose)) => {
                         slot = None;

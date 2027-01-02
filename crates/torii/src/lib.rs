@@ -8,6 +8,7 @@
 
 mod config;
 mod conn;
+mod coverage;
 mod dashboard;
 mod hydrate;
 mod ingest;

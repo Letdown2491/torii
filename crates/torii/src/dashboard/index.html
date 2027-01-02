@@ -52,6 +52,7 @@
     </div>
     <div class="impstrip" hidden><div class="impbar"><div class="impfill"></div></div><div class="imptext"></div></div>
     <section class="rail" id="orail"></section>
+    <p class="covnote" id="covnote" hidden><button class="qlink qwarn" type="button" id="covlink"></button></p>
     <section class="qtoggles" id="qtoggles" aria-label="Quick toggles"></section>
     <div class="block pubcard" id="pubcard" hidden><h3>Public relay <span class="sub">your NIP-65 outbox and inbox</span></h3><div id="pubbody"></div><p class="savenote" id="pubnote" role="status"></p></div>
     <div class="block ing ov">
@@ -87,7 +88,14 @@
     <tbody id="rows"></tbody>
   </table></div>
 
-  <h3 class="paneh">Stored by kind <span class="sub" id="kindtotal"></span></h3>
+  <div id="coverage">
+  <h3 class="paneh" id="covhead">Feed coverage <span class="sub">your follows torii can read</span></h3>
+  <div class="covcounts" id="covcounts"></div>
+  <div class="covlist" id="covlist"></div>
+  <p class="cap" id="covcap"></p>
+  </div>
+
+  <h3 class="paneh" id="kindhead">Stored by kind <span class="sub" id="kindtotal"></span></h3>
   <div class="kbar" id="kbar"></div>
   <div class="kchips" id="kchips"></div>
   </section>

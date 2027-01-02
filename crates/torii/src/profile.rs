@@ -33,6 +33,8 @@ pub struct RelayStat {
     pub last_event_at: Option<Instant>,
     pub eose_ms: u64,
     eosed: bool,
+    /// The relay answered a feed REQ with CLOSED this generation.
+    pub refused: bool,
     generation: u64,
     /// A negentropy reconcile has been tried.
     pub neg_checked: bool,
@@ -93,7 +95,15 @@ impl Profiler {
         s.authors = authors;
         s.subbed_at = Instant::now();
         s.eosed = false;
+        s.refused = false;
         s.generation = generation;
+    }
+
+    /// The relay ended a feed subscription with CLOSED.
+    pub fn on_closed(&self, url: &str) {
+        if let Some(s) = self.inner.locked().relays.get_mut(url) {
+            s.refused = true;
+        }
     }
 
     pub fn on_event(&self, url: &str) {
@@ -197,6 +207,7 @@ fn fresh(url: &str) -> RelayStat {
         last_event_at: None,
         eose_ms: 0,
         eosed: false,
+        refused: false,
         generation: 0,
         neg_checked: false,
         neg_supported: false,

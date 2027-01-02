@@ -110,6 +110,10 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
         let resp = torii_blackbox::http::nip86(&t, Some(&owner), method, params).await;
         assert!(!torii_blackbox::http::is_error(&resp), "{method}: {resp}");
     }
+    // Each follows someone with no relay list, for the coverage views.
+    let ghost = Keys::generate();
+    c.publish_ok(&follow_list(&owner, &[&ghost])).await;
+    m.publish_ok(&follow_list(&member, &[&ghost])).await;
 
     let r = browse(&t, "owner", &owner).await;
     assert_eq!(r["role"], "owner", "{r}");
@@ -138,6 +142,7 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert_eq!(acts["bansHidden"], true, "the Banned list stayed after unbanning: {acts}");
     let left = torii_blackbox::http::nip86(&t, Some(&owner), "listbannedpubkeys", json!([])).await;
     assert_eq!(left["result"], json!([]), "Unban didn't lift the ban: {left}");
+    assert_coverage(acts);
 
     let r = browse(&t, "member", &member).await;
     assert_eq!(r["role"], "member", "{r}");
@@ -147,4 +152,12 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert!(r["actions"]["relays"].as_str().unwrap().contains("published"), "the member's relay list wasn't published: {r}");
     assert!(r["actions"].get("settings").is_none(), "a member saved the relay's settings: {r}");
     assert!(r["actions"].get("paused").is_none(), "a member saw the relay controls: {r}");
+    assert_coverage(&r["actions"]);
+}
+
+/// The Overview's note about follows torii can't read led to the list.
+fn assert_coverage(acts: &Value) {
+    assert_eq!(acts["coverageNote"], "1 person you follow may be missing notes", "{acts}");
+    assert_eq!(acts["coverageShown"], true, "the note's link didn't show the list: {acts}");
+    assert_eq!(acts["coverageRows"], 1, "{acts}");
 }

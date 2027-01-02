@@ -240,6 +240,16 @@ pub async fn follows(
     }
 }
 
+/// Which of the member's follows torii can read (see coverage.rs). Their
+/// own follows only, whoever asks.
+pub async fn coverage(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    json_ok(&*d.coverage(m.pubkey(), super::COVERAGE_FRESH))
+}
+
 /// A member's signed NIP-09 deletion: their own events it names are removed,
 /// the tombstone is kept, and it goes to their write relays.
 pub async fn delete(

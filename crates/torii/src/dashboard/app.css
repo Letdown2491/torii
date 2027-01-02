@@ -410,3 +410,15 @@ button.gchip:hover{border-color:var(--shu);color:var(--ink)}
   .rm,.rrm,.evx,.idel{min-width:36px;min-height:36px}
   .tgl{transform:scale(1.15)}
 }
+/* Feed coverage (#2): counts, then the follows torii can't read. */
+.covnote{margin:-1.2rem 0 2rem;font-size:12px}
+.covnote .qlink{font-size:12px}
+.covcounts{display:grid;grid-template-columns:repeat(3,minmax(0,8rem));gap:1.3rem;margin:0 0 1.2rem}
+.covcounts:empty{display:none}
+.covlist{max-height:26rem;overflow-y:auto}
+#covhead{margin-bottom:1rem}
+#pane-sources #covhead{margin-top:2rem}
+.covrow .mname{flex:1 1 auto;max-width:none;min-width:0}
+.covrow .covwhy{flex:none;color:var(--shu-ink);font-size:11px}
+.covrow .covseen{flex:none;color:var(--faint);font-size:10.5px;font-variant-numeric:tabular-nums}
+.covnpub{font-family:var(--mono);font-size:11px}
