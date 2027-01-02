@@ -2,15 +2,16 @@
 
 ## v0.44.0 (unreleased)
 
-A feature release: the store takes about 30% less disk, and takes writes faster.
+A feature release: NIP-50 search over notes, comments, articles and profiles, on a new store layout.
 
 **What to do.**
 
-- **Back up before upgrading.** The first time 0.44 opens the store, it rewrites it in a new format (schema 3), which takes a while on a large store: about 12 seconds for 300,000 events on a laptop. Meanwhile `/healthz` answers `{"status": "upgrading"}` and clients are asked to come back shortly. The new store is written beside the old one, so the disk needs about as much free space as the store takes now. If it hasn't, or the store's map has no room, torii stops, changes nothing and says what to do. 0.43 can't open the new format, so keep a copy of the data folder if you may want to go back.
+- **Back up before upgrading.** The first time 0.44 opens the store, it rewrites it in a new format (schema 3), which takes a while on a large store: about 14 seconds for 300,000 events on a laptop. Meanwhile `/healthz` answers `{"status": "upgrading"}` and clients are asked to come back shortly. The new store is written beside the old one, and with the search index it can be bigger than the old one, so the disk needs about one and a half times as much free space as the store takes now. If it hasn't, or the store's map has no room, torii stops, changes nothing and says what to do. 0.43 can't open the new format, so keep a copy of the data folder if you may want to go back.
 
 Changes:
 
 - **A smaller store (#141).** Each event now gets a serial number when it is stored, and its body and every index entry are keyed by that number instead of the 32-byte event id. New bodies go at the end of their table, so its pages fill up, and the index by author alone is gone: the author and kind index answers those filters now. On the benchmark's 301,017 events the store takes 354 MB, down from 500 MB, loads and takes writes about a quarter faster, and answers queries as fast as before with the same memory. COUNT and negentropy are still answered from the indexes without reading event bodies.
+- **Search (NIP-50, #4).** Clients can now search notes, comments, long-form articles and profiles (by name, display name, NIP-05 and about) with a `search` filter, and NIP-11 lists NIP-50. A search covers exactly what the same filter without it would: each member's own view, and in public mode only the public view, so it never reaches another member's feed or inbox, and DMs and other kinds aren't indexed at all. Every word must match, in any case, and the last may be the start of a word, so search-as-you-type works. Results come newest first, with no ranking, and combine with the filter's kinds, authors, time range and limit; COUNT works too. Links, `nostr:` references, long hex strings and a few very common English words (the, and, is, and so on) are left out, Chinese, Japanese and Korean are matched in character pairs, and NIP-50's `key:value` extensions are ignored. The index lives in the store, so it needs no other service and is in every backup. It costs disk and write speed: on the benchmark's 301,017 events, whose notes average 39 words, the index takes 357 MB, so the store takes 714 MB instead of 355 MB (0.43 took 500 MB), and the relay takes about 9,100 writes a second instead of 14,400 and loads about 7,000 events a second instead of 11,300. Queries without a search are as fast as before. Shorter notes cost less. A 0.44 development build's store gets its index built on the first start, in about 12 seconds for 300,000 events.
 
 ## v0.43.1 (2027-01-02)
 

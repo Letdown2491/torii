@@ -105,9 +105,10 @@ Import / Export takes a Haven backup (`haven_backup.zip`) or pulls from a runnin
 
 ## Supported NIPs
 
-NIP-11 advertises 1, 9, 11, 40, 42, 45, 62, 67, 70, 77 and 86.
+NIP-11 advertises 1, 9, 11, 40, 42, 45, 50, 62, 67, 70, 77 and 86.
 
-- **Served:** NIP-01, 09 (author-only deletions), 11, 40 (expiration), 42 (sign-in), 45 (counts), 62 (requests to vanish), 67, 70 (protected events) and 77 (negentropy).
+- **Served:** NIP-01, 09 (author-only deletions), 11, 40 (expiration), 42 (sign-in), 45 (counts), 50 (search), 62 (requests to vanish), 67, 70 (protected events) and 77 (negentropy).
+- **Search** finds notes, comments, articles and profiles you can see by their words, newest first. Every word must match, and the last may be the start of one.
 - **Private by kind:** DMs (NIP-17, NIP-59 gift wraps, NIP-04) go only to their parties. App data and drafts (NIP-78, NIP-37) go only to their author.
 - **Used for routing:** NIP-02 follows, NIP-65 relay lists and NIP-17 DM relays.
 - **Dashboard and management:** NIP-07, NIP-46 and NIP-98.
