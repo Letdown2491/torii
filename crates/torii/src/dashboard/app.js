@@ -120,6 +120,7 @@ function showTop(name){
   if(name==='inbox') loadInbox();
   if(name==='outbox') loadOutbox();
   if(name==='trust') TABLOADERS.trust();
+  if(name===covPane()) loadCoverage();
 }
 document.querySelectorAll('.toptab').forEach(t=>t.onclick=()=>showTop(t.dataset.top));
 document.addEventListener('click',e=>{ const g=e.target.closest('[data-goto]'); if(g) showTop(g.dataset.goto); });
@@ -169,6 +170,9 @@ function renderOverview(d){
        ['negentropy',neg,false,'Relays that support NIP-77 sync, out of those checked so far. With them, torii can fetch exactly the events it is missing instead of downloading everything again.'],
        dbCell(d)];
   renderQuick(d);
+  const miss=d.unreachable||0;
+  $('covnote').hidden=!miss;
+  $('covlink').textContent=miss===1?'1 person you follow may be missing notes':fmt(miss)+' people you follow may be missing notes';
   $('orail').innerHTML=cells.map(([l,v,k,t])=>`<div class="stat${k?' key':''}"><div class="v">${v}</div><div class="l lbl"${t?` data-tip="${esc(t)}" tabindex="0"`:''}>${l}</div></div>`).join('');
   const rows=[];
   if(d.serviceUrl) rows.push(['public',d.serviceUrl]);
@@ -414,6 +418,42 @@ function renderKinds(d){
   $('kbar').innerHTML=ks.map((k,i)=>`<span style="width:${100*k.count/tot}%;background:${KCOL[i%KCOL.length]}" title="kind ${k.kind}${KNAME[k.kind]?' · '+KNAME[k.kind]:''}: ${fmt(k.count)}"></span>`).join('');
   $('kchips').innerHTML=ks.map((k,i)=>`<span class="kchip" title="${KNAME[k.kind]||'kind '+k.kind}"><i style="background:${KCOL[i%KCOL.length]}"></i>${KNAME[k.kind]||'kind '+k.kind} <b>${fmt(k.count)}</b></span>`).join('');
 }
+// ---- feed coverage (#2): which of your own follows torii can read ----
+// The owner's is on Sources; members don't get Sources, so theirs is at
+// the foot of their Relays tab. Either way it lists the viewer's follows.
+const COVWHY={
+  no_relay_list:['no relay list','torii has found no relay list for them, so it only looks on the discovery relays.'],
+  no_usable_relays:['no usable relays','Their relay list names no relay torii can connect to.'],
+  offline:['relays offline',"torii can't connect to their relays."],
+  refusing:['relays refuse torii','Their relays turn torii away, maybe for payment or sign-in.'],
+  silent:['relays send nothing','Their relays have sent torii nothing for a while.'],
+  dead:['relays down','Their relays are offline, refusing, or send nothing.'],
+};
+function covPane(){ return role==='owner'?'sources':'relays'; }
+function placeCoverage(){
+  const owner=role==='owner';
+  (owner?$('pane-sources'):document.querySelector('#pane-relays .narrow')).insertBefore($('coverage'),owner?$('kindhead'):null);
+  $('covhead').classList.toggle('gap',!owner);
+}
+$('covlink').onclick=()=>{ showTop(covPane()); $('coverage').scrollIntoView({block:'start'}); };
+async function loadCoverage(){
+  let c; try{ const r=await fetch('/api/coverage'); if(!r.ok) return; c=await r.json(); }catch(e){ return; }
+  const cell=(n,l,tip,key)=>`<div class="stat${key&&n?' key':''}"><div class="v">${fmt(n)}</div><div class="l lbl" data-tip="${esc(tip)}" tabindex="0">${l}</div></div>`;
+  const some=c.ingesting&&c.follows>0;
+  $('covcounts').innerHTML=some?cell(c.covered,'covered','At least one relay torii reads them from works.')
+    +cell(c.partly,'partly','Some of the relays torii reads them from are down or refuse it.')
+    +cell(c.unreachable,'unreachable','No relay of theirs works for torii, so their notes may be missing.',true):'';
+  $('covlist').innerHTML=some?(c.named||[]).map(u=>{
+    const [why,tip]=COVWHY[u.reason]||[u.reason,''];
+    const nm=u.name&&u.name.trim()?esc(u.name):`<span class="covnpub">${esc(midTrunc(u.npub,20))}</span>`;
+    return `<div class="mem covrow">${idAv(u.pubkey,u.name)}<span class="mname" title="${esc(u.npub)}">${nm}</span><span class="covwhy" title="${esc(tip)}">${esc(why)}</span>${u.lastNote?`<span class="covseen" title="the newest note torii has from them">${agoShort(u.lastNote)} ago</span>`:''}</div>`;
+  }).join(''):'';
+  const more=some&&c.unreachable>(c.named||[]).length?`Showing the first ${fmt(c.named.length)} of ${fmt(c.unreachable)}.`:'';
+  $('covcap').textContent=!c.ingesting?"torii doesn't fetch your follows."
+    :!c.follows?'No follow list found yet.'
+    :c.paused?'Fetching is paused. '+more
+    :!c.unreachable?'torii can read everyone you follow.':more;
+}
 // ---- nostr sign-in (NIP-07 / NIP-98) ----
 let myPub=null;
 function showLogin(setup){
@@ -442,6 +482,7 @@ function startDashboard(){ $('login').hidden=true; if(!pollTimer){ tick(); pollT
 function applyIdentity(r,pubkey){
   role=r; myPub=pubkey||null;
   $('ownerctl').hidden = r!=='owner';
+  placeCoverage();
   const id=$('ident');
   if((r==='owner'||r==='member') && pubkey){
     id.hidden=false;

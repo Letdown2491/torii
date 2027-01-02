@@ -43,6 +43,8 @@ struct State {
     refuse: Option<String>,
     /// The id of every EVENT a client sent, taken or refused.
     offered: Vec<String>,
+    /// Answer every REQ with CLOSED, like a relay that wants auth or payment.
+    refuse_reqs: bool,
     /// Keep only this many of the newest events, received events and REQs,
     /// so a long run (the soak test) doesn't grow the relay without end.
     cap: Option<usize>,
@@ -194,6 +196,11 @@ impl FakeRelay {
         self.state.lock().unwrap().no_eose = on;
     }
 
+    /// Refuse (or stop refusing) every REQ with `CLOSED auth-required:`.
+    pub fn refuse_reqs(&self, on: bool) {
+        self.state.lock().unwrap().refuse_reqs = on;
+    }
+
     pub fn reqs(&self) -> Vec<Value> {
         self.state.lock().unwrap().reqs.clone()
     }
@@ -246,12 +253,21 @@ where
                     Some("REQ") => {
                         let sub = v[1].as_str().unwrap_or("").to_string();
                         let filters: Vec<Value> = v.as_array().map(|a| a[2..].to_vec()).unwrap_or_default();
-                        let (st, no_eose) = {
+                        let (st, no_eose, refuse) = {
                             let mut st = state.lock().unwrap();
                             st.reqs.extend(filters.iter().cloned());
                             st.trim();
-                            (st.events.clone(), st.no_eose)
+                            (st.events.clone(), st.no_eose, st.refuse_reqs)
                         };
+                        if refuse {
+                            out.push(json!(["CLOSED", sub, "auth-required: members only"]));
+                            for m in out {
+                                if tx.send(Message::text(m.to_string())).await.is_err() {
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
                         for f in &filters {
                             let mut hits: Vec<&Value> = st.iter().filter(|e| matches(f, e)).collect();
                             hits.sort_by_key(|e| std::cmp::Reverse(e["created_at"].as_u64().unwrap_or(0)));

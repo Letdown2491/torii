@@ -95,6 +95,17 @@ process.exit(0);
 // What an account does with the page, each reporting what the page said.
 async function act(page, acts) {
   const note = (sel) => page.locator(sel).textContent();
+  // The Overview counts follows torii can't read, and links to the list.
+  await page.click('#toptabs [data-top="overview"]');
+  await page.locator('#covnote').waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+  if (await page.locator('#covnote').isVisible()) {
+    acts.coverageNote = await note('#covlink');
+    await page.click('#covlink');
+    await page.locator('#covlist .covrow').first().waitFor({ timeout: 10000 }).catch(() => {});
+    acts.coverageShown = await page.locator('#coverage').isVisible();
+    acts.coverageRows = await page.locator('#covlist .covrow').count();
+    if (shots) await page.screenshot({ path: `${shots}/${expectRole}-desktop-35-coverage.png`, fullPage: true });
+  }
   // A relay list, signed through the extension.
   await page.click('#toptabs [data-top="relays"]');
   await page.fill('#addrelay', 'wss://relay.example.com');
