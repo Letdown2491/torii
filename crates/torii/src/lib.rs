@@ -909,6 +909,7 @@ async fn run() -> anyhow::Result<()> {
     thread::start(state.clone());
     tokio::spawn(ingest::Ingest::new(state.clone()).run());
     tokio::spawn(retention::run(state.clone()));
+    tokio::spawn(state.outbox.clone().retry_loop());
     // Hand edits to the config apply without waiting for something to ask.
     {
         let s = state.clone();

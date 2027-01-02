@@ -5,7 +5,7 @@ torii is a private nostr relay for you and people you trust. Point your client a
 ## What it does
 
 - **Your feed in one place.** torii reads everyone you follow from the relays they publish to (their NIP-65 write relays) and keeps a local copy, so your client gets one complete, deduplicated feed from a single connection.
-- **Your notes go where they belong.** When you publish, torii passes your signed event on to your own write relays, and sends replies and mentions to the read relays of the people they tag.
+- **Your notes go where they belong.** When you publish, torii passes your signed event on to your own write relays, and sends replies and mentions to the read relays of the people they tag. A relay that was down gets it on a later try.
 - **Notifications from your circle.** torii collects the replies, comments, mentions, reposts, reactions and zaps (Lightning, nutzaps and Scruple eCash) addressed to you from your read relays, and shows what each zap brought. It holds back the ones from accounts outside your web of trust (the people you follow and the people they follow), except direct replies to your own notes, and you can review what it held back.
 - **Private messages.** torii collects your NIP-17 DMs from your DM relays and delivers the ones you send to your recipients' DM relays. It can't read them, and it serves each one only to the person it's addressed to.
 - **Your archive.** Your own events stay until you delete them, while everyone else's age out on a schedule you choose. You can pull in your history from your relays, and export everything as JSONL.
@@ -124,7 +124,7 @@ Every member gets:
 
 - **Overview:** your own numbers, and how to connect a nostr client to torii, with its address to copy. Hover over a number to see what it counts. Right after setup it also shows what torii is doing while it fills in: finding the members' follows, looking up their relays and fetching recent history.
 - **Notifications:** what torii collected for you, searchable and paged. Remove what you don't want, or switch the web-of-trust filter off to see everything.
-- **Archive:** your own events, with whether each reached your relays. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
+- **Archive:** your own events, with whether each reached your relays, and for each relay that didn't take one, why. torii retries a relay that was down or busy after a minute, ten minutes, an hour and six hours, but not one that refused the event for good, and "retry failed" sends it again at once. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
 - **Relays:** your relay lists, the outbox and inbox relays (NIP-65) and your DM relays (NIP-17). Saving signs the new list with your signer and publishes it.
 - **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
 - **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in. You can also bring everything from Haven here, from its backup file or from the running relay (see "Coming from Haven" below).

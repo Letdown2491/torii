@@ -287,6 +287,11 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .brow .bok.y{color:var(--shu)}
 .brow .bok.n{color:var(--faint)}
 .brow .burl{color:var(--dim);font-family:var(--mono,monospace);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brow .bwhy{margin-left:auto;flex:0 1 auto;max-width:55%;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bfoot{margin-top:.2rem}
+.bretry{background:none;border:1px solid var(--line);border-radius:6px;font:inherit;font-size:11px;color:var(--ink-2);padding:.15rem .55rem;cursor:pointer}
+.bretry:hover{color:var(--shu);border-color:var(--shu)}
+.bretry:disabled{opacity:.6;cursor:default}
 .inboxrow .iat{margin-left:auto}
 .inboxrow .evx{margin-left:.5rem;background:none;border:none;color:var(--faint);cursor:pointer;font-size:12px;line-height:1;padding:0 .15rem}
 .inboxrow .evx:hover{color:var(--shu)}

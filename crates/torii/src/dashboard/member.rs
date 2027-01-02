@@ -595,6 +595,49 @@ pub async fn dismiss(
     json_ok(json!({"ok": true}))
 }
 
+/// Send one of the member's own events again to the relays that didn't
+/// take it, now, and answer with its delivery as it then stands. Only the
+/// member's own delivery records are looked in, so another member's event
+/// is unknown here.
+pub async fn retry(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (_, m) = match d.member(&headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Ok(b) = serde_json::from_slice::<DismissBody>(&body[..body.len().min(4 << 10)]) else {
+        return text_error(StatusCode::BAD_REQUEST, "missing id");
+    };
+    let Ok(id) = EventId::from_hex(&b.id) else {
+        return text_error(StatusCode::BAD_REQUEST, "invalid event id");
+    };
+    use crate::outbox::RetryRefused as R;
+    match d.app.outbox.retry_now(m.pubkey(), id).await {
+        Ok(rec) => json_ok(json!({
+            "delivered": format!("{}/{}", rec.ok, rec.ok + rec.failed),
+            "delivery": rec.relays,
+        })),
+        Err(R::Unknown) => text_error(StatusCode::NOT_FOUND, "no delivery of yours to retry"),
+        Err(R::NothingFailed) => text_error(StatusCode::CONFLICT, "every relay already has it"),
+        Err(R::Busy) => text_error(StatusCode::CONFLICT, "already being retried"),
+        Err(R::RateLimited) => text_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "you're sending too much at once; try again in a minute",
+        ),
+        Err(R::TimedOut) => text_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "the relays didn't answer in time",
+        ),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct ExportQuery {

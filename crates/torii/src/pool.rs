@@ -513,12 +513,31 @@ pub async fn negentropy_need(
         .map_err(|_| "timed out".to_string())?
 }
 
+/// Why a relay didn't take an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It answered OK false, with this reason (NIP-01's `blocked:`,
+    /// `rate-limited:` and so on).
+    Refused(String),
+    /// It couldn't be reached, broke off, or didn't answer in time.
+    Unreachable(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Refused(r) | Refusal::Unreachable(r) => f.write_str(r),
+        }
+    }
+}
+
 /// Publish `ev` to one relay and wait for its OK.
-pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
+pub async fn publish(url: &str, ev: &Event) -> Result<(), Refusal> {
+    let gone = |e: String| Refusal::Unreachable(e);
     let run = async {
         let msg = json!(["EVENT", ev]).to_string();
         for _ in 0..2 {
-            let conn = conn(url).await?;
+            let conn = conn(url).await.map_err(gone)?;
             let (reply, rx) = oneshot::channel();
             let cmd = Cmd::Publish {
                 id: ev.id.to_hex(),
@@ -526,14 +545,17 @@ pub async fn publish(url: &str, ev: &Event) -> Result<(), String> {
                 reply,
             };
             if conn.tx.send(cmd).is_ok() {
-                return rx.await.map_err(|_| "closed before OK".to_string())?;
+                return rx
+                    .await
+                    .map_err(|_| gone("closed before OK".into()))?
+                    .map_err(Refusal::Refused);
             }
         }
-        Err("connection closed".to_string())
+        Err(gone("connection closed".into()))
     };
     tokio::time::timeout(PUBLISH_TIMEOUT, run)
         .await
-        .map_err(|_| "timed out".to_string())?
+        .map_err(|_| gone("timed out".into()))?
 }
 
 /// A relay's EVENT payload as an event, if it verifies and matches `filter`.
@@ -586,23 +608,30 @@ fn verified(ev: &Event) -> bool {
 
 /// Publish to every relay at once. Returns (accepted, failed) URLs.
 pub async fn publish_many(urls: &[String], ev: &Event) -> (Vec<String>, Vec<String>) {
+    let mut ok = Vec::new();
+    let mut failed = Vec::new();
+    for (u, r) in publish_each(urls, ev).await {
+        match r {
+            Ok(()) => ok.push(u),
+            Err(_) => failed.push(u),
+        }
+    }
+    (ok, failed)
+}
+
+/// Publish to every relay at once, with each relay's answer.
+pub async fn publish_each(urls: &[String], ev: &Event) -> Vec<(String, Result<(), Refusal>)> {
     let results = join_all(
         urls.iter()
             .map(|u| async move { (u.clone(), publish(u, ev).await) }),
     )
     .await;
-    let mut ok = Vec::new();
-    let mut failed = Vec::new();
-    for (u, r) in results {
-        match r {
-            Ok(()) => ok.push(u),
-            Err(e) => {
-                tracing::debug!("pool: {u} didn't take {}: {e}", &ev.id.to_hex()[..8]);
-                failed.push(u);
-            }
+    for (u, r) in &results {
+        if let Err(e) = r {
+            tracing::debug!("pool: {u} didn't take {}: {e}", &ev.id.to_hex()[..8]);
         }
     }
-    (ok, failed)
+    results
 }
 
 /// Events matching `filter` from one relay, up to its EOSE. Signatures are

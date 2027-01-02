@@ -858,14 +858,41 @@ function evCard(m,view){
   const act=view==='outbox'
     ?`<button class="evx" data-del="${esc(m.id)}" title="delete: signs a NIP-09 deletion to your relays">✕</button>`
     :`<button class="evx" data-dismiss="${esc(m.id)}" title="remove from your inbox">✕</button>`;
+  const failed=hasDetail&&m.delivery.some(r=>!r.ok);
   const detail=hasDetail
-    ?`<div class="bdetail" id="bd-${esc(m.id)}" hidden>${m.delivery.map(r=>`<div class="brow"><span class="bok ${r.ok?'y':'n'}">${r.ok?'✓':'✗'}</span><span class="burl" title="${esc(r.url)}">${esc(r.url)}</span></div>`).join('')}</div>`
+    ?`<div class="bdetail" id="bd-${esc(m.id)}" hidden>${m.delivery.map(bRow).join('')}${failed?`<div class="bfoot"><button class="bretry" data-retry="${esc(m.id)}" title="send it again now to the relays that didn't take it">retry failed</button></div>`:''}</div>`
     :'';
   // eCash amounts are the sender's word: torii can't redeem the tokens.
   const ecash=m.kind===9321||m.kind===9322;
   const amt=m.amount?`<span class="iamt"${ecash?' title="as sent: only your wallet can check eCash"':''}>⚡ ${esc(fmtAmount(m.amount))}</span>`
     :(m.zapped&&m.zapped.length?`<span class="iamt" title="zapped on this note">⚡ ${esc(fmtAmounts(m.zapped))}</span>`:'');
   return `<div class="inboxrow"><div class="ih"><span class="ipk">${esc(who)}</span><span class="ik">${kindName(m.kind)}</span>${amt}${deliv}<span class="iat">${agoShort(m.at)} ago</span>${act}</div>${m.content?`<div class="ic">${esc(evText(m))}</div>`:''}${detail}</div>`;
+}
+// One relay's line in a delivery's detail: whether it took the event, and
+// if not, why, and whether torii will try again on its own.
+function bRow(r){
+  let st='';
+  if(!r.ok){
+    const left=r.retry_at?r.retry_at-Math.floor(Date.now()/1000):0;
+    const next=r.retry_at?(left>0?'retrying in '+agoShort(Math.floor(Date.now()/1000)-left):'retrying now'):(r.tries?'gave up':'');
+    st=[r.why,next].filter(Boolean).join(' · ');
+  }
+  return `<div class="brow"><span class="bok ${r.ok?'y':'n'}">${r.ok?'✓':'✗'}</span><span class="burl" title="${esc(r.url)}">${esc(r.url)}</span>${st?`<span class="bwhy" title="${esc(st)}">${esc(st)}</span>`:''}</div>`;
+}
+// Send an event again to the relays that didn't take it, and show the
+// delivery as it then stands, with its detail still open.
+async function retryDelivery(id,btn){
+  btn.disabled=true; btn.textContent='retrying…';
+  try{
+    const r=await fetch('/api/events/retry',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id})});
+    if(!r.ok){ evNote('outbox','couldn\'t retry: '+await errText(r)); btn.disabled=false; btn.textContent='retry failed'; return; }
+    const j=await r.json();
+    const m=EVLIST.outbox.items.find(x=>x.id===id);
+    if(m){ m.delivered=j.delivered; m.delivery=j.delivery; }
+    evRender('outbox');
+    const d=$('bd-'+id); if(d) d.hidden=false;
+    evNote('outbox','retried · now on '+j.delivered+' relays');
+  }catch(e){ evNote('outbox','couldn\'t retry'); btn.disabled=false; btn.textContent='retry failed'; }
 }
 // What a card shows of an event: a profile's name and about, not its JSON.
 function evText(m){
@@ -1038,6 +1065,7 @@ async function startRelayImport(sinceId,relaysId,btn){
   if(more) more.onclick=()=>evFetch(v,true);
   if(list) list.onclick=(e)=>{
     const bl=e.target.closest('[data-blast]'); if(bl){ const d=$('bd-'+bl.dataset.blast); if(d) d.hidden=!d.hidden; return; }
+    const rt=e.target.closest('[data-retry]'); if(rt){ retryDelivery(rt.dataset.retry,rt); return; }
     const del=e.target.closest('[data-del]'); if(del){ deleteEvent(del.dataset.del); return; }
     const dis=e.target.closest('[data-dismiss]'); if(dis){ dismissInbox(dis.dataset.dismiss); return; }
   };

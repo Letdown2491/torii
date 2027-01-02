@@ -4,6 +4,12 @@
 //! each tagged person's read relays (see [`kinds::is_notify`]). Gift wraps (NIP-17) go only to their recipients'
 //! kind:10050 DM relays, and a wrap for a non-member is routed but not kept.
 //! torii never signs anything.
+//!
+//! A relay that didn't take a member's event is tried again later, on the
+//! schedule in [`crate::personal`] (a minute, ten minutes, an hour, six
+//! hours), unless its refusal was one another try wouldn't change. The
+//! schedule lives in the delivery records, so it survives a restart, and
+//! the Archive can retry an event's failed relays by hand.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -13,6 +19,7 @@ use nostr::prelude::*;
 use tokio::sync::Semaphore;
 
 use crate::kinds;
+use crate::personal::{BlastRecord, Delivery};
 use crate::scope::View;
 use crate::util::Throttled;
 use crate::util::{Locked as _, Shared as _};
@@ -38,7 +45,49 @@ const MAX_DM_RELAYS: usize = 8;
 const MAX_DM_SEEN: usize = 4096;
 const NEGATIVE_TTL: Duration = Duration::from_secs(1800); // "has no list", remembered
 const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// How often due retries are looked for.
+const RETRY_TICK: Duration = Duration::from_secs(15);
+const RETRY_TICK_TEST: Duration = Duration::from_millis(250);
+/// Events retried per tick at most; the rest wait for the next one.
+const RETRIES_PER_TICK: usize = 32;
+/// How long a manual retry waits for the relays before answering.
+const MANUAL_RETRY_WAIT: Duration = Duration::from_secs(45);
+
+/// What a relay's answer means for retrying. An OK false is final unless
+/// the relay says it is busy or broken (`rate-limited:`, `error:`): a
+/// `blocked:`, `invalid:`, `restricted:`, `pow:` or `auth-required:` relay
+/// would refuse the same event again, and torii can't sign in as the member.
+pub fn delivery(r: &Result<(), pool::Refusal>) -> Delivery {
+    match r {
+        Ok(()) => Delivery::Ok,
+        Err(pool::Refusal::Unreachable(e)) => Delivery::Retry(e.clone()),
+        Err(pool::Refusal::Refused(why)) => {
+            let transient = ["rate-limited:", "error:"]
+                .iter()
+                .any(|p| why.trim_start().starts_with(p));
+            if transient {
+                Delivery::Retry(why.clone())
+            } else {
+                Delivery::Refused(why.clone())
+            }
+        }
+    }
+}
+
+/// Why a manual retry didn't run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetryRefused {
+    /// torii has no record of sending it, or no longer holds it.
+    Unknown,
+    /// Every relay already took it.
+    NothingFailed,
+    /// A retry of it is running now.
+    Busy,
+    /// Over the member's blast rate.
+    RateLimited,
+    /// The relays didn't answer in time.
+    TimedOut,
+}
 
 /// A stored gift wrap, which the outbox routes to its recipient's DM relays.
 /// An ephemeral one (21059) is for whoever is connected now, and isn't sent on.
@@ -109,6 +158,9 @@ struct State {
     /// Who has no kind:10002 or kind:10050 that torii could find, and when it
     /// last looked.
     no_list: HashMap<(PublicKey, u16), Instant>,
+    /// Events being retried now, so a tick and a manual retry don't send
+    /// the same one twice.
+    retrying: HashSet<EventId>,
 }
 
 pub struct Outbox {
@@ -224,7 +276,7 @@ impl Outbox {
                     &ev.id.to_hex()[..8]
                 )
             });
-            self.personal.record_blast(&ev, &[], &[]);
+            self.personal.record_blast(&ev, &[]);
             return;
         }
         queue.push_back(ev);
@@ -292,21 +344,151 @@ impl Outbox {
             NONE.log(|| format!("outbox: no relays for {short} (kind {})", ev.kind.as_u16()));
             return;
         }
-        let (mut ok, mut failed) = pool::publish_many(&targets, &ev).await;
-        if !failed.is_empty() {
-            // One retry for the flaky ones.
-            tokio::time::sleep(RETRY_DELAY).await;
-            let (ok2, failed2) = pool::publish_many(&failed, &ev).await;
-            ok.extend(ok2);
-            failed = failed2;
-        }
-        self.personal.record_blast(&ev, &ok, &failed);
+        // No quick second try here: the relays that failed in a way that
+        // might pass are retried on the schedule, without holding a permit
+        // while they wait.
+        let results: Vec<(String, Delivery)> = pool::publish_each(&targets, &ev)
+            .await
+            .into_iter()
+            .map(|(u, r)| (u, delivery(&r)))
+            .collect();
+        self.personal.record_blast(&ev, &results);
+        let ok = results.iter().filter(|(_, d)| *d == Delivery::Ok).count();
         tracing::warn!(
-            "outbox: blasted {short} (kind {}) to {}/{} relays",
+            "outbox: blasted {short} (kind {}) to {ok}/{} relays",
             ev.kind.as_u16(),
-            ok.len(),
-            ok.len() + failed.len()
+            results.len()
         );
+    }
+
+    /// Look for due retries for as long as torii runs.
+    pub async fn retry_loop(self: Arc<Self>) {
+        let tick = if crate::personal::fast_retries() {
+            RETRY_TICK_TEST
+        } else {
+            RETRY_TICK
+        };
+        loop {
+            tokio::time::sleep(tick).await;
+            self.retry_due();
+        }
+    }
+
+    /// Start the retries that are due, as far as each member's blast rate
+    /// allows: a retry spends the rate as a post does, and one over it
+    /// waits for a later tick.
+    fn retry_due(self: &Arc<Self>) {
+        let now = Timestamp::now().as_secs();
+        // Copied out, so the two locks are never held together.
+        let busy = self.state.locked().retrying.clone();
+        let due = self
+            .personal
+            .due_retries(now, RETRIES_PER_TICK, |id| busy.contains(id));
+        for r in due {
+            {
+                let mut st = self.state.locked();
+                if !st.blast_rate.allow(r.member, BLAST_RATE_MAX) {
+                    continue;
+                }
+                st.retrying.insert(r.id);
+            }
+            let this = self.clone();
+            tokio::spawn(async move {
+                let _ = this.retry(r.member, r.id, r.urls, true).await;
+            });
+        }
+    }
+
+    /// Send a member's event again to `urls`, and record how it went. The
+    /// caller has marked it as being retried; this unmarks it.
+    async fn retry(
+        &self,
+        member: PublicKey,
+        id: EventId,
+        urls: Vec<String>,
+        auto: bool,
+    ) -> Option<BlastRecord> {
+        let out = self.retry_inner(member, id, urls, auto).await;
+        self.state.locked().retrying.remove(&id);
+        out
+    }
+
+    async fn retry_inner(
+        &self,
+        member: PublicKey,
+        id: EventId,
+        urls: Vec<String>,
+        auto: bool,
+    ) -> Option<BlastRecord> {
+        let held = tokio::task::block_in_place(|| self.view.own_event(member, &id));
+        let Some(ev) = held.filter(|ev| self.blastable(ev)) else {
+            // Deleted, or its author is no longer a member: nothing to send.
+            self.personal.cancel_retries(&member, &id);
+            return None;
+        };
+        // The targets are checked again: torii's own addresses may have
+        // changed since the first send, and a relay that is now one of them
+        // is given up on.
+        let (send, dropped): (Vec<String>, Vec<String>) = urls
+            .into_iter()
+            .partition(|u| net::relay_targets(&self.own, [u.clone()]).as_slice() == [u.clone()]);
+        let Ok(_permit) = self.sem.acquire().await else {
+            return None;
+        };
+        let mut results: Vec<(String, Delivery)> = pool::publish_each(&send, &ev)
+            .await
+            .into_iter()
+            .map(|(u, r)| (u, delivery(&r)))
+            .collect();
+        results.extend(
+            dropped
+                .into_iter()
+                .map(|u| (u, Delivery::Refused("not a relay torii sends to".into()))),
+        );
+        let ok = results.iter().filter(|(_, d)| *d == Delivery::Ok).count();
+        tracing::info!(
+            "outbox: retried {} to {ok}/{} relays that hadn't taken it",
+            &id.to_hex()[..8],
+            results.len()
+        );
+        self.personal.record_retry(&member, &id, &results, auto)
+    }
+
+    /// Retry the relays a member's own event failed to reach, now, and
+    /// return its delivery record as it then stands.
+    pub async fn retry_now(
+        &self,
+        member: PublicKey,
+        id: EventId,
+    ) -> Result<BlastRecord, RetryRefused> {
+        let urls = self
+            .personal
+            .failed_relays(&member, &id)
+            .ok_or(RetryRefused::Unknown)?;
+        if urls.is_empty() {
+            return Err(RetryRefused::NothingFailed);
+        }
+        {
+            let mut st = self.state.locked();
+            if st.retrying.contains(&id) {
+                return Err(RetryRefused::Busy);
+            }
+            if !st.blast_rate.allow(member, BLAST_RATE_MAX) {
+                return Err(RetryRefused::RateLimited);
+            }
+            st.retrying.insert(id);
+        }
+        let run = self.retry(member, id, urls, false);
+        match tokio::time::timeout(MANUAL_RETRY_WAIT, run).await {
+            Ok(Some(rec)) => Ok(rec),
+            Ok(None) => Err(RetryRefused::Unknown),
+            Err(_) => {
+                // The relays didn't all answer in time. The send was
+                // dropped with the wait; unmark it so it can be tried again.
+                self.state.locked().retrying.remove(&id);
+                Err(RetryRefused::TimedOut)
+            }
+        }
     }
 
     /// The author's write relays, plus each tagged person's read relays for
@@ -476,5 +658,37 @@ impl Outbox {
             s.no_list.insert(key, Instant::now());
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use pool::Refusal::{Refused, Unreachable};
+
+    #[test]
+    fn only_transient_failures_are_retried() {
+        let retried = |r: Result<(), pool::Refusal>| matches!(delivery(&r), Delivery::Retry(_));
+        assert_eq!(delivery(&Ok(())), Delivery::Ok);
+        assert!(retried(Err(Unreachable("timed out".into()))));
+        assert!(retried(Err(Unreachable(
+            "in penalty box, 40s remaining".into()
+        ))));
+        assert!(retried(Err(Refused("rate-limited: slow down".into()))));
+        assert!(retried(Err(Refused("error: database busy".into()))));
+        for why in [
+            "blocked: not on the whitelist",
+            "invalid: bad signature",
+            "restricted: members only",
+            "pow: difficulty 30 required",
+            "auth-required: sign in",
+            "rejected",
+            "",
+        ] {
+            assert_eq!(
+                delivery(&Err(Refused(why.into()))),
+                Delivery::Refused(why.into())
+            );
+        }
     }
 }
