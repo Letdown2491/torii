@@ -145,8 +145,15 @@ async fn gift_wraps_need_a_signed_in_sender_the_recipient_trusts() {
 
     let mut stranger = w.t.connect().await;
     assert!(stranger.auth(&w.s).await.unwrap().0);
-    let (ok, why) = stranger.publish(&wrap()).await.unwrap();
-    assert!(!ok && why.starts_with("blocked:"), "a stranger's wrap: {ok} {why}");
+    let first = wrap();
+    let (ok, why) = stranger.publish(&first).await.unwrap();
+    assert!(!ok && why.starts_with("restricted:"), "a stranger's wrap: {ok} {why}");
+    // `restricted:` tells the client the key it signed in with is the
+    // problem: signing in as someone the recipient trusts, on the same
+    // connection, gets the same wrap in.
+    assert!(stranger.auth(&w.f).await.unwrap().0);
+    let (ok, why) = stranger.publish(&first).await.unwrap();
+    assert!(ok, "the wrap resent after signing in as a follow was refused: {why}");
 
     let mut follow = w.t.connect().await;
     assert!(follow.auth(&w.f).await.unwrap().0);
