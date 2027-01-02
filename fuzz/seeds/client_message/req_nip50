@@ -1,0 +1,1 @@
+["REQ","s",{"search":"note article include:spam 東京都","kinds":[1,30023],"limit":5},{"search":"not"}]

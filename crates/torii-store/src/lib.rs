@@ -26,7 +26,9 @@
 //!
 //! Every read that returns events checks the full filter against the body,
 //! so there the indexes only decide which events are looked at, never which
-//! match. Counts and id lists (COUNT, negentropy) may instead settle an event
+//! match. The one exception is a search's words, which the word index shows
+//! as well as the body would: it holds exactly the words [`search::words`]
+//! finds. Counts and id lists (COUNT, negentropy) may instead settle an event
 //! from its index entries, when they show everything the filter asks about;
 //! see [`Store::count_within`]. Expired events (NIP-40) are never returned or
 //! counted: an expiry index lets a count tell without the body.
@@ -34,6 +36,12 @@
 //! An address index (pubkey, kind, d tag) finds the current version of an
 //! addressable event without reading the author's other addresses of that
 //! kind.
+//!
+//! A word index serves NIP-50 search (see [`search`]): one entry per word of
+//! each note, comment, article and profile, keyed by the word, the kind and
+//! the usual tail, so a search walks a word's events newest first, as any
+//! other index, and checks its other words by looking up their entries for
+//! the same event.
 //!
 //! The store keeps NIP-01 replacement (one current version of a replaceable or
 //! addressable event) but no other policy: deletion requests, ephemeral kinds
@@ -63,6 +71,7 @@ use nostr::prelude::*;
 use sha2::{Digest, Sha256};
 
 pub mod legacy;
+pub mod search;
 mod stats;
 
 pub use stats::{Histogram, Snapshot, WriteStats};
@@ -74,6 +83,17 @@ pub const SCHEMA: u32 = 3;
 
 /// Kinds whose tags are not indexed.
 const UNINDEXED_TAGS: [u16; 1] = [3];
+
+/// The most index entries one search may pass, word lookups included,
+/// whatever its caller allows: past it, the search stops and says there
+/// may be more.
+const SEARCH_ENTRIES: usize = 100_000;
+/// How far a search counts each word's entries to find the rarest.
+const SEARCH_PROBE: usize = 5_000;
+/// The most words a query's one prefix stands for.
+const SEARCH_COMPLETIONS: usize = 200;
+/// The most of them looked up for each event, when another word is walked.
+const SEARCH_LOOKUPS: usize = 16;
 
 const ID: usize = 32;
 const TS: usize = 8;
@@ -342,6 +362,7 @@ fn index_facts(ix: Ix, key: &[u8], val: &[u8]) -> (Option<u16>, Option<[u8; 32]>
         Ix::Kinds => (kind(&key[..2]), author(val)),
         Ix::AuthorKinds => (kind(&key[32..34]), author(&key[..32])),
         Ix::Tags => (kind(val), None),
+        Ix::Words => (kind(&key[key.len() - TAIL - 2..key.len() - TAIL]), None),
         Ix::Created | Ix::Expiry | Ix::Addr => (None, None),
     }
 }
@@ -401,6 +422,10 @@ enum Ix {
     /// pubkey kind sha256(d) inv_ts pfx serial -> (), for addressable
     /// events.
     Addr,
+    /// word 0x00 kind inv_ts pfx serial -> (), for the kinds search covers
+    /// (see [`search`]). A word holds no 0x00 byte, so a word's entries
+    /// are those under `word 0x00`, and a prefix's under the prefix.
+    Words,
 }
 
 /// One open LMDB environment and its tables. [`Store`] swaps it during
@@ -426,6 +451,7 @@ struct Inner {
     tags: Db,
     expiry: Db,
     addr: Db,
+    words: Db,
 }
 
 /// Create a store's folder. On btrfs, also turn off copy-on-write for the
@@ -482,7 +508,7 @@ impl Inner {
                 {
                     return Err(Error::Schema(v));
                 }
-                let t: [Database<Bytes, Bytes>; 11] = [
+                let t: [Database<Bytes, Bytes>; 12] = [
                     meta,
                     o.create_database(w, Some("events"))?,
                     o.create_database(w, Some("ids"))?,
@@ -494,11 +520,16 @@ impl Inner {
                     o.create_database(w, Some("tags"))?,
                     o.create_database(w, Some("expiry"))?,
                     o.create_database(w, Some("addr"))?,
+                    o.create_database(w, Some("words"))?,
                 ];
                 // Written only when it changes: a store already at SCHEMA
-                // opens without dirtying a page, even with its map full.
+                // opens without dirtying a page, even with its map full. A
+                // new store's word index is complete from the start; one
+                // written before the index existed is filled by
+                // [`Inner::build_words`].
                 if on_disk.is_none() {
                     t[0].put(w, b"schema", &SCHEMA.to_be_bytes())?;
+                    t[0].put(w, WORDS_BUILT, &[1])?;
                 }
                 // The next serial is kept in meta, and never below what the
                 // tables hold, so a serial is never handed out twice: not
@@ -529,6 +560,7 @@ impl Inner {
             tags,
             expiry,
             addr,
+            words,
         ] = tables;
         Ok(Inner {
             env,
@@ -543,7 +575,71 @@ impl Inner {
             tags,
             expiry,
             addr,
+            words,
         })
+    }
+
+    /// Fill the word index from the stored events, if it isn't complete: a
+    /// schema 3 store written before search had none. Batches of 10,000
+    /// events, each its own transaction; writing an entry twice changes
+    /// nothing, so an interrupted build just starts again.
+    fn build_words(&self) -> Result<()> {
+        {
+            let r = self.env.read_txn()?;
+            if self.meta.get(&r, WORDS_BUILT)?.is_some() {
+                return Ok(());
+            }
+        }
+        let started = std::time::Instant::now();
+        let total = self.event_count()?;
+        tracing::info!("store: building the search index over {total} events");
+        let (mut from, mut done, mut logged) = (0u64, 0u64, started);
+        loop {
+            const BATCH: usize = 10_000;
+            let mut w = self.env.write_txn()?;
+            let (mut batch, mut n) = (Vec::new(), 0);
+            for item in self.events.range(
+                &w,
+                &(Bound::Included(&from.to_be_bytes()[..]), Bound::Unbounded),
+            )? {
+                let (key, raw) = item?;
+                let serial = serial_of_key(key);
+                from = serial + 1;
+                if let Ok(ev) = Event::from_json(raw)
+                    && search::indexed(ev.kind.as_u16())
+                {
+                    batch.push((serial, ev));
+                }
+                n += 1;
+                if n == BATCH {
+                    break;
+                }
+            }
+            done += n as u64;
+            let last = n < BATCH;
+            for (serial, ev) in &batch {
+                let t = tail(ev.created_at.as_secs(), ev.id.as_bytes(), *serial);
+                for key in word_keys(ev, &t) {
+                    self.words.put(&mut w, &key, &[])?;
+                }
+            }
+            if last {
+                self.meta.put(&mut w, WORDS_BUILT, &[1])?;
+            }
+            w.commit()?;
+            if last {
+                break;
+            }
+            if logged.elapsed() >= std::time::Duration::from_secs(10) {
+                logged = std::time::Instant::now();
+                tracing::info!("store: search index: {done} of {total} events");
+            }
+        }
+        tracing::info!(
+            "store: built the search index over {done} events in {:.1?}",
+            started.elapsed()
+        );
+        Ok(())
     }
 
     /// Close the environment and wait until heed has released it, so the
@@ -561,11 +657,12 @@ impl Inner {
             Ix::Tags => &self.tags,
             Ix::Expiry => &self.expiry,
             Ix::Addr => &self.addr,
+            Ix::Words => &self.words,
         }
     }
 
     /// Every table, for sizes.
-    fn tables(&self) -> [&Db; 11] {
+    fn tables(&self) -> [&Db; 12] {
         [
             &self.meta,
             &self.events,
@@ -578,6 +675,7 @@ impl Inner {
             &self.tags,
             &self.expiry,
             &self.addr,
+            &self.words,
         ]
     }
 
@@ -1200,7 +1298,17 @@ impl Inner {
             txn: r,
         };
         let now = Timestamp::now().as_secs();
-        let matches = |ev: &Event| matches(f, ev) && !expired(ev, now);
+        let query = f.search.as_deref().map(search::Query::parse);
+        // Whether an event's words are still to be checked against the
+        // query: not when the word index already showed it holds them.
+        let check_words = std::cell::Cell::new(true);
+        let matches = |ev: &Event| {
+            matches_fields(f, ev)
+                && query
+                    .as_ref()
+                    .is_none_or(|q| !check_words.get() || q.matches(ev))
+                && !expired(ev, now)
+        };
         let mut bodies = limits.bodies;
 
         if let Some(ids) = nonempty(&f.ids) {
@@ -1252,34 +1360,88 @@ impl Inner {
             _ => None,
         };
 
-        let sieves: Vec<Sieve> = parts.iter().map(Sieve::of).collect();
         let mut walkers = Vec::new();
-        for (n, part) in parts.iter().enumerate() {
-            // Authors without kinds: a cursor on each kind they used.
-            let mut authors: Vec<[u8; 32]> = Vec::new();
-            for (ix, prefix) in plan(&part.filter) {
-                if matches!(ix, Ix::AuthorKinds)
-                    && let Ok(pk) = <[u8; 32]>::try_from(&prefix[..])
-                {
-                    authors.push(pk);
-                    continue;
-                }
-                let tags_met = matches!(ix, Ix::Tags)
-                    && prefix[1] == 0
-                    && tag_rule.is_some_and(|(letter, values)| {
-                        prefix[0] == letter.as_byte() && values.contains(&hex(&prefix[2..]))
-                    });
-                walkers.push(Walker::new(ix, n, tags_met, &prefix, since, until));
+        let mut cap = limits.entries;
+        // A search's other words, checked for each event its driving word
+        // finds by looking up their entries.
+        let mut also: Vec<Vec<Vec<u8>>> = Vec::new();
+        let sieves: Vec<Sieve>;
+        if let Some(q) = &query {
+            // Only the word index: the parts narrow the indexes a filter
+            // walks, and a search walks none of those. `visit` still
+            // decides on every match.
+            let kinds: Vec<u16> = search::KINDS
+                .into_iter()
+                .filter(|k| nonempty(&f.kinds).is_none_or(|ks| ks.contains(&Kind::from(*k))))
+                .collect();
+            if q.is_empty() || kinds.is_empty() {
+                return Ok(false);
             }
-            if !authors.is_empty() {
-                walkers.extend(self.author_walkers(r, &authors, n, since, until)?);
+            let Some(plan) = self.search_plan(r, q, &kinds, since, until)? else {
+                return Ok(false);
+            };
+            check_words.set(!plan.settled);
+            for word in &plan.walk {
+                for k in &kinds {
+                    let prefix = word_prefix(word, *k);
+                    walkers.push(Walker::new(Ix::Words, 0, false, &prefix, since, until));
+                }
+            }
+            also = plan.look;
+            sieves = vec![Sieve::of(&whole[0])];
+            cap = cap.min(SEARCH_ENTRIES);
+        } else {
+            sieves = parts.iter().map(Sieve::of).collect();
+            for (n, part) in parts.iter().enumerate() {
+                // Authors without kinds: a cursor on each kind they used.
+                let mut authors: Vec<[u8; 32]> = Vec::new();
+                for (ix, prefix) in plan(&part.filter) {
+                    if matches!(ix, Ix::AuthorKinds)
+                        && let Ok(pk) = <[u8; 32]>::try_from(&prefix[..])
+                    {
+                        authors.push(pk);
+                        continue;
+                    }
+                    let tags_met = matches!(ix, Ix::Tags)
+                        && prefix[1] == 0
+                        && tag_rule.is_some_and(|(letter, values)| {
+                            prefix[0] == letter.as_byte() && values.contains(&hex(&prefix[2..]))
+                        });
+                    walkers.push(Walker::new(ix, n, tags_met, &prefix, since, until));
+                }
+                if !authors.is_empty() {
+                    walkers.extend(self.author_walkers(r, &authors, n, since, until)?);
+                }
             }
         }
-        let mut merge = Merge::new(self, r, walkers, &sieves, limits.entries)?;
+        let mut merge = Merge::new(self, r, walkers, &sieves, cap)?;
 
         while let Some(seen) = merge.next()? {
             if merge.over() {
                 return Ok(true);
+            }
+            if !also.is_empty() {
+                let kind = seen.kind.unwrap_or_default();
+                let tail = cat(&[&seen.ts, &seen.pfx, &seen.serial.to_be_bytes()]);
+                let mut all = true;
+                for group in &also {
+                    let mut any = false;
+                    for word in group {
+                        merge.touched += 1;
+                        let key = cat(&[&word_prefix(word, kind), &tail]);
+                        if self.words.get(r, &key)?.is_some() {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if !any {
+                        all = false;
+                        break;
+                    }
+                }
+                if !all {
+                    continue;
+                }
             }
             let at = u64::MAX - u64::from_be_bytes(seen.ts);
             if let Some(judge) = judge.as_deref_mut() {
@@ -1336,6 +1498,154 @@ impl Inner {
             }
         }
         Ok(merge.over())
+    }
+
+    /// Which of a search's words to walk, and which to check by lookup for
+    /// each event the walk finds, among events of `kinds` from `since` to
+    /// `until`. None if nothing can match: a word no such event holds.
+    ///
+    /// The rarest word is walked, found by counting each one's entries up
+    /// to the smallest count so far (and at most [`SEARCH_PROBE`]), longest
+    /// word first, as a long word is the likelier to be rare. The last word
+    /// is a prefix, and counts as all the words starting with it, up to
+    /// [`SEARCH_COMPLETIONS`] of them: walked, they are merged; not walked,
+    /// up to [`SEARCH_LOOKUPS`] of them are looked up like the other words,
+    /// and more are left to the check of each event against the filter. A
+    /// prefix of more words than [`SEARCH_COMPLETIONS`] is never walked
+    /// beside other words, and alone walks only the word itself.
+    fn search_plan(
+        &self,
+        r: &RoTxn,
+        q: &search::Query,
+        kinds: &[u16],
+        since: u64,
+        until: u64,
+    ) -> Result<Option<SearchPlan>> {
+        let completions = match &q.prefix {
+            Some(p) => Some(self.completions(r, p.as_bytes())?),
+            None => None,
+        };
+        let mut words: Vec<Vec<u8>> = q.exact.iter().map(|w| w.as_bytes().to_vec()).collect();
+        let groups = |words: Vec<Vec<u8>>| words.into_iter().map(|w| vec![w]).collect::<Vec<_>>();
+        if words.is_empty() {
+            return Ok(match (completions, &q.prefix) {
+                (Some(Some(c)), _) if c.is_empty() => None,
+                (Some(Some(c)), _) => Some(SearchPlan {
+                    walk: c,
+                    look: Vec::new(),
+                    settled: true,
+                }),
+                (_, Some(p)) => Some(SearchPlan {
+                    walk: vec![p.as_bytes().to_vec()],
+                    look: Vec::new(),
+                    settled: false,
+                }),
+                (_, None) => None,
+            });
+        }
+        words.sort_by_key(|w| Reverse(w.len()));
+        let mut best = (usize::MAX, 0);
+        for (i, word) in words.iter().enumerate() {
+            let n = self.postings(r, word, kinds, since, until, best.0.min(SEARCH_PROBE))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if n < best.0 {
+                best = (n, i);
+            }
+        }
+        // A prefix of too many words to walk or look up.
+        let wide = matches!(completions, Some(None));
+        if let Some(Some(c)) = completions {
+            let mut n = 0;
+            for w in &c {
+                n += self.postings(r, w, kinds, since, until, best.0 - n)?;
+                if n >= best.0 {
+                    break;
+                }
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            if n < best.0 {
+                return Ok(Some(SearchPlan {
+                    walk: c,
+                    look: groups(words),
+                    settled: true,
+                }));
+            }
+            let drive = words.remove(best.1);
+            let mut look = groups(words);
+            let settled = c.len() <= SEARCH_LOOKUPS;
+            if settled {
+                look.push(c);
+            }
+            return Ok(Some(SearchPlan {
+                walk: vec![drive],
+                look,
+                settled,
+            }));
+        }
+        let drive = words.remove(best.1);
+        Ok(Some(SearchPlan {
+            walk: vec![drive],
+            look: groups(words),
+            settled: !wide,
+        }))
+    }
+
+    /// How many entries `word` has among events of `kinds` from `since` to
+    /// `until`, counting no further than `cap`.
+    fn postings(
+        &self,
+        r: &RoTxn,
+        word: &[u8],
+        kinds: &[u16],
+        since: u64,
+        until: u64,
+        cap: usize,
+    ) -> Result<usize> {
+        let mut n = 0;
+        for k in kinds {
+            let p = word_prefix(word, *k);
+            let lo = cat(&[&p, &inv(until)]);
+            let hi = cat(&[&p, &inv(since), &[0xff; PFX + SERIAL]]);
+            for item in self
+                .words
+                .range(r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?
+            {
+                item?;
+                n += 1;
+                if n >= cap {
+                    return Ok(n);
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// The indexed words starting with `prefix`, found by seeking from one
+    /// to the next; None if there are more than [`SEARCH_COMPLETIONS`].
+    fn completions(&self, r: &RoTxn, prefix: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+        // No byte of UTF-8 is 0xff, so this is past every word starting
+        // with `prefix`.
+        let end = cat(&[prefix, &[0xff]]);
+        let mut from = prefix.to_vec();
+        let mut out = Vec::new();
+        loop {
+            let bounds = (Bound::Included(&from[..]), Bound::Excluded(&end[..]));
+            let Some(item) = self.words.range(r, &bounds)?.next() else {
+                return Ok(Some(out));
+            };
+            let (key, _) = item?;
+            let word = &key[..key.iter().position(|&b| b == 0).unwrap_or(key.len())];
+            if out.len() == SEARCH_COMPLETIONS {
+                return Ok(None);
+            }
+            out.push(word.to_vec());
+            // Past every entry of this word: its key goes on with 0x00.
+            from = cat(&[word, &[1]]);
+        }
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -1865,11 +2175,16 @@ impl Store {
         {
             upgrade(dir, map_size, v)?;
         }
+        let inner = Inner::open(dir, map_size)?;
+        if let Err(e) = inner.build_words() {
+            inner.close();
+            return Err(if e.is_full() { Error::UpgradeFull } else { e });
+        }
         Ok(Store {
             dir: Mutex::new(dir.to_path_buf()),
             map_size: std::sync::atomic::AtomicUsize::new(map_size),
             maintenance: Mutex::new(()),
-            inner: RwLock::new(Some(Inner::open(dir, map_size)?)),
+            inner: RwLock::new(Some(inner)),
             writes: Mutex::new(()),
             queue: Mutex::new(Queue::default()),
             journal: Mutex::new(Journal::default()),
@@ -2614,6 +2929,11 @@ fn holds_events(copy: &Inner, had: u64) -> bool {
 /// The key meta keeps the next serial under.
 const NEXT: &[u8] = b"next_serial";
 
+/// Set in meta once the word index holds every stored event: at once in a
+/// new store (the upgrade from schema 1 or 2 writes one), and by
+/// [`Inner::build_words`] in a schema 3 store written before search.
+const WORDS_BUILT: &[u8] = b"words_built";
+
 /// The schema meta records, if any.
 fn schema_in(meta: &Database<'_, Bytes, Bytes>, txn: &RoTxn) -> Result<Option<u32>> {
     match meta.get(txn, b"schema")? {
@@ -2641,7 +2961,18 @@ fn next_in(meta: &Database<'_, Bytes, Bytes>, txn: &RoTxn) -> Result<u64> {
 /// first, as opening does, so the answer is about the store that will open.
 pub fn needs_upgrade(dir: &Path) -> Result<bool> {
     recover_swap(dir)?;
-    Ok(schema_at(dir)?.is_some_and(|v| v < SCHEMA))
+    if !dir.join("data.mdb").exists() {
+        return Ok(false);
+    }
+    let old = Old::open(dir)?;
+    let v = old.schema();
+    let built = old.words_built();
+    old.close();
+    Ok(match v? {
+        Some(v) if v < SCHEMA => true,
+        Some(_) => !built?,
+        None => false,
+    })
 }
 
 /// A store of any schema, open only to read its meta or, for an upgrade,
@@ -2707,6 +3038,15 @@ impl Old {
         schema_in(meta, &r)
     }
 
+    /// Whether the word index is complete (see [`WORDS_BUILT`]).
+    fn words_built(&self) -> Result<bool> {
+        let Some(meta) = &self.meta else {
+            return Ok(false);
+        };
+        let r = self.env.read_txn()?;
+        Ok(meta.get(&r, WORDS_BUILT)?.is_some())
+    }
+
     fn close(self) {
         self.env.prepare_for_closing().wait();
     }
@@ -2752,14 +3092,17 @@ fn upgrade(dir: &Path, map_size: usize, from: u32) -> Result<()> {
         used +=
             (st.branch_pages + st.leaf_pages + st.overflow_pages) as u64 * u64::from(st.page_size);
     }
-    // The new store is about two thirds the size of the old one; ask for
-    // room for a whole copy, so the disk is never filled to the brim.
+    // The new store's other tables take about two thirds of the old ones,
+    // but its word index can take as much again: on the benchmark's notes,
+    // all words, the new store came to 1.4 times the old. Ask for one and a
+    // half times, so the disk is never filled to the brim.
+    let need = used + used / 2;
     if let Some(free) = available_bytes(dir.parent().unwrap_or(dir))
-        && free < used
+        && free < need
     {
         drop(r);
         old.close();
-        return Err(Error::UpgradeDisk { need: used, free });
+        return Err(Error::UpgradeDisk { need, free });
     }
     tracing::info!(
         "store: upgrading from schema {from} to {SCHEMA}: rewriting {total} events ({} MB) into a new store beside the old one; torii starts when it's done",
@@ -2904,6 +3247,18 @@ impl<'a> Rewrite<'a> {
     }
 }
 
+/// How a search uses the word index (see [`Inner::search_plan`]).
+struct SearchPlan {
+    /// The words whose entries are walked, merged.
+    walk: Vec<Vec<u8>>,
+    /// Words looked up for each event the walk finds: it must hold one
+    /// word of each group.
+    look: Vec<Vec<Vec<u8>>>,
+    /// Whether the walk and the lookups settle every word of the query, so
+    /// an event they find needn't have its words checked again.
+    settled: bool,
+}
+
 /// Which index prefixes to walk for a filter (ids are handled before this).
 fn plan(f: &Filter) -> Vec<(Ix, Vec<u8>)> {
     // A tag with no values matches nothing.
@@ -2985,7 +3340,22 @@ fn entries(ev: &Event, serial: u64) -> Vec<(Ix, Vec<u8>, Vec<u8>)> {
             }
         }
     }
+    out.extend(word_keys(ev, &t).map(|key| (Ix::Words, key, Vec::new())));
     out
+}
+
+/// `ev`'s entries in the word index, given its tail: none for a kind
+/// search doesn't cover.
+fn word_keys<'a>(ev: &'a Event, t: &'a [u8; TAIL]) -> impl Iterator<Item = Vec<u8>> + 'a {
+    let k = ev.kind.as_u16().to_be_bytes();
+    search::words(ev)
+        .into_iter()
+        .map(move |w| cat(&[w.as_bytes(), &[0], &k, t]))
+}
+
+/// The start of a word's entries of one kind in the word index.
+fn word_prefix(word: &[u8], kind: u16) -> Vec<u8> {
+    cat(&[word, &[0], &kind.to_be_bytes()])
 }
 
 /// pubkey, kind, SHA-256 of the d tag: an addressable event's address.
@@ -3097,10 +3467,20 @@ fn d_tag(ev: &Event) -> &str {
 
 /// Whether `ev` matches `f`, as nostr's `Filter::match_event` decides it,
 /// without its tag step's copy of every tag value into a fresh map: this runs
-/// for every live event against every subscription.
+/// for every live event against every subscription. A `search` matches as
+/// the word index has it (see [`search`]), not as nostr's substring match.
 pub fn matches(f: &Filter, ev: &Event) -> bool {
+    matches_fields(f, ev)
+        && f.search
+            .as_deref()
+            .is_none_or(|q| search::Query::parse(q).matches(ev))
+}
+
+/// [`matches`] without the search.
+fn matches_fields(f: &Filter, ev: &Event) -> bool {
     let mut rest = MatchEventOptions::new();
     rest.tags = false;
+    rest.nip50 = false;
     f.match_event(ev, rest)
         && f.generic_tags.iter().all(|(letter, values)| {
             ev.tags.iter().any(|t| {

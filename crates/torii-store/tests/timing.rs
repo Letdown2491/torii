@@ -171,6 +171,37 @@ fn timings() {
     });
     println!("count of a #p filter (50): {unscoped:.1?}");
 
+    // NIP-50 search: every note holds "note", "by", "with", "some",
+    // "words", "in" and "it"; a number is in about 700 notes, as its `i`
+    // or its author's `a`.
+    for (q, limit, want) in [
+        ("words", 50, 50),
+        ("some words", 50, 50),
+        ("137", 500, 500),
+        ("words 137", 500, 500),
+        ("wor", 50, 50),
+        ("137 nowhere", 50, 0),
+    ] {
+        let f = Filter::new().search(q);
+        let took = best_of(20, || {
+            let (got, _) = store
+                .query_json(&f, &[], limit, usize::MAX, |_, _| true)
+                .unwrap();
+            assert_eq!(got.len(), want, "{q}");
+        });
+        println!("search {q:?}, limit {limit}: {took:.1?}");
+    }
+    // A common word none of whose events the reader may see: the walk
+    // stops at its cap.
+    let f = Filter::new().search("some words");
+    let took = best_of(5, || {
+        let (got, cut) = store
+            .query_json(&f, &[], 50, usize::MAX, |_, _| false)
+            .unwrap();
+        assert!(got.is_empty() && cut);
+    });
+    println!("search a common word, nothing kept (capped): {took:.1?}");
+
     // Replace-on-write for an author with many addresses of one kind.
     let app = &keys[0];
     let addressed = |d: usize, ts: u64| {

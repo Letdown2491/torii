@@ -40,9 +40,7 @@ async fn nip11_advertises_a_private_relay() {
 
     let nips: Vec<u64> = info["supported_nips"].as_array().expect("supported_nips").iter().filter_map(|n| n.as_u64()).collect();
     // Exactly these: a NIP added or dropped should be a deliberate change here too.
-    assert_eq!(nips, [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86], "supported_nips changed");
-    // torii is not a search relay; advertising NIP-50 would make clients send it queries it can't answer.
-    assert!(!nips.contains(&50), "NIP-50 must not be advertised");
+    assert_eq!(nips, [1, 9, 11, 40, 42, 45, 50, 62, 67, 70, 77, 86], "supported_nips changed");
 }
 
 /// A hand edit to the config applies without a restart: a member added by

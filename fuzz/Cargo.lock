@@ -2040,6 +2040,7 @@ dependencies = [
  "heed",
  "libc",
  "nostr",
+ "serde_json",
  "sha2",
  "tracing",
 ]

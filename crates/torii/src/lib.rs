@@ -475,7 +475,7 @@ async fn root(
             "description": description,
             "software": "https://github.com/Letdown2491/torii",
             "version": env!("CARGO_PKG_VERSION"),
-            "supported_nips": [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86],
+            "supported_nips": [1, 9, 11, 40, 42, 45, 50, 62, 67, 70, 77, 86],
             "limitation": {
                 "auth_required": !public,
                 "restricted_writes": true,
