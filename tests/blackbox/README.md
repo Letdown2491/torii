@@ -41,7 +41,7 @@ CI runs the whole suite on every push and pull request, with `TORII_UI_TESTS=1` 
 | `ingest.rs` | Follows' feeds from their write relays, the inbox from read relays, DMs from DM relays |
 | `wot.rs` | The web-of-trust inbox filter and its direct-reply exception |
 | `retention.rs` | Tiered age pruning, and what is never pruned |
-| `nip86.rs` | Owner-only member management, applied live and persisted |
+| `nip86.rs` | Owner-only management (NIP-86): members, banned keys and events, and the relay's NIP-11 details, applied live and persisted |
 | `dashboard.rs` | The dashboard page and its CSP, NIP-98 sign-in and its refusals, role gating, members' scoped stats, settings applied live and persisted |
 | `dashboard_member.rs` | Members' own lists, follows and deletions (signed by them, sent to their write relays), inbox and outbox pages with dismissals and delivery, export and file import, private lists kept from retention, trust overrides on what clients get, suggestions, history import |
 | `tor.rs` | With Tor on, every relay is reached through the SOCKS proxy, with names resolved by the proxy |

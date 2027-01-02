@@ -11,7 +11,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use torii_blackbox::*;
 
@@ -97,6 +97,14 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     let id = note.id.to_hex();
     let opk = pk(&owner);
     m.publish_ok(&event(&member, 1, "a reply", &[&["e", &id, "", "root"], &["p", &opk]])).await;
+    // A banned key with a profile, and a banned event, for Settings' Banned list.
+    let spammer = Keys::generate();
+    c.publish_ok(&event(&spammer, 0, r#"{"name":"Spammer"}"#, &[])).await;
+    let junk = event(&member, 1, "junk", &[]);
+    for (method, params) in [("banpubkey", json!([pk(&spammer), "spam"])), ("banevent", json!([junk.id.to_hex(), "off topic"]))] {
+        let resp = torii_blackbox::http::nip86(&t, Some(&owner), method, params).await;
+        assert!(!torii_blackbox::http::is_error(&resp), "{method}: {resp}");
+    }
 
     let r = browse(&t, "owner", &owner).await;
     assert_eq!(r["role"], "owner", "{r}");
@@ -117,6 +125,11 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert_eq!(acts["publicOff"], true, "public mode didn't turn off from its tile: {acts}");
     assert_eq!(acts["cardGone"], true, "the deleted note's card stayed: {acts}");
     assert_eq!(acts["deleted"], 1, "the server didn't delete the note: {acts}");
+    assert_eq!(acts["bans"], 2, "the Banned list didn't show both bans: {acts}");
+    assert!(acts["banNames"][0].as_str().is_some_and(|n| n.contains("Spammer")), "the banned key isn't named: {acts}");
+    assert_eq!(acts["bansHidden"], true, "the Banned list stayed after unbanning: {acts}");
+    let left = torii_blackbox::http::nip86(&t, Some(&owner), "listbannedpubkeys", json!([])).await;
+    assert_eq!(left["result"], json!([]), "Unban didn't lift the ban: {left}");
 
     let r = browse(&t, "member", &member).await;
     assert_eq!(r["role"], "member", "{r}");

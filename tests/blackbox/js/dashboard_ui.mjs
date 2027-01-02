@@ -80,6 +80,8 @@ try {
     }
     if (await menu('opt_data')) await shot('30-data');
     if (label === 'desktop') await act(page, out.actions);
+    // On the last pass, so every screenshot before it shows the bans.
+    if (label === 'phone' || !shots) await unban(page, out.actions);
     await ctx.close();
   }
 } catch (e) {
@@ -155,6 +157,22 @@ async function act(page, acts) {
   }
   acts.deleteNote = await note('#outbox-count');
   if (shots) await page.screenshot({ path: `${shots}/${expectRole}-desktop-40-deleted.png`, fullPage: true });
+}
+
+// The owner's Banned list in Settings: each row's Unban lifts its ban, and
+// the section goes once both lists are empty.
+async function unban(page, acts) {
+  if (!(await menuOpen(page, 'opt_settings'))) return;
+  await page.click('#settabs [data-tab="aggregator"]');
+  await page.locator('#bansect').waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+  acts.bans = await page.locator('#bans .ban').count();
+  acts.banNames = await page.locator('#bans .ban .mname').allTextContents();
+  for (let i = 0; i < acts.bans; i++) {
+    const n = await page.locator('#bans .ban').count();
+    await page.locator('#bans .unban').first().click();
+    await page.waitForFunction((n) => document.querySelectorAll('#bans .ban').length < n, n, { timeout: 10000 }).catch(() => {});
+  }
+  acts.bansHidden = await page.locator('#bansect').isHidden();
 }
 
 async function menuOpen(page, id) {

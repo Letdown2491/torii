@@ -110,6 +110,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/control", post(control))
         .route("/api/config", get(settings).post(settings))
         .route("/api/quick", post(quick))
+        .route("/api/bans", get(bans).post(bans))
         .route("/api/network", get(network).post(network))
         .route("/api/public", get(public::public).post(public::public))
         .route("/api/public/check", get(public::check))
@@ -944,27 +945,85 @@ async fn settings(
         Ok(p) => p,
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
     };
-    if let Err(e) = form.check() {
+    if let Err(e) = form
+        .check()
+        .and_then(|()| form.check_bans(&cfg, |pk| d.app.view.pubkey_banned(pk)))
+    {
         return text_error(StatusCode::BAD_REQUEST, &e);
     }
-    save(&d, &cfg, |doc| form.apply(doc, &cfg))
+    save(&d, |doc| form.apply(doc, &cfg))
+}
+
+/// The owner's ban lists (set over NIP-86): GET lists them, POST
+/// `{"pubkey": hex}` or `{"id": hex}` lifts one ban.
+async fn bans(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = d.require(&headers, Role::Owner) {
+        return r;
+    }
+    let view = &d.app.view;
+    if method == Method::POST {
+        #[derive(Deserialize)]
+        struct Unban {
+            pubkey: Option<String>,
+            id: Option<String>,
+        }
+        let Ok(b) = serde_json::from_slice::<Unban>(&body[..body.len().min(1 << 10)]) else {
+            return text_error(StatusCode::BAD_REQUEST, "bad request");
+        };
+        let lifted = tokio::task::block_in_place(|| {
+            match (
+                b.pubkey.as_deref().map(PublicKey::from_hex),
+                b.id.as_deref().map(EventId::from_hex),
+            ) {
+                (Some(Ok(pk)), None) => view.unban_pubkey(&pk),
+                (None, Some(Ok(id))) => view.unban_event(&id),
+                _ => Err("bad request: expected a hex pubkey or event id".into()),
+            }
+        });
+        return match lifted {
+            Ok(()) => json_ok(json!({"status": "unbanned"})),
+            Err(e) => text_error(StatusCode::BAD_REQUEST, &e),
+        };
+    }
+    if method != Method::GET {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (keys, events) = (view.banned_pubkeys(), view.banned_events());
+    let pks: Vec<PublicKey> = keys.iter().map(|(k, _)| *k).collect();
+    let cards = tokio::task::block_in_place(|| view.profile_cards(&pks));
+    let name = |pk: &PublicKey| {
+        cards
+            .get(pk)
+            .and_then(crate::util::profile_name)
+            .unwrap_or_else(|| npub_short(pk))
+    };
+    json_ok(json!({
+        "pubkeys": keys.iter().map(|(pk, b)| json!({
+            "pubkey": pk.to_hex(), "name": name(pk), "reason": b.reason, "at": b.at,
+        })).collect::<Vec<_>>(),
+        "events": events.iter().map(|(id, b)| json!({
+            "id": id.to_hex(), "reason": b.reason, "at": b.at,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 /// Write a change to the config file and put it into effect, as Settings
 /// and the quick toggles do.
-fn save(d: &Dash, cfg: &Config, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Response {
-    if let Err(e) = config::edit(&cfg.path, |doc| {
-        change(doc);
-        Ok(())
-    }) {
-        return text_error(
+fn save(d: &Dash, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Response {
+    match d.app.save_config(change) {
+        Err(e) => text_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("could not write config: {e}"),
-        );
-    }
-    match d.app.apply_config() {
-        Ok(()) => json_ok(json!({"status": "applied", "note": "applied live"})),
-        Err(e) => json_ok(json!({
+        ),
+        Ok(crate::ConfigSaved::Applied) => {
+            json_ok(json!({"status": "applied", "note": "applied live"}))
+        }
+        Ok(crate::ConfigSaved::Kept(e)) => json_ok(json!({
             "status": "saved",
             "note": format!(
                 "saved to the config file, but it can't be applied ({e}), so torii keeps \
@@ -982,7 +1041,7 @@ async fn quick(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (cfg, _) = match d.require(&headers, Role::Owner) {
+    let (_, _) = match d.require(&headers, Role::Owner) {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -997,7 +1056,7 @@ async fn quick(
     let Ok(b) = serde_json::from_slice::<Body>(&body[..body.len().min(1 << 10)]) else {
         return text_error(StatusCode::BAD_REQUEST, "bad request: unknown toggle");
     };
-    save(&d, &cfg, |doc| b.key.set(doc, b.on))
+    save(&d, |doc| b.key.set(doc, b.on))
 }
 
 /// The Network Access panel: which host interface the port is published on.
