@@ -148,6 +148,58 @@ jobs:
           bench/run.sh torii
           bench/check.py bench/results/ci/torii.jsonl
 
+  # The static musl binaries the release tarballs carry, each built on its
+  # own architecture as the release workflow builds them, so a tag never
+  # finds a broken static build. On ARM64 the glibc binary the image ships is
+  # built and started too; build-test and the docker job cover x86-64's.
+  static:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust and musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add "$TARGET"
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.arch }}-musl
+
+      - name: Build
+        run: cargo build --locked --release -p torii --target "$TARGET"
+
+      - name: Check it's static and runs
+        run: |
+          bin="target/$TARGET/release/torii"
+          file "$bin"
+          file "$bin" | grep -q 'static' || { echo "$bin isn't statically linked" >&2; exit 1; }
+          .github/scripts/smoke.sh "$bin"
+
+      - name: The image's glibc binary builds and runs
+        if: matrix.arch == 'aarch64'
+        run: |
+          cargo build --locked --release -p torii
+          .github/scripts/smoke.sh target/release/torii
+
   # The oldest Rust that Cargo.toml's rust-version promises.
   msrv:
     runs-on: ubuntu-latest

@@ -10,14 +10,19 @@ services:
     networks: [torii-net]
 
   torii:
+    # The published image, for x86-64 and ARM64: `docker compose pull torii`
+    # fetches it. Set TORII_VERSION in .env to hold a version instead of
+    # latest. `docker compose up -d --build` builds it from this checkout
+    # instead, under the same name.
+    image: ghcr.io/letdown2491/torii:${TORII_VERSION:-latest}
     build:
       context: .
-      # Match the container user to your host user so the bind-mounted config is
-      # writable (dashboard Settings). Override with UID=/GID= in a .env if needed.
+      # The published image runs as 1000:1000. A local build matches the
+      # container user to your host user (UID/GID in .env) so the
+      # bind-mounted config is writable (dashboard Settings).
       args:
         UID: "${UID:-1000}"
         GID: "${GID:-1000}"
-    image: torii
     container_name: torii
     restart: unless-stopped
     depends_on: [tor]
