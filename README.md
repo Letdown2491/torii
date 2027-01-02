@@ -173,11 +173,22 @@ torii speaks the relay protocol strictly and stores every kind of event as it is
 - **Served to spec:** NIP-01 (including replaceable and addressable events, and empty filter lists matching nothing), NIP-09 (deletions, by the author only), NIP-11 (with CORS), NIP-40 (expiration), NIP-42 (sign-in, challenged on connect, with several keys on one connection), NIP-45 (counts), NIP-62 (requests to vanish, from anyone, members included, whether sent to torii or fetched from a follow's relays), NIP-67 (a `finish` hint on EOSE when nothing was left out), NIP-70 (protected events, and reposts that embed them) and NIP-77 (negentropy).
 - **Private by kind:** DMs (NIP-17 and NIP-59 gift wraps, including ephemeral ones, kind 21059) go only to their recipient, and NIP-04 DMs (kind 4) only to their sender and recipient. App data and drafts (NIP-78 kinds 78 and 30078, NIP-37 kinds 31234, 1234 and 10013) go only to their author, even to a member who has the event's id.
 - **Used for routing:** NIP-65 relay lists, NIP-02 follow lists and NIP-17 DM relay lists.
-- **Management:** the NIP-86 API, for the owner only, signed with NIP-98.
+- **Management:** the NIP-86 API, for the owner only, signed with NIP-98. See [Managing torii over NIP-86](#managing-torii-over-nip-86).
 - **Dashboard sign-in:** NIP-07 and NIP-46, signed with NIP-98.
 - **Deliberately not:** announcing itself through NIP-66, or open writes.
 
 NIP-11 advertises `supported_nips = [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86]`.
+
+### Managing torii over NIP-86
+
+The owner can manage torii from any NIP-86 client, at the relay's own URL. Every change applies at once and survives a restart.
+
+- **Members:** `listallowedpubkeys`, `allowpubkey` and `unallowpubkey` read and change the member list in `config.toml`, as the dashboard does. The owner can't be removed this way.
+- **Banned keys:** `banpubkey` (with an optional reason), `unbanpubkey` and `listbannedpubkeys`. A banned key stops being a member, and torii refuses every event it signed from any client, members re-sending it included, and from strangers in public mode. What it wrote before stays stored, since a ban isn't an erase, but public mode no longer serves it. Members who follow the key still get its new notes from other relays, since what they follow is their choice; ban a single event for anything torii shouldn't hold. A banned key can't be made a member again, over NIP-86 or in the dashboard, until `unbanpubkey` lifts the ban. NIP-86 suggests `allowpubkey` lift a ban by itself; torii asks for the extra step so a ban isn't undone by a slip.
+- **Banned events:** `banevent` (with an optional reason), `unbanevent` and `listbannedevents`. A banned event is deleted and refused from then on, whoever sends it and from other relays too. Lifting the ban doesn't bring it back, but it can be sent again. torii keeps no separate list of allowed events, so `allowevent` lifts a ban, as `unbanevent` does.
+- **The relay's details:** `changerelayname`, `changerelaydescription` and `changerelayicon` write `[relay_info]` in `config.toml`, and NIP-11 answers with them at once. An empty value clears one.
+
+Each ban list holds up to 10,000 entries, with reasons of up to 500 characters, in `bans.json` in the data folder. Roles, invite codes, moderation queues, kind lists and IP blocks aren't supported.
 
 ## Building and testing
 

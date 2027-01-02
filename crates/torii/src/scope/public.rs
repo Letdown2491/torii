@@ -102,6 +102,11 @@ impl View {
         {
             return false;
         }
+        // A banned key's events stay stored for members who follow them,
+        // but the relay no longer publishes them.
+        if self.pubkey_banned(&ev.pubkey) {
+            return false;
+        }
         if set.contains(&ev.pubkey) {
             return true;
         }
@@ -237,6 +242,9 @@ impl View {
         if self.names_torii(ev) {
             return Ok(Inbound::Vanish);
         }
+        if let Some(why) = self.ban_refuses(ev) {
+            return Err(why.into());
+        }
         let tagged: HashSet<PublicKey> = ev.tags.public_keys().collect();
         let too_many = || format!("blocked: at most {MAX_INBOUND_P} people tagged in one event");
         if k == kinds::GIFT_WRAP {
@@ -247,7 +255,8 @@ impl View {
             // connection signed in as.
             let mut silenced = false;
             for m in tagged.iter().filter(|p| set.contains(p)) {
-                for s in signed_in {
+                // A banned key can't send anyone a message here.
+                for s in signed_in.iter().filter(|s| !self.pubkey_banned(s)) {
                     if self.blocked(m, s) || self.muted(m, s) {
                         silenced = true;
                     } else if self.trusts(*m, *s) {

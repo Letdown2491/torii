@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nostr::prelude::*;
 
 mod archive;
+mod bans;
 mod mutes;
 mod public;
 mod threads;
 mod vanish;
 mod wot;
 
+pub use bans::MAX_REASON;
 pub use public::{Inbound, PUBLIC_LIMIT};
 pub use wot::TrustMode;
 
@@ -322,6 +324,9 @@ pub struct View {
     /// Requests to vanish (see vanish.rs).
     vanish_setup: vanish::Setup,
     vanished: RwLock<vanish::Vanished>,
+    /// The owner's ban lists (see bans.rs), and where they're saved.
+    bans: RwLock<bans::Bans>,
+    bans_file: bans::File,
     /// Per member, replies and comments torii fetched for conversations the
     /// member is in: readable by that member though not entitled. Replaced,
     /// never changed in place, so a read takes one snapshot.
@@ -428,6 +433,8 @@ impl View {
             mutes: RwLock::default(),
             vanish_setup: std::sync::OnceLock::new(),
             vanished: RwLock::default(),
+            bans: RwLock::default(),
+            bans_file: std::sync::Mutex::default(),
             public: RwLock::default(),
             threads: RwLock::default(),
             threads_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -892,6 +899,9 @@ impl View {
         if let Some(g) = self.vanish_gate(ev) {
             return vanish_answer(g);
         }
+        if let Some(why) = self.ban_refuses(ev) {
+            return Saved::Rejected(why.into());
+        }
         if ev.kind.is_ephemeral() {
             return Saved::New;
         }
@@ -916,6 +926,10 @@ impl View {
         }
         if let Some(g) = self.vanish_gate(ev) {
             done(vanish_answer(g));
+            return false;
+        }
+        if let Some(why) = self.ban_refuses(ev) {
+            done(Saved::Rejected(why.into()));
             return false;
         }
         if ev.kind.is_ephemeral() {
@@ -952,6 +966,7 @@ impl View {
             || torii_store::expired(ev, Timestamp::now().as_secs())
             || !self.worth_keeping(ev)
             || self.vanish_gate(ev).is_some()
+            || self.event_banned(&ev.id)
         {
             return Ingested::Skipped;
         }

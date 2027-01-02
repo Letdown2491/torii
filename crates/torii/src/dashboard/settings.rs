@@ -203,6 +203,29 @@ impl Settings {
         Ok(())
     }
 
+    /// Refuse to add a key the owner banned (NIP-86 `banpubkey`), so a ban
+    /// isn't undone by accident. A banned key already in the file, put back
+    /// by hand, stays: the form only lists what's there.
+    pub fn check_bans(
+        &self,
+        cfg: &Config,
+        banned: impl Fn(&PublicKey) -> bool,
+    ) -> Result<(), String> {
+        let now = cfg.member_keys();
+        for m in self.members.iter().flatten() {
+            let Ok(pk) = PublicKey::parse(&m.pubkey) else {
+                continue;
+            };
+            if banned(&pk) && !now.contains(&pk) {
+                return Err(format!(
+                    "{} is banned from this relay; lift the ban first (NIP-86 unbanpubkey) to make them a member",
+                    m.pubkey
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Write the form into the config document. `cfg` is the config in
     /// effect, for what the form keeps of it.
     pub fn apply(&self, doc: &mut DocumentMut, cfg: &Config) {

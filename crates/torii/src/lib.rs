@@ -74,6 +74,13 @@ impl LiveEvent {
     }
 }
 
+/// What [`AppState::save_config`] did with a saved change.
+pub enum ConfigSaved {
+    Applied,
+    /// Written, but the file doesn't load, for this reason.
+    Kept(anyhow::Error),
+}
+
 pub struct AppState {
     pub view: Arc<View>,
     /// Wakes the committer thread: members' saves queued with nobody
@@ -150,6 +157,23 @@ impl AppState {
         let cfg = self.settings.reload()?;
         self.apply(&cfg);
         Ok(())
+    }
+
+    /// Write a change to the config file and put it into effect, as the
+    /// dashboard's settings and NIP-86 do. [`ConfigSaved::Kept`] means the file
+    /// was written but doesn't apply, so the settings in effect stay.
+    pub fn save_config(
+        &self,
+        change: impl FnOnce(&mut toml_edit::DocumentMut),
+    ) -> anyhow::Result<ConfigSaved> {
+        config::edit(&self.config_path, |doc| {
+            change(doc);
+            Ok(())
+        })?;
+        Ok(match self.apply_config() {
+            Ok(()) => ConfigSaved::Applied,
+            Err(e) => ConfigSaved::Kept(e),
+        })
     }
 
     /// Move the store to a new `data_dir`, or give it a new `map_size_gb`,
@@ -653,6 +677,9 @@ fn move_data_dir(
         failed(std::ffi::OsStr::new(profile::REPUTATION_FILE), &e);
     }
     view.relocate_vanished(to.join(VANISHED_FILE));
+    if let Err(e) = view.relocate_bans(to.join(BANS_FILE)) {
+        failed(std::ffi::OsStr::new(BANS_FILE), &e);
+    }
     if let Err(e) = personal::save_atomic(&personal.trust_path(), &view.trust_json()) {
         failed(std::ffi::OsStr::new(personal::TRUST), &e);
     }
@@ -700,6 +727,8 @@ fn put_data_dir_back(path: &std::path::Path, old: &std::path::Path) -> String {
 
 /// The requests to vanish torii honours (see scope/vanish.rs).
 const VANISHED_FILE: &str = "vanished.json";
+/// The owner's ban lists (see scope/bans.rs).
+const BANS_FILE: &str = "bans.json";
 
 /// Logs go to stderr, one line each, with a timestamp and level. `RUST_LOG`
 /// picks what's shown, per module (`RUST_LOG=torii::outbox=debug`);
@@ -820,6 +849,10 @@ async fn run() -> anyhow::Result<()> {
         own: own.clone(),
     }) {
         personal::set_aside(&vanished, "not the expected JSON");
+    }
+    let bans = cfg.data_dir.join(BANS_FILE);
+    if !view.setup_bans(bans.clone()) {
+        personal::set_aside(&bans, "not the expected JSON");
     }
     let outbox = Arc::new(outbox::Outbox::new(
         view.clone(),

@@ -944,27 +944,27 @@ async fn settings(
         Ok(p) => p,
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
     };
-    if let Err(e) = form.check() {
+    if let Err(e) = form
+        .check()
+        .and_then(|()| form.check_bans(&cfg, |pk| d.app.view.pubkey_banned(pk)))
+    {
         return text_error(StatusCode::BAD_REQUEST, &e);
     }
-    save(&d, &cfg, |doc| form.apply(doc, &cfg))
+    save(&d, |doc| form.apply(doc, &cfg))
 }
 
 /// Write a change to the config file and put it into effect, as Settings
 /// and the quick toggles do.
-fn save(d: &Dash, cfg: &Config, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Response {
-    if let Err(e) = config::edit(&cfg.path, |doc| {
-        change(doc);
-        Ok(())
-    }) {
-        return text_error(
+fn save(d: &Dash, change: impl FnOnce(&mut toml_edit::DocumentMut)) -> Response {
+    match d.app.save_config(change) {
+        Err(e) => text_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("could not write config: {e}"),
-        );
-    }
-    match d.app.apply_config() {
-        Ok(()) => json_ok(json!({"status": "applied", "note": "applied live"})),
-        Err(e) => json_ok(json!({
+        ),
+        Ok(crate::ConfigSaved::Applied) => {
+            json_ok(json!({"status": "applied", "note": "applied live"}))
+        }
+        Ok(crate::ConfigSaved::Kept(e)) => json_ok(json!({
             "status": "saved",
             "note": format!(
                 "saved to the config file, but it can't be applied ({e}), so torii keeps \
@@ -982,7 +982,7 @@ async fn quick(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (cfg, _) = match d.require(&headers, Role::Owner) {
+    let (_, _) = match d.require(&headers, Role::Owner) {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -997,7 +997,7 @@ async fn quick(
     let Ok(b) = serde_json::from_slice::<Body>(&body[..body.len().min(1 << 10)]) else {
         return text_error(StatusCode::BAD_REQUEST, "bad request: unknown toggle");
     };
-    save(&d, &cfg, |doc| b.key.set(doc, b.on))
+    save(&d, |doc| b.key.set(doc, b.on))
 }
 
 /// The Network Access panel: which host interface the port is published on.

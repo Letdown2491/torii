@@ -102,7 +102,7 @@ fn switch(d: &Dash, headers: &HeaderMap, body: &[u8]) -> Response {
                 "you aren't listed under [[members]], so there's nothing to opt in",
             );
         }
-        return save(d, &cfg, |doc| {
+        return save(d, |doc| {
             config::set_member_flag(doc, &pk, "public", on);
         });
     }
@@ -114,7 +114,7 @@ fn switch(d: &Dash, headers: &HeaderMap, body: &[u8]) -> Response {
         return text_error(StatusCode::BAD_REQUEST, "bad request");
     };
     if !on {
-        return save(d, &cfg, |doc| {
+        return save(d, |doc| {
             config::table(doc, "public")["enabled"] = toml_edit::value(false);
         });
     }
@@ -130,7 +130,7 @@ fn switch(d: &Dash, headers: &HeaderMap, body: &[u8]) -> Response {
     let docker = !std::env::var("TORII_ENV_FILE")
         .unwrap_or_default()
         .is_empty();
-    save(d, &cfg, |doc| {
+    save(d, |doc| {
         let t = config::table(doc, "public");
         t["enabled"] = toml_edit::value(true);
         t["domain"] = toml_edit::value(domain.clone());
