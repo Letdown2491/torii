@@ -269,7 +269,10 @@ impl View {
             } else if signed_in.is_empty() {
                 Err("auth-required: sign in to send a direct message here".into())
             } else {
-                Err("blocked: only people its recipient trusts may send them messages here".into())
+                Err(
+                    "restricted: only people its recipient trusts may send them messages here"
+                        .into(),
+                )
             };
         }
         if self.access.admit(ev.pubkey).is_some() {
