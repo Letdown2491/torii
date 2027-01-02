@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.43.1 (2027-01-02)
+
+A bug fix release.
+
+Changes:
+
+- **A refused gift wrap now says `restricted:` (#145).** In public mode, a gift wrap sent by a connection signed in with a key its recipient doesn't trust was refused with `blocked:`. It now gets `restricted:`, the NIP-42 prefix for a signed-in key that isn't allowed, so a client that signed in with the wrap's one-time key can tell it should sign in as its user instead. The wrap is accepted once it does.
+
 ## v0.43.0 (2027-01-02)
 
 A feature release: torii now shows which people you follow it can't reach, skips relays that trusted NIP-66 monitors report offline, retries failed deliveries, takes more NIP-86 management methods, and ships static binaries and Docker images for x86-64 and ARM64.
