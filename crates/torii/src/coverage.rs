@@ -3,9 +3,9 @@
 //!
 //! It is built only from what torii already knows, and sends nothing: the
 //! follows' relay lists in the store, the rule ingest routes by
-//! ([`feed_relays`]), this generation's relay profile (deliveries, and
-//! relays that answered a feed REQ with CLOSED), the pool's failed dials,
-//! and the saved reputation.
+//! ([`Pick`]), this generation's relay profile (deliveries, and relays that
+//! answered a feed REQ with CLOSED), the pool's failed dials, the saved
+//! reputation, and the relay monitors' verdicts the routing in effect used.
 //!
 //! A follow is covered when at least one relay torii reads them from works,
 //! partly covered when others of those relays don't, and unreachable when
@@ -18,6 +18,7 @@ use nostr::prelude::*;
 use serde::Serialize;
 
 use crate::AppState;
+use crate::monitors::{Routed, SLOW_MS};
 use crate::profile::RelayStat;
 
 /// How many of an author's own relays the feed reads them from.
@@ -25,23 +26,52 @@ pub const RELAYS_PER_AUTHOR: usize = 2;
 /// The most unreachable follows named in a report; the counts cover all.
 pub const NAMED_MAX: usize = 200;
 
-/// The relays the feed reads an author from, out of their usable write
-/// relays: the first few, skipping those `dead` says deliver nothing while
-/// `avoid` is on. An author whose relays are all dead keeps them, so they
-/// are still sampled and can recover.
-pub fn feed_relays(usable: Vec<String>, avoid: bool, dead: impl Fn(&str) -> bool) -> Vec<String> {
-    if avoid {
-        let live: Vec<String> = usable
-            .iter()
-            .filter(|u| !dead(u))
-            .take(RELAYS_PER_AUTHOR)
-            .cloned()
-            .collect();
-        if !live.is_empty() {
-            return live;
-        }
+/// How routing picks the relays the feed reads an author from. Routing and
+/// coverage both go through it, so they agree.
+pub struct Pick<D: Fn(&str) -> bool> {
+    /// `[ingest] avoid_dead_relays`.
+    pub avoid: bool,
+    /// Whether the saved reputation says a relay delivers next to nothing.
+    pub dead: D,
+    /// What the routing in effect took from the relay monitors.
+    pub monitors: Routed,
+}
+
+impl<D: Fn(&str) -> bool> Pick<D> {
+    /// An author's usable relays, less those the trusted monitors say are
+    /// offline. Routing never dials those for the feed.
+    pub fn reachable(&self, usable: Vec<String>) -> Vec<String> {
+        usable
+            .into_iter()
+            .filter(|u| !self.monitors.skipped.contains(u))
+            .collect()
     }
-    usable.into_iter().take(RELAYS_PER_AUTHOR).collect()
+
+    /// The relays the feed reads an author from, out of their reachable
+    /// write relays: the first few, skipping those `dead` says deliver
+    /// nothing while `avoid` is on. An author whose relays are all dead
+    /// keeps them, so they are still sampled and can recover. Relays the
+    /// monitors report fast come first and slow ones last, keeping the
+    /// author's own order otherwise, so without monitors nothing moves.
+    pub fn feed_relays(&self, mut usable: Vec<String>) -> Vec<String> {
+        usable.sort_by_key(|u| match self.monitors.rtt.get(u) {
+            Some(ms) if *ms <= SLOW_MS => 0,
+            None => 1,
+            Some(_) => 2,
+        });
+        if self.avoid {
+            let live: Vec<String> = usable
+                .iter()
+                .filter(|u| !(self.dead)(u))
+                .take(RELAYS_PER_AUTHOR)
+                .cloned()
+                .collect();
+            if !live.is_empty() {
+                return live;
+            }
+        }
+        usable.into_iter().take(RELAYS_PER_AUTHOR).collect()
+    }
 }
 
 /// How one relay is doing for the feed, as far as torii can tell.
@@ -70,6 +100,9 @@ pub enum Reason {
     Silent,
     /// A mix of the three above.
     Dead,
+    /// The trusted relay monitors (NIP-66) say all their relays are
+    /// offline, so torii doesn't dial them.
+    MonitorsOffline,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,11 +114,10 @@ pub enum Cover {
 
 /// Classify one follow. `usable` is None without a relay list, else their
 /// usable write relays.
-pub fn classify(
+pub fn classify<D: Fn(&str) -> bool>(
     usable: Option<Vec<String>>,
-    avoid: bool,
+    pick: &Pick<D>,
     health: impl Fn(&str) -> Health,
-    dead: impl Fn(&str) -> bool,
 ) -> Cover {
     let Some(usable) = usable else {
         return Cover::Unreachable(Reason::NoRelayList);
@@ -93,7 +125,12 @@ pub fn classify(
     if usable.is_empty() {
         return Cover::Unreachable(Reason::NoUsableRelays);
     }
-    let read: Vec<Health> = feed_relays(usable, avoid, dead)
+    let reachable = pick.reachable(usable);
+    if reachable.is_empty() {
+        return Cover::Unreachable(Reason::MonitorsOffline);
+    }
+    let read: Vec<Health> = pick
+        .feed_relays(reachable)
         .iter()
         .map(|u| health(u))
         .collect();
@@ -175,7 +212,11 @@ pub fn report(state: &Arc<AppState>, member: PublicKey) -> Report {
         .map(|s| (s.url.clone(), s))
         .collect();
     let rep = &state.reputation;
-    let dead = |u: &str| rep.is_empty(u);
+    let pick = Pick {
+        avoid: cfg.ingest.avoid_dead_relays,
+        dead: |u: &str| rep.is_empty(u),
+        monitors: state.monitors.routed(),
+    };
     let health = |u: &str| -> Health {
         let st = stats.get(u);
         if st.is_some_and(|s| s.events > 0) {
@@ -190,14 +231,13 @@ pub fn report(state: &Arc<AppState>, member: PublicKey) -> Report {
             Health::Ok
         }
     };
-    let avoid = cfg.ingest.avoid_dead_relays;
     let mut missing: Vec<(PublicKey, Reason)> = Vec::new();
     for f in follows {
         let usable = view.latest(f, Kind::RelayList).map(|ev| {
             let (_, write) = crate::outbox::parse_relay_list(&ev);
             crate::net::relay_targets(&state.own, write)
         });
-        match classify(usable, avoid, health, dead) {
+        match classify(usable, &pick, health) {
             Cover::Covered => out.covered += 1,
             Cover::Partly => out.partly += 1,
             Cover::Unreachable(r) => {
@@ -250,8 +290,12 @@ mod tests {
             "wss://quiet" => Health::Silent,
             _ => Health::Ok,
         };
-        let dead = |u: &str| u == "wss://quiet";
-        let c = |us: Option<Vec<String>>, avoid| classify(us, avoid, health, dead);
+        let pick = |avoid| Pick {
+            avoid,
+            dead: |u: &str| u == "wss://quiet",
+            monitors: Routed::default(),
+        };
+        let c = |us: Option<Vec<String>>, avoid| classify(us, &pick(avoid), health);
         assert_eq!(c(None, true), Cover::Unreachable(Reason::NoRelayList));
         assert_eq!(
             c(urls(&[]), true),
@@ -284,6 +328,54 @@ mod tests {
         assert_eq!(
             c(urls(&["wss://quiet"]), true),
             Cover::Unreachable(Reason::Silent)
+        );
+    }
+
+    #[test]
+    fn monitors_rule_relays_out_and_order_the_rest() {
+        let monitors = Routed {
+            skipped: ["wss://gone".to_string()].into(),
+            rtt: [
+                ("wss://fast".to_string(), 80),
+                ("wss://slow".to_string(), 4000),
+            ]
+            .into(),
+        };
+        let pick = Pick {
+            avoid: true,
+            dead: |u: &str| u == "wss://quiet",
+            monitors,
+        };
+        let c = |us: &[&str]| classify(urls(us), &pick, |_: &str| Health::Ok);
+        // A relay the monitors say is offline isn't read; the others are.
+        assert_eq!(
+            pick.feed_relays(pick.reachable(urls(&["wss://gone", "wss://a"]).unwrap())),
+            vec!["wss://a".to_string()]
+        );
+        assert_eq!(c(&["wss://gone", "wss://a"]), Cover::Covered);
+        // With all of them ruled out, the follow is unreachable, and why.
+        assert_eq!(
+            c(&["wss://gone"]),
+            Cover::Unreachable(Reason::MonitorsOffline)
+        );
+        // Fast relays first, unknown ones in the author's order, slow last.
+        assert_eq!(
+            pick.feed_relays(urls(&["wss://slow", "wss://a", "wss://fast"]).unwrap()),
+            vec!["wss://fast".to_string(), "wss://a".to_string()]
+        );
+        assert_eq!(
+            pick.feed_relays(urls(&["wss://slow", "wss://quiet", "wss://b"]).unwrap()),
+            vec!["wss://b".to_string(), "wss://slow".to_string()]
+        );
+        // Without monitors, the author's order stands.
+        let plain = Pick {
+            avoid: false,
+            dead: |_: &str| false,
+            monitors: Routed::default(),
+        };
+        assert_eq!(
+            plain.feed_relays(urls(&["wss://slow", "wss://a", "wss://fast"]).unwrap()),
+            vec!["wss://slow".to_string(), "wss://a".to_string()]
         );
     }
 }

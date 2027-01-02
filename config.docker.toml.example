@@ -59,6 +59,9 @@ max_conns_per_ip = 32
   # Where profiles, follow lists and relay lists are looked up. Unset means
   # torii's defaults (purplepag.es, nos.lol and relay.primal.net).
   # relays = ["wss://purplepag.es", "wss://nos.lol", "wss://relay.primal.net"]
+  # Relay monitors you trust (NIP-66); empty means off. README's "Relay
+  # monitors" explains what they do.
+  # monitors = ["npub1..."]
 
 [ingest]
   # Unset means the default content set; the dashboard's Aggregator tab

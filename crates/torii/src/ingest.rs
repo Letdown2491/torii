@@ -81,6 +81,9 @@ pub struct Ingest {
     current: Mutex<BTreeSet<PublicKey>>,
     /// The current feed routing, for reconcile passes.
     routing: Mutex<Routing>,
+    /// The feed's relays the monitors were last asked about, and those of
+    /// them routing may skip (all but members' own).
+    candidates: Mutex<(Vec<String>, Vec<String>)>,
     reconciling: AtomicBool,
 }
 
@@ -105,6 +108,7 @@ impl Ingest {
             generation: Mutex::new(JoinSet::new()),
             current: Mutex::default(),
             routing: Mutex::default(),
+            candidates: Mutex::default(),
             reconciling: AtomicBool::new(false),
         })
     }
@@ -126,6 +130,7 @@ impl Ingest {
         }
         tokio::spawn(sample_reputation(self.state.clone()));
         tokio::spawn(self.clone().reconcile_loop());
+        tokio::spawn(self.clone().monitor_loop());
         // Whether subscriptions are running, so a pause stops them once and
         // a resume restarts them.
         let (mut first, mut running, mut wot) = (true, false, false);
@@ -359,15 +364,23 @@ impl Ingest {
         }
         tracing::info!("ingest: prefetched {fetched} relay-list and profile events");
 
-        let feed = self.feed_routing(&authors, &disc);
-        let inbox = self.member_routing(&members, |pk| {
-            let (read, _) = self.relay_list(pk);
-            read.into_iter().take(MAX_READ_RELAYS).collect()
-        });
         let mut dm_lists = HashMap::new();
         for m in &members {
             dm_lists.insert(*m, self.state.outbox.dm_relays(*m).await);
         }
+        // Each author's usable write relays, read once for the monitors'
+        // candidates and for routing.
+        let writes: Vec<(PublicKey, Vec<String>)> = authors
+            .iter()
+            .map(|a| (*a, self.usable(self.relay_list(*a).1)))
+            .collect();
+        self.consult_monitors(&cfg, &members, &dm_lists, &writes)
+            .await;
+        let feed = self.feed_routing(writes, &disc);
+        let inbox = self.member_routing(&members, |pk| {
+            let (read, _) = self.relay_list(pk);
+            read.into_iter().take(MAX_READ_RELAYS).collect()
+        });
         let dms = self.member_routing(&members, |pk| {
             dm_lists
                 .get(&pk)
@@ -512,33 +525,110 @@ impl Ingest {
         crate::outbox::parse_relay_list(&ev)
     }
 
+    /// Ask the trusted relay monitors (NIP-66) about the source relays this
+    /// routing could use, when due, and settle which of them it skips.
+    /// Members' own relays (write, read and DM) and the discovery relays are
+    /// never candidates: monitors only steer the fleet of follows' relays.
+    async fn consult_monitors(
+        &self,
+        cfg: &Config,
+        members: &[PublicKey],
+        dm_lists: &HashMap<PublicKey, Vec<String>>,
+        writes: &[(PublicKey, Vec<String>)],
+    ) {
+        let disc = cfg.discovery_relays();
+        let mut own: HashSet<String> = self.usable(disc.clone()).into_iter().collect();
+        for m in members {
+            let (read, write) = self.relay_list(*m);
+            let dm = dm_lists.get(m).cloned().unwrap_or_default();
+            own.extend(self.usable(read.into_iter().chain(write).chain(dm).collect()));
+        }
+        // Members' write relays are asked about too, for the Sources tab,
+        // but never skipped. The relays most authors use come first, so a
+        // capped refresh covers them.
+        let mut uses: HashMap<&String, usize> = HashMap::new();
+        for u in writes.iter().flat_map(|(_, urls)| urls) {
+            *uses.entry(u).or_default() += 1;
+        }
+        let mut asked: Vec<String> = uses.keys().map(|u| (*u).clone()).collect();
+        asked.sort_by(|a, b| uses[b].cmp(&uses[a]).then_with(|| a.cmp(b)));
+        let candidates: Vec<String> = asked
+            .iter()
+            .filter(|u| !own.contains(*u))
+            .cloned()
+            .collect();
+        let monitors = &self.state.monitors;
+        monitors
+            .refresh(&cfg.monitors_used(), &plausible(&disc), &asked, false)
+            .await;
+        let (routed, set_aside) = monitors.decide(&candidates);
+        if set_aside {
+            tracing::warn!(
+                "monitors: the trusted monitors say most of the {} source relays are offline; ignoring them this round",
+                candidates.len()
+            );
+        } else if !routed.skipped.is_empty() {
+            tracing::info!(
+                "monitors: skipping {} source relay(s) the trusted monitors report offline",
+                routed.skipped.len()
+            );
+        }
+        monitors.set_routed(routed);
+        *self.candidates.locked() = (asked, candidates);
+    }
+
+    /// Refresh the monitors' reports hourly, and route again when what they
+    /// say changes which relays are skipped.
+    async fn monitor_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(crate::monitors::REFRESH).await;
+            let cfg = self.conf();
+            let keys = cfg.monitors_used();
+            if keys.is_empty() || cfg.ingest.paused {
+                continue;
+            }
+            let (asked, candidates) = self.candidates.locked().clone();
+            let monitors = &self.state.monitors;
+            let disc = plausible(&cfg.discovery_relays());
+            monitors.refresh(&keys, &disc, &asked, true).await;
+            if monitors.decide(&candidates).0.skipped != monitors.routed().skipped {
+                tracing::info!("monitors: the monitors' verdicts changed; routing again");
+                self.state.wake.resolve.notify_one();
+            }
+        }
+    }
+
     /// Each author's declared write relays (two usable ones, skipping dead
-    /// weight), or the discovery relays for authors with no kind:10002. An
+    /// weight and relays the monitors report offline, fast ones first), or
+    /// the discovery relays for authors with no usable kind:10002 relay. An
     /// author whose relays are all dead weight keeps them, so they're still
     /// sampled and can recover, and is asked about on the discovery relays
     /// too, where copies of their notes may turn up.
-    fn feed_routing(&self, authors: &BTreeSet<PublicKey>, disc: &[String]) -> Routing {
-        let avoid = self.conf().ingest.avoid_dead_relays;
+    fn feed_routing(&self, writes: Vec<(PublicKey, Vec<String>)>, disc: &[String]) -> Routing {
         let rep = &self.state.reputation;
-        let pick = |urls: Vec<String>| coverage::feed_relays(urls, avoid, |u| rep.is_empty(u));
+        let pick = coverage::Pick {
+            avoid: self.conf().ingest.avoid_dead_relays,
+            dead: |u: &str| rep.is_empty(u),
+            monitors: self.state.monitors.routed(),
+        };
         let mut routing: Routing = HashMap::new();
         let mut uncovered = 0;
-        for a in authors {
-            let (_, write) = self.relay_list(*a);
-            let mut usable = self.usable(write);
+        for (a, write) in writes {
+            let mut usable = pick.reachable(write);
             if usable.is_empty() {
                 usable = self.usable(disc.to_vec());
             }
-            let all_dead = avoid && !usable.is_empty() && usable.iter().all(|u| rep.is_empty(u));
-            let mut picked = pick(usable);
+            let all_dead =
+                pick.avoid && !usable.is_empty() && usable.iter().all(|u| rep.is_empty(u));
+            let mut picked = pick.feed_relays(usable);
             if all_dead {
                 uncovered += 1;
-                picked.extend(pick(self.usable(disc.to_vec())));
+                picked.extend(pick.feed_relays(self.usable(disc.to_vec())));
             }
             for url in picked {
                 let authors = routing.entry(url).or_default();
-                if !authors.contains(a) {
-                    authors.push(*a);
+                if !authors.contains(&a) {
+                    authors.push(a);
                 }
             }
         }

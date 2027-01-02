@@ -132,8 +132,8 @@ Every member gets:
 The owner also gets:
 
 - **Overview switches:** whether torii routes over Tor, filters inboxes by web of trust, or has paused fetching, flipped right there, and the public mode switch.
-- **Sources:** every relay torii reads from and how much each delivers, what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now. The owner's Feed coverage sits here rather than on Relays. It covers the owner's own follows, like everyone else's, since members' follows are their own.
-- **Settings** (in the account menu): members, which kinds torii gathers, retention, network access, and the switches for the web-of-trust filter, thread completion and the rest. Every change applies straight away.
+- **Sources:** every relay torii reads from and how much each delivers, what your trusted relay monitors say about it (when you list any), what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now. The owner's Feed coverage sits here rather than on Relays. It covers the owner's own follows, like everyone else's, since members' follows are their own.
+- **Settings** (in the account menu): members, which kinds torii gathers, retention, network access, the discovery relays and relay monitors, and the switches for the web-of-trust filter, thread completion and the rest. Every change applies straight away.
 
 The owner is the key set as `owner` under `[dashboard]` in the config, or the first member listed if that's empty.
 
@@ -175,9 +175,22 @@ torii speaks the relay protocol strictly and stores every kind of event as it is
 - **Used for routing:** NIP-65 relay lists, NIP-02 follow lists and NIP-17 DM relay lists.
 - **Management:** the NIP-86 API, for the owner only, signed with NIP-98. See [Managing torii over NIP-86](#managing-torii-over-nip-86).
 - **Dashboard sign-in:** NIP-07 and NIP-46, signed with NIP-98.
+- **Read, optionally:** NIP-66 relay monitors' reports, to skip follows' relays they say are offline. See [Relay monitors](#relay-monitors).
 - **Deliberately not:** announcing itself through NIP-66, or open writes.
 
 NIP-11 advertises `supported_nips = [1, 9, 11, 40, 42, 45, 62, 67, 70, 77, 86]`.
+
+### Relay monitors
+
+NIP-66 monitors check relays and publish what they find: whether a relay is up, and how fast it answers. If you list monitors you trust under `[discovery] monitors` (npubs or hex keys, up to 16, or in Settings next to the discovery relays), torii asks the discovery relays hourly for those monitors' reports on the relays your follows publish to, and uses them in three ways:
+
+- **Dead relays aren't dialled.** torii skips a follow's relay when every trusted monitor that reports on it says it's offline, and reads that follow from the discovery relays instead. A monitor says a relay is offline when its newest report on it is fresh but has no round-trip time, and the monitor announces (kind 10166) that it checks connections, or when it has stopped reporting on that relay while still publishing about others. A report counts as fresh for three times the frequency the monitor announces, or a day if it announces none.
+- **Fast relays come first.** Among a follow's relays, those the monitors report as answering within a second are read before the rest, and slow ones last. Otherwise the follow's own order stands.
+- **Sources shows their view** next to torii's own numbers, and Feed coverage names follows whose relays the monitors all report offline.
+
+A relay no monitor mentions is never skipped, nor are members' own relays (their outbox, inbox and DM relays) or the discovery relays. If the monitors would have torii skip more than three quarters of the relays it reads from, it ignores them for that round. No monitors are listed by default, and with none, torii fetches nothing. The discovery relays need to carry the monitors' reports: a monitor names the relays it publishes to in its relay list (kind 10002), and adding one of them as a discovery relay will do.
+
+Asking about those relays tells the discovery relays which relays torii reads from, much as looking up relay lists already tells them whom you follow. The requests go only to your discovery relays, over Tor when Tor is on. torii never publishes monitor events, or announces itself, through NIP-66.
 
 ### Managing torii over NIP-86
 

@@ -125,6 +125,9 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     let acts = &r["actions"];
     assert!(acts["relays"].as_str().unwrap().contains("published"), "the relay list wasn't published: {acts}");
     assert!(acts["settings"].as_str().unwrap().starts_with('✓'), "settings didn't save: {acts}");
+    assert_eq!(acts["monitorsColumn"], true, "Sources has no monitors column once one is set: {acts}");
+    let saved = std::fs::read_to_string(t.config_path()).unwrap();
+    assert!(saved.contains(&format!("monitors = [\"{}\"]", pk(&owner))), "the relay monitor wasn't saved:\n{saved}");
     assert!(acts["export"].as_str().unwrap().ends_with(".jsonl"), "no export: {acts}");
     assert_eq!(acts["publicSetup"], true, "\"set up\" didn't open the public card: {acts}");
     assert_eq!(acts["paused"], true, "the pause tile didn't turn on: {acts}");
