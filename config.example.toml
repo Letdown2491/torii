@@ -104,7 +104,7 @@ global_max_gb = 10
 
 # Regular kinds to never age-prune (pin permanently), regardless of their tier.
 # Empty by default. The dashboard's Retention tab sets this per tier via the
-# "keep forever" checkboxes. e.g. keep_forever = [30023, 30818] pins articles + wiki.
+# "keep forever" checkboxes. e.g. keep_forever = [9802, 1337] pins highlights and code.
 keep_forever = []
 
 # Age tiers. With none set, these defaults apply; the dashboard's Retention tab

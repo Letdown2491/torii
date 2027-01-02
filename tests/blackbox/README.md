@@ -48,6 +48,7 @@ CI runs the whole suite on every push and pull request, with `TORII_UI_TESTS=1` 
 | `pool.rs` | One connection per relay is reused for many events, and a relay that refuses connections isn't redialed for each one |
 | `profile.rs` | The owner's per-relay feed numbers (authors, events, last delivery, dead weight), and routing that skips relays a saved reputation shows deliver nothing, while keeping an author whose relays are all dead |
 | `coverage.rs` | Feed coverage: each member's follows classed as covered or unreachable (no relay list, a relay that's down, a relay that refuses with CLOSED), the Overview's count, and one member never seeing another's follows |
+| `monitors.rs` | Relay monitors (NIP-66): a follow's relay a trusted monitor reports offline isn't dialled and the follow is looked for on the discovery relays, an untrusted key's reports count for nothing, a member's own relay is read whatever the monitors say, Feed coverage and Sources show it, and removing the monitors brings the relay back live |
 | `negentropy.rs` | A NIP-77 reconcile fetches an event the live feed missed, the relay table shows which relays can do NIP-77, and one that can't is asked once and then left alone |
 | `hydrate.rs` | Notes a follow's reply, quote, repost or `nostr:` link points at, and notes a member bookmarks publicly or privately, are fetched from their hints and readable by id; saved private bookmarks are fetched at startup. The author's profile too |
 | `threads.rs` | Replies under a member's note become readable to that member alone and survive a restart; a mention brings its own replies but not a thread it merely claims; comments on a member's article are fetched by address, readable to the author only, and kept past retention |
@@ -86,7 +87,6 @@ TORII_BIN=$PWD/tests/blackbox/image-torii.sh cargo test --manifest-path tests/bl
 ```
 
 It shares the host's network and `/tmp` with the container. `TORII_IMAGE` picks another image, and `TORII_CONTAINER` picks Docker or Podman.
-
 
 ## The soak test
 
