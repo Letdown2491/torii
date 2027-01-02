@@ -1,8 +1,14 @@
 # Changelog
 
-## v0.43.0 (unreleased)
+## v0.43.0 (2027-01-02)
 
-A release that closes the remaining open issues.
+A feature release: torii now shows which people you follow it can't reach, skips relays that trusted NIP-66 monitors report offline, retries failed deliveries, takes more NIP-86 management methods, and ships static binaries and Docker images for x86-64 and ARM64.
+
+**What to do.**
+
+- **Docker:** `docker-compose.yml` now runs the published image. Run `docker compose pull torii`, then `docker compose up -d`. If your UID or GID isn't 1000, keep building locally with `docker compose up -d --build`. The image no longer has a shell, so `docker compose exec torii sh` stops working.
+- **Release binaries:** the glibc x86-64 tarball is gone. Download `torii-v0.43.0-x86_64-linux-musl.tar.gz` or `torii-v0.43.0-aarch64-linux-musl.tar.gz` instead. These static builds answer queries about 20% slower, so build from source or use the Docker image if that matters to you.
+- **The store is unchanged:** 0.42's data folder opens as it is.
 
 Changes:
 
