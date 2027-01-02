@@ -22,14 +22,34 @@ The compose file starts torii with a Tor sidecar. The sidecar gives torii an oni
 cp config.docker.toml.example config.docker.toml   # then add your npub under [[members]]
 cp .env.example .env                                # your UID and GID, and where to publish the port
 docker network create nostr-shared                  # once; see below
-docker compose up -d --build
+docker compose pull torii                           # the published image
+docker compose up -d
 ```
+
+The image is published at `ghcr.io/letdown2491/torii` for x86-64 and ARM64 (a Raspberry Pi 4 or 5 on a 64-bit OS, or an ARM server), and Docker picks the right one. Compose runs `latest`; set `TORII_VERSION` in `.env` to hold a version. To build the image from your checkout instead, run `docker compose up -d --build`. Build it yourself too if your user's UID or GID isn't 1000, since the published image runs as 1000:1000 and a local build takes yours from `.env`.
 
 The dashboard is then at `http://127.0.0.1:3334/`, and so is the relay for clients on the same machine. The dashboard's Overview shows your onion address once Tor has published it; give it to the people you trust, or add it to clients on other devices. To reach torii over your LAN or Tailscale instead, set `TORII_BIND` in `.env`.
 
 `config.docker.toml` and `.env` are yours to edit, and git ignores them. The dashboard's Settings write to `config.docker.toml` too. Create `.env` even if you keep its defaults: the compose file mounts it, and without it Docker makes an empty folder in its place, so the dashboard can't change the bind.
 
 `nostr-shared` is a Docker network for other containers on the same host, such as a nostr client, to reach torii at `ws://torii:3334` without publishing it anywhere. Create it once even if you don't use it, or remove it from `docker-compose.yml`.
+
+## Run a release binary
+
+Each [release](https://github.com/Letdown2491/torii/releases) has a static Linux binary for x86-64 and for ARM64 (a Raspberry Pi 4 or 5 on a 64-bit OS, or an ARM server). It needs nothing else installed and runs on any distribution. It answers queries about 20% slower than a build from source or the Docker image, which use the system's glibc. Download the one for your machine, check it, and unpack it:
+
+```sh
+v=0.43.0 arch=$(uname -m)   # x86_64 or aarch64
+name=torii-v$v-$arch-linux-musl
+curl -LO https://github.com/Letdown2491/torii/releases/download/v$v/$name.tar.gz
+curl -LO https://github.com/Letdown2491/torii/releases/download/v$v/$name.tar.gz.sha256
+sha256sum -c $name.tar.gz.sha256
+tar -xzf $name.tar.gz && cd $name
+cp config.example.toml config.toml   # then add your npub under [[members]]
+./torii -config config.toml
+```
+
+To run it as a service, copy `torii` to `/usr/local/bin/` and use the systemd unit in `deploy/torii.service`.
 
 ## Run it from source
 

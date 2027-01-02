@@ -44,3 +44,10 @@ torii-store = { path = "../torii-store" }
 # cargo fuzz builds with --cfg fuzzing (see fuzz/).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+# musl's allocator serialises every thread on one lock, and torii answers
+# REQs on a couple of hundred blocking threads, so the static release
+# binaries use mimalloc instead (main.rs). glibc builds, the Docker image
+# included, keep the system allocator.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
