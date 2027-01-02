@@ -6,7 +6,7 @@ A release that closes the remaining open issues.
 
 Changes:
 
-- **More NIP-86 management methods (#23).** The owner's NIP-86 API can now ban keys and events, with a reason, and list and lift those bans, remove a member without banning them (`unallowpubkey`), and change the relay's name, description and icon, which NIP-11 shows at once. A banned key stops being a member and can't write here, nor be made a member again until its ban is lifted; a banned event is deleted and refused from everyone. `banpubkey` now keeps a real ban list: before, it only removed the member. README's "Managing torii over NIP-86" has the details.
+- **More NIP-86 management methods (#23).** The owner's NIP-86 API can now ban keys and events, with a reason, and list and lift those bans, remove a member without banning them (`unallowpubkey`), and change the relay's name, description and icon, which NIP-11 shows at once. A banned key stops being a member and can't write here; a banned event is deleted and refused from everyone. The owner sees both lists in Settings and can lift a ban there, and the dashboard won't add a banned key as a member until its ban is lifted. `banpubkey` now keeps a real ban list: before, it only removed the member. README's "Managing torii over NIP-86" has the details.
 
 ## v0.42.0 (2027-01-01)
 

@@ -203,8 +203,8 @@ impl Settings {
         Ok(())
     }
 
-    /// Refuse to add a key the owner banned (NIP-86 `banpubkey`), so a ban
-    /// isn't undone by accident. A banned key already in the file, put back
+    /// Refuse to add a key the owner banned, so a ban isn't undone by
+    /// accident: it's lifted in the Banned list first. A banned key already in the file, put back
     /// by hand, stays: the form only lists what's there.
     pub fn check_bans(
         &self,
@@ -218,7 +218,7 @@ impl Settings {
             };
             if banned(&pk) && !now.contains(&pk) {
                 return Err(format!(
-                    "{} is banned from this relay; lift the ban first (NIP-86 unbanpubkey) to make them a member",
+                    "{} is banned; unban them under Banned first",
                     m.pubkey
                 ));
             }

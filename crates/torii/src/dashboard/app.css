@@ -181,6 +181,8 @@ footer .sep{opacity:.5}footer a{color:inherit}
 .rbtn.primary:hover{background:var(--jade-soft);border-color:var(--jade)}
 .rbtn.danger:hover{border-color:var(--shu);color:var(--shu-ink);background:var(--shu-soft)}
 .mem .rm:hover{color:var(--shu)}
+.mem .when{color:var(--faint);flex:none;margin-left:auto}
+.mem .unban{padding:.25rem .6rem;font-size:11px;flex:none}
 .qtoggles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.7rem;margin:-1rem 0 2rem}
 @media (max-width:520px){.qtoggles{grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}.qt{padding:.65rem .7rem}}
 .qtoggles:empty{display:none}

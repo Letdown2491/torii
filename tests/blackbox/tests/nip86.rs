@@ -204,11 +204,11 @@ async fn unallow_removes_a_member_without_a_ban() {
     assert!(is_error(&resp), "the owner unallowed themselves: {resp}");
 }
 
-/// A ban removes the member, keeps its reason, survives a restart, and
-/// can't be undone by allowing the key again, here or in the dashboard,
-/// until the ban is lifted.
+/// A ban removes the member, keeps its reason and survives a restart. The
+/// dashboard won't add the key back, but NIP-86's `allowpubkey`, the owner's
+/// explicit call, lifts the ban and adds them, as the spec says.
 #[tokio::test]
-async fn a_ban_persists_and_the_key_cant_be_allowed_again() {
+async fn a_ban_persists_and_only_allowpubkey_lifts_it() {
     let (owner, member) = (Keys::generate(), Keys::generate());
     let mut t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner)).await;
     let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&member), "spam"])).await;
@@ -221,32 +221,76 @@ async fn a_ban_persists_and_the_key_cant_be_allowed_again() {
     t.restart().await;
     let list = banned(&nip86(&t, Some(&owner), "listbannedpubkeys", json!([])).await, "pubkey");
     assert_eq!(list, vec![(pk(&member), Some("spam".to_string()))], "the ban didn't survive a restart");
-    let resp = nip86(&t, Some(&owner), "allowpubkey", json!([pk(&member)])).await;
-    assert!(resp["error"].as_str().is_some_and(|e| e.contains("banned")), "a banned key was allowed again: {resp}");
-    assert!(!can_read(&t, &member).await);
 
-    // The dashboard's member list refuses the key too.
+    // The dashboard's member list refuses the key, pointing at its Banned list.
     let o = Dash::signed_in(&t, &owner).await;
     let mut cfg = o.get("/api/config").await.json();
     cfg["members"].as_array_mut().unwrap().push(json!({"pubkey": pk(&member), "ingest": true}));
     let r = o.post("/api/config", &cfg).await;
     assert_eq!(r.status, 400, "the dashboard added a banned key: {}", r.text);
-    assert!(r.text.contains("banned"), "{}", r.text);
+    assert!(r.text.contains("Banned"), "{}", r.text);
     assert!(!can_read(&t, &member).await);
+    let shown = o.get("/api/bans").await.json();
+    assert_eq!(shown["pubkeys"][0]["pubkey"], pk(&member), "{shown}");
+    assert_eq!(shown["pubkeys"][0]["reason"], "spam", "{shown}");
+    assert!(shown["pubkeys"][0]["at"].as_u64().is_some_and(|at| at + 600 > now()), "{shown}");
 
-    // Lifting the ban doesn't make them a member; allowing them then does.
+    // allowpubkey lifts the ban and adds the member.
+    let resp = nip86(&t, Some(&owner), "allowpubkey", json!([pk(&member)])).await;
+    assert!(!is_error(&resp), "{resp}");
+    assert!(can_read(&t, &member).await, "allowpubkey didn't let a banned key back in");
+    assert!(banned(&nip86(&t, Some(&owner), "listbannedpubkeys", json!([])).await, "pubkey").is_empty());
+
+    // unbanpubkey lifts a ban without making the key a member.
+    let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&member), "again"])).await;
+    assert!(!is_error(&resp), "{resp}");
     let resp = nip86(&t, Some(&owner), "unbanpubkey", json!([pk(&member)])).await;
     assert!(!is_error(&resp), "{resp}");
     assert!(banned(&nip86(&t, Some(&owner), "listbannedpubkeys", json!([])).await, "pubkey").is_empty());
     assert!(!can_read(&t, &member).await, "unbanning made the key a member");
-    // A reason makes this call's signed body differ from the refused one's,
-    // which a replay check would otherwise turn away within the second.
-    let resp = nip86(&t, Some(&owner), "allowpubkey", json!([pk(&member), "welcome back"])).await;
-    assert!(!is_error(&resp), "{resp}");
-    assert!(can_read(&t, &member).await);
 
     let resp = nip86(&t, Some(&owner), "banpubkey", json!([pk(&owner)])).await;
     assert!(is_error(&resp), "the owner banned themselves: {resp}");
+}
+
+/// The dashboard's Banned list is the owner's alone, and its Unban lifts a
+/// ban of either kind.
+#[tokio::test]
+async fn the_dashboard_lists_and_lifts_bans_for_the_owner_only() {
+    let (owner, member, spammer) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner, &member]).owner(&owner)).await;
+    let id = event(&spammer, 1, "junk", &[]).id.to_hex();
+    for (method, params) in [("banpubkey", json!([pk(&spammer)])), ("banevent", json!([id, "junk"]))] {
+        assert!(!is_error(&nip86(&t, Some(&owner), method, params).await));
+    }
+    let m = Dash::signed_in(&t, &member).await;
+    assert_eq!(m.get("/api/bans").await.status, 403, "a member read the ban list");
+    assert_eq!(m.post("/api/bans", &json!({"id": id})).await.status, 403, "a member lifted a ban");
+
+    let o = Dash::signed_in(&t, &owner).await;
+    let shown = o.get("/api/bans").await.json();
+    assert!(shown["pubkeys"][0]["name"].as_str().is_some_and(|n| n.starts_with("npub1")), "{shown}");
+    assert_eq!(shown["events"][0]["id"], id, "{shown}");
+    assert_eq!(o.post("/api/bans", &json!({"id": "nope"})).await.status, 400);
+    for body in [json!({"pubkey": pk(&spammer)}), json!({"id": id})] {
+        let r = o.post("/api/bans", &body).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+    }
+    let shown = o.get("/api/bans").await.json();
+    assert_eq!(shown, json!({"pubkeys": [], "events": []}));
+}
+
+/// A gift wrap a member sends to someone who isn't a member is passed on,
+/// not stored; a banned one isn't passed on either.
+#[tokio::test]
+async fn a_banned_gift_wrap_isnt_passed_on() {
+    let (owner, outsider) = (Keys::generate(), Keys::generate());
+    let t = Torii::start(ToriiConfig::members(&[&owner]).owner(&owner)).await;
+    let wrap = gift_wrap(&outsider);
+    let resp = nip86(&t, Some(&owner), "banevent", json!([wrap.id.to_hex()])).await;
+    assert!(!is_error(&resp), "{resp}");
+    let (ok, why) = t.authed(&owner).await.publish(&wrap).await.unwrap();
+    assert!(!ok && why.contains("banned"), "a banned gift wrap was passed on: {why}");
 }
 
 /// A banned event is deleted and refused when sent again, across a restart,

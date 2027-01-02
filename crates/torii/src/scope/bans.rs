@@ -29,8 +29,15 @@ pub const MAX_REASON: usize = 500;
 
 #[derive(Default, Clone)]
 pub(super) struct Bans {
-    pubkeys: HashMap<PublicKey, String>,
-    events: HashMap<EventId, String>,
+    pubkeys: HashMap<PublicKey, Ban>,
+    events: HashMap<EventId, Ban>,
+}
+
+/// One ban: why, and when (Unix seconds).
+#[derive(Clone, Default)]
+pub struct Ban {
+    pub reason: String,
+    pub at: u64,
 }
 
 /// Where the lists are saved. Held while one is changed, so the file and
@@ -53,14 +60,17 @@ struct Entry {
     id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     reason: String,
+    #[serde(default)]
+    at: u64,
 }
 
 impl Bans {
     fn to_json(&self) -> Vec<u8> {
-        let entry = |pubkey: Option<String>, id: Option<String>, reason: &String| Entry {
+        let entry = |pubkey: Option<String>, id: Option<String>, b: &Ban| Entry {
             pubkey,
             id,
-            reason: reason.clone(),
+            reason: b.reason.clone(),
+            at: b.at,
         };
         let mut out = Json {
             pubkeys: self
@@ -83,19 +93,31 @@ impl Bans {
     /// doesn't parse is skipped.
     fn parse(b: &[u8]) -> Option<Self> {
         let j: Json = serde_json::from_slice(b).ok()?;
-        let reason = |r: String| r.chars().take(MAX_REASON).collect::<String>();
+        let ban = |e: &Entry| Ban {
+            reason: e.reason.chars().take(MAX_REASON).collect(),
+            at: e.at,
+        };
         let mut bans = Self::default();
         for e in j.pubkeys.into_iter().take(MAX_BANS) {
-            if let Some(pk) = e.pubkey.and_then(|s| PublicKey::from_hex(&s).ok()) {
-                bans.pubkeys.insert(pk, reason(e.reason));
+            if let Some(pk) = e.pubkey.as_ref().and_then(|s| PublicKey::from_hex(s).ok()) {
+                bans.pubkeys.insert(pk, ban(&e));
             }
         }
         for e in j.events.into_iter().take(MAX_BANS) {
-            if let Some(id) = e.id.and_then(|s| EventId::from_hex(&s).ok()) {
-                bans.events.insert(id, reason(e.reason));
+            if let Some(id) = e.id.as_ref().and_then(|s| EventId::from_hex(s).ok()) {
+                bans.events.insert(id, ban(&e));
             }
         }
         Some(bans)
+    }
+}
+
+impl Ban {
+    fn now(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            at: Timestamp::now().as_secs(),
+        }
     }
 }
 
@@ -152,7 +174,7 @@ impl View {
                     "blocked: the ban list is full ({MAX_BANS} keys); unban some first"
                 ));
             }
-            b.pubkeys.insert(pk, reason.to_string());
+            b.pubkeys.insert(pk, Ban::now(reason));
             Ok(())
         })
     }
@@ -176,7 +198,7 @@ impl View {
                     "blocked: the ban list is full ({MAX_BANS} events); unban some first"
                 ));
             }
-            b.events.insert(id, reason.to_string());
+            b.events.insert(id, Ban::now(reason));
             Ok(())
         })?;
         // Banned first, so a copy arriving meanwhile is refused, not stored
@@ -200,33 +222,33 @@ impl View {
         self.bans.reading().pubkeys.contains_key(pk)
     }
 
-    pub(super) fn event_banned(&self, id: &EventId) -> bool {
+    pub fn event_banned(&self, id: &EventId) -> bool {
         self.bans.reading().events.contains_key(id)
     }
 
-    /// The banned keys and their reasons, in key order.
-    pub fn banned_pubkeys(&self) -> Vec<(PublicKey, String)> {
+    /// The banned keys, newest ban first.
+    pub fn banned_pubkeys(&self) -> Vec<(PublicKey, Ban)> {
         let mut v: Vec<_> = self
             .bans
             .reading()
             .pubkeys
             .iter()
-            .map(|(k, r)| (*k, r.clone()))
+            .map(|(k, b)| (*k, b.clone()))
             .collect();
-        v.sort_by_key(|(k, _)| k.to_hex());
+        v.sort_by_key(|(k, b)| (std::cmp::Reverse(b.at), k.to_hex()));
         v
     }
 
-    /// The banned events and their reasons, in id order.
-    pub fn banned_events(&self) -> Vec<(EventId, String)> {
+    /// The banned events, newest ban first.
+    pub fn banned_events(&self) -> Vec<(EventId, Ban)> {
         let mut v: Vec<_> = self
             .bans
             .reading()
             .events
             .iter()
-            .map(|(id, r)| (*id, r.clone()))
+            .map(|(id, b)| (*id, b.clone()))
             .collect();
-        v.sort_by_key(|(id, _)| id.to_hex());
+        v.sort_by_key(|(id, b)| (std::cmp::Reverse(b.at), id.to_hex()));
         v
     }
 
@@ -254,12 +276,13 @@ mod tests {
             EventId::from_byte_array([7; 32]),
         );
         let mut b = Bans::default();
-        b.pubkeys.insert(pk, "spam".into());
-        b.events.insert(id, String::new());
+        b.pubkeys.insert(pk, Ban::now("spam"));
+        b.events.insert(id, Ban::now(""));
         let json = b.to_json();
         let back = Bans::parse(&json).unwrap();
-        assert_eq!(back.pubkeys.get(&pk).map(String::as_str), Some("spam"));
-        assert_eq!(back.events.get(&id).map(String::as_str), Some(""));
+        let got = back.pubkeys.get(&pk).unwrap();
+        assert_eq!((got.reason.as_str(), got.at), ("spam", b.pubkeys[&pk].at));
+        assert_eq!(back.events.get(&id).map(|b| b.reason.as_str()), Some(""));
         let odd = br#"{"pubkeys":[{"pubkey":"nope"},{"pubkey":null}],"events":[{"reason":"x"}]}"#;
         let back = Bans::parse(odd).unwrap();
         assert!(back.pubkeys.is_empty() && back.events.is_empty());

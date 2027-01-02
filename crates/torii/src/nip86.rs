@@ -119,13 +119,10 @@ fn run(state: &AppState, cfg: &Config, method: &str, params: &Value) -> Result<V
             .collect()),
         "allowpubkey" => {
             let pk = pubkey(params)?;
-            // NIP-86 has allowing lift a ban. torii makes that a step of
-            // its own, so a key isn't let back in by a slip.
-            if view.pubkey_banned(&pk) {
-                return Err(
-                    "blocked: that key is banned; lift the ban with unbanpubkey first".into(),
-                );
-            }
+            // As NIP-86 asks, allowing a key lifts its ban: it's the
+            // owner's explicit call. The dashboard's member list, where a
+            // slip is easier, refuses a banned key instead.
+            view.unban_pubkey(&pk)?;
             change_members(state, pk, true)?;
             done
         }
@@ -153,7 +150,7 @@ fn run(state: &AppState, cfg: &Config, method: &str, params: &Value) -> Result<V
         "listbannedpubkeys" => Ok(view
             .banned_pubkeys()
             .into_iter()
-            .map(|(pk, why)| with_reason(json!({"pubkey": pk.to_hex()}), why))
+            .map(|(pk, ban)| with_reason(json!({"pubkey": pk.to_hex()}), ban.reason))
             .collect()),
         "banevent" => {
             let (id, why) = (event_id(params)?, reason(params)?);
@@ -169,7 +166,7 @@ fn run(state: &AppState, cfg: &Config, method: &str, params: &Value) -> Result<V
         "listbannedevents" => Ok(view
             .banned_events()
             .into_iter()
-            .map(|(id, why)| with_reason(json!({"id": id.to_hex()}), why))
+            .map(|(id, ban)| with_reason(json!({"id": id.to_hex()}), ban.reason))
             .collect()),
         "changerelayname" => {
             let name = text(params, MAX_NAME, false)?;

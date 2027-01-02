@@ -110,6 +110,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/control", post(control))
         .route("/api/config", get(settings).post(settings))
         .route("/api/quick", post(quick))
+        .route("/api/bans", get(bans).post(bans))
         .route("/api/network", get(network).post(network))
         .route("/api/public", get(public::public).post(public::public))
         .route("/api/public/check", get(public::check))
@@ -951,6 +952,64 @@ async fn settings(
         return text_error(StatusCode::BAD_REQUEST, &e);
     }
     save(&d, |doc| form.apply(doc, &cfg))
+}
+
+/// The owner's ban lists (set over NIP-86): GET lists them, POST
+/// `{"pubkey": hex}` or `{"id": hex}` lifts one ban.
+async fn bans(
+    State(d): State<Arc<Dash>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = d.require(&headers, Role::Owner) {
+        return r;
+    }
+    let view = &d.app.view;
+    if method == Method::POST {
+        #[derive(Deserialize)]
+        struct Unban {
+            pubkey: Option<String>,
+            id: Option<String>,
+        }
+        let Ok(b) = serde_json::from_slice::<Unban>(&body[..body.len().min(1 << 10)]) else {
+            return text_error(StatusCode::BAD_REQUEST, "bad request");
+        };
+        let lifted = tokio::task::block_in_place(|| {
+            match (
+                b.pubkey.as_deref().map(PublicKey::from_hex),
+                b.id.as_deref().map(EventId::from_hex),
+            ) {
+                (Some(Ok(pk)), None) => view.unban_pubkey(&pk),
+                (None, Some(Ok(id))) => view.unban_event(&id),
+                _ => Err("bad request: expected a hex pubkey or event id".into()),
+            }
+        });
+        return match lifted {
+            Ok(()) => json_ok(json!({"status": "unbanned"})),
+            Err(e) => text_error(StatusCode::BAD_REQUEST, &e),
+        };
+    }
+    if method != Method::GET {
+        return text_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let (keys, events) = (view.banned_pubkeys(), view.banned_events());
+    let pks: Vec<PublicKey> = keys.iter().map(|(k, _)| *k).collect();
+    let cards = tokio::task::block_in_place(|| view.profile_cards(&pks));
+    let name = |pk: &PublicKey| {
+        cards
+            .get(pk)
+            .and_then(crate::util::profile_name)
+            .unwrap_or_else(|| npub_short(pk))
+    };
+    json_ok(json!({
+        "pubkeys": keys.iter().map(|(pk, b)| json!({
+            "pubkey": pk.to_hex(), "name": name(pk), "reason": b.reason, "at": b.at,
+        })).collect::<Vec<_>>(),
+        "events": events.iter().map(|(id, b)| json!({
+            "id": id.to_hex(), "reason": b.reason, "at": b.at,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 /// Write a change to the config file and put it into effect, as Settings

@@ -998,6 +998,18 @@ fn publish_queued(
 fn route(state: &AppState, m: &Member, ev: Event) -> Result<Event, Vec<String>> {
     if state.outbox.route_only(&ev) {
         let id = ev.id;
+        // Passed on, not stored, but a banned event goes nowhere from here.
+        if state.view.event_banned(&id) {
+            return Err(vec![
+                json!([
+                    "OK",
+                    id,
+                    false,
+                    "blocked: this event is banned from this relay"
+                ])
+                .to_string(),
+            ]);
+        }
         return Err(match state.outbox.forward_dm(m.pubkey(), ev) {
             DmSend::Sending => vec![json!(["OK", id, true, ""]).to_string()],
             DmSend::Duplicate => {

@@ -707,7 +707,14 @@ document.querySelectorAll('.settab').forEach(t=>t.onclick=()=>showTab(t.dataset.
 
 // ---- aggregator tab ----
 function memRow(m,name){const pk=esc(m.pubkey);return `<div class="mem" data-pk="${pk}"><span class="tgl${m.ingest?' on':''}" data-t role="switch" tabindex="0" aria-checked="${m.ingest?'true':'false'}" title="fetch the accounts this member follows"></span>${name?`<span class="mname">${esc(name)}</span>`:''}<span class="id" title="${pk}">${pk}</span><button class="rm" title="remove member">✕</button></div>`;}
+function banRow(k,b){const v=k==='pubkey'?b.pubkey:b.id;const label=k==='pubkey'?esc(b.name||trustShort(v)):'event '+esc(v.slice(0,8));return `<div class="mem ban" data-k="${k}" data-v="${esc(v)}"><span class="mname" title="${esc(v)}">${label}</span>${b.reason?`<span class="id" title="${esc(b.reason)}">${esc(b.reason)}</span>`:''}<span class="when">${b.at?dateShort(b.at):''}</span><button class="btn unban">Unban</button></div>`;}
+async function loadBans(){
+  let j; try{ const r=await fetch('/api/bans'); if(!r.ok)return; j=await r.json(); }catch(e){ return; }
+  const rows=[...(j.pubkeys||[]).map(b=>banRow('pubkey',b)),...(j.events||[]).map(b=>banRow('id',b))];
+  $('bans').innerHTML=rows.join(''); $('bansect').hidden=!rows.length;
+}
 TABLOADERS.aggregator=async function(){
+  loadBans();
   let c; try{ const r=await fetch('/api/config'); if(!r.ok){ if(r.status===401)showLogin(); return; } c=await r.json(); }catch(e){ return; }
   $('members').innerHTML=(c.members||[]).map(m=>memRow(m,(c.names||{})[m.pubkey])).join('');
   const on=new Set(c.kinds||[]);
@@ -1066,6 +1073,9 @@ $('netsave').onclick=async()=>{
 $('addbtn').onclick=()=>{const v=$('addnpub').value.trim();if(!v)return;$('members').insertAdjacentHTML('beforeend',memRow({pubkey:v,ingest:true}));$('addnpub').value='';};
 function flip(el){el.classList.toggle('on');el.setAttribute('aria-checked',String(el.classList.contains('on')));}
 $('members').addEventListener('click',e=>{if(e.target.closest('.rm'))e.target.closest('.mem').remove();const t=e.target.closest('.tgl');if(t)flip(t);});
+$('bans').addEventListener('click',async e=>{const b=e.target.closest('.unban');if(!b)return;const row=b.closest('.ban');b.disabled=true;
+  try{ const r=await fetch('/api/bans',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({[row.dataset.k]:row.dataset.v})}); if(!r.ok)b.disabled=false; }catch(err){ b.disabled=false; }
+  loadBans();});
 $('kindtoggles').addEventListener('click',e=>{const k=e.target.closest('.kt');if(k)flip(k);});
 // keyboard operability for the custom switch/checkbox spans
 document.addEventListener('keydown',e=>{if((e.key===' '||e.key==='Enter')&&(e.target.classList.contains('tgl')||e.target.classList.contains('kt'))){e.preventDefault();e.target.click();}});
