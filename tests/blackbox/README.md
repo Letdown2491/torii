@@ -37,7 +37,7 @@ CI runs the whole suite on every push and pull request, with `TORII_UI_TESTS=1` 
 | `auth.rs` | NIP-42 gating of REQ, EVENT and COUNT; forged and misdirected AUTH; the per-address connection cap behind a trusted proxy, and silent connections dropped after a minute |
 | `isolation.rs` | Per-member scoping on REQ, live subscriptions, COUNT and negentropy |
 | `nip01.rs` | Replaceable and addressable events, deletion, expiration, protected events, ephemeral kinds, duplicates, invalid events, limits, oversized client messages |
-| `outbox.rs` | Blasting to write relays, routing replies to recipients' read relays, gift-wrap routing |
+| `outbox.rs` | Blasting to write relays, routing replies to recipients' read relays, gift-wrap routing, retrying failed deliveries (a fast schedule via `TORII_TEST_FAST_RETRIES`) and the Archive's manual retry |
 | `ingest.rs` | Follows' feeds from their write relays, the inbox from read relays, DMs from DM relays |
 | `wot.rs` | The web-of-trust inbox filter and its direct-reply exception |
 | `retention.rs` | Tiered age pruning, and what is never pruned |
@@ -64,7 +64,7 @@ CI runs the whole suite on every push and pull request, with `TORII_UI_TESTS=1` 
 | `haven_import.rs` | Importing from Haven: a `haven backup` ZIP, and a pull from a running Haven in Node (`js/haven_pull.mjs`), keeping only what is the member's |
 | `logging.rs` | Log lines carry a timestamp and level, debug shows only when asked (`RUST_LOG`), and `TORII_LOG_FORMAT=json` writes JSON lines |
 | `metrics.rs` | Prometheus metrics only on `[metrics] listen_addr`, counting a member's EVENTs, REQs and subscriptions, and turned off live |
-| `dashboard_ui.rs` | The dashboard in Chromium (Playwright, `js/dashboard_ui.mjs`): an owner and a member sign in with a NIP-07 extension, open every view with no console errors or failed requests, and publish a relay list, save settings, export and delete. Skipped, saying so on stderr, without Playwright; with `TORII_UI_TESTS=1`, as in CI, it fails instead. `TORII_UI_SHOTS=<folder>` saves screenshots |
+| `dashboard_ui.rs` | The dashboard in Chromium (Playwright, `js/dashboard_ui.mjs`): an owner and a member sign in with a NIP-07 extension, open every view with no console errors or failed requests, and publish a relay list, save settings, export, retry a refused delivery and delete. Skipped, saying so on stderr, without Playwright; with `TORII_UI_TESTS=1`, as in CI, it fails instead. `TORII_UI_SHOTS=<folder>` saves screenshots |
 
 ## Writing tests
 

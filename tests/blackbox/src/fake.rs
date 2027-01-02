@@ -39,6 +39,10 @@ struct State {
     neg_opens: usize,
     /// Send stored matches but never EOSE, like a relay that hangs.
     no_eose: bool,
+    /// Answer every EVENT with OK false and this reason, storing nothing.
+    refuse: Option<String>,
+    /// The id of every EVENT a client sent, taken or refused.
+    offered: Vec<String>,
     /// Keep only this many of the newest events, received events and REQs,
     /// so a long run (the soak test) doesn't grow the relay without end.
     cap: Option<usize>,
@@ -51,6 +55,10 @@ impl State {
                 if v.len() > cap {
                     v.drain(..v.len() - cap);
                 }
+            }
+            if self.offered.len() > cap {
+                let extra = self.offered.len() - cap;
+                self.offered.drain(..extra);
             }
         }
     }
@@ -112,6 +120,17 @@ impl FakeRelay {
             })
         };
         Self { url, state, live, task }
+    }
+
+    /// Refuse every event published from now on with OK false and `why`
+    /// (such as `"error: down for maintenance"`), or take them again (None).
+    pub fn refuse(&self, why: Option<&str>) {
+        self.state.lock().unwrap().refuse = why.map(str::to_string);
+    }
+
+    /// How many times a client sent this event, taken or refused.
+    pub fn offered(&self, id: &str) -> usize {
+        self.state.lock().unwrap().offered.iter().filter(|o| *o == id).count()
     }
 
     /// Store an event without it counting as published to this relay.
@@ -203,16 +222,26 @@ where
                     Some("EVENT") => {
                         let ev = v[1].clone();
                         let id = ev["id"].clone();
-                        {
+                        let refuse = {
                             let mut st = state.lock().unwrap();
-                            st.received.push(ev.clone());
-                            if !st.events.iter().any(|e| e["id"] == id) {
-                                st.events.push(ev.clone());
-                            }
+                            st.offered.push(id.as_str().unwrap_or_default().to_string());
                             st.trim();
+                            st.refuse.clone()
+                        };
+                        if let Some(why) = refuse {
+                            out.push(json!(["OK", id, false, why]));
+                        } else {
+                            {
+                                let mut st = state.lock().unwrap();
+                                st.received.push(ev.clone());
+                                if !st.events.iter().any(|e| e["id"] == id) {
+                                    st.events.push(ev.clone());
+                                }
+                                st.trim();
+                            }
+                            let _ = live.send(ev);
+                            out.push(json!(["OK", id, true, ""]));
                         }
-                        let _ = live.send(ev);
-                        out.push(json!(["OK", id, true, ""]));
                     }
                     Some("REQ") => {
                         let sub = v[1].as_str().unwrap_or("").to_string();

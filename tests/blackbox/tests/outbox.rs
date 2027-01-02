@@ -2,7 +2,10 @@
 //! write relays, and routes events that tag people to those people's read
 //! relays. It never signs anything itself.
 
-use serde_json::json;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use torii_blackbox::dashboard::Dash;
 use torii_blackbox::*;
 
 /// A member A whose kind:10002 lists `a_write` as write relay, and an outside
@@ -253,4 +256,104 @@ async fn posts_over_the_blast_rate_are_sent_late_not_dropped() {
         let id = n.id.to_hex();
         eventually(wait, "every note of the burst", || async { w.a_write.got(&id).then_some(()) }).await;
     }
+}
+
+/// Member A, whose only write relay is `w`, with torii started as `cfg`
+/// makes it.
+async fn one_relay(cfg: impl FnOnce(ToriiConfig) -> ToriiConfig, also: &[&Keys]) -> (Torii, Keys, FakeRelay, FakeRelay) {
+    let a = Keys::generate();
+    let (disc, w) = (FakeRelay::start().await, FakeRelay::start().await);
+    disc.seed(&relay_list(&a, &[&w.url], &[]));
+    let mut members = vec![&a];
+    members.extend_from_slice(also);
+    let t = Torii::start(cfg(ToriiConfig::members(&members).discovery(&[&disc.url]))).await;
+    (t, a, w, disc)
+}
+
+/// The Archive's card for one of the member's events, once `pred` holds.
+async fn card(d: &Dash, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    eventually(ROUTE, what, || async {
+        let p = d.get("/api/events?view=outbox").await.json();
+        p["items"].as_array()?.iter().find(|e| e["id"] == id).filter(|c| pred(c)).cloned()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_relay_that_was_down_gets_the_note_on_a_later_try() {
+    let (t, a, w, _disc) = one_relay(ToriiConfig::fast_retries, &[]).await;
+    w.refuse(Some("error: down for maintenance"));
+    let mut c = t.authed(&a).await;
+    let note = event(&a, 1, "try, try again", &[]);
+    c.publish_ok(&note).await;
+    let id = note.id.to_hex();
+    let d = Dash::signed_in(&t, &a).await;
+    // The first send fails, and the Archive says why and that a retry is due.
+    let failed = card(&d, &id, "the failed delivery on the Archive", |c| c["delivered"] == "0/1").await;
+    let relay = &failed["delivery"][0];
+    assert_eq!(relay["why"], "error: down for maintenance", "{failed}");
+    assert!(relay["retry_at"].as_u64().is_some(), "no retry scheduled: {failed}");
+    // The relay comes back, and a later try gets the note there.
+    w.refuse(None);
+    arrives(&w, &id, "the note on the recovered relay").await;
+    let done = card(&d, &id, "the Archive to show the note delivered", |c| c["delivered"] == "1/1").await;
+    let relay = &done["delivery"][0];
+    assert_eq!(relay["ok"], true, "{done}");
+    assert!(relay["retry_at"].is_null() && relay["why"].is_null(), "{done}");
+    assert!(w.offered(&id) >= 2, "offered {} times", w.offered(&id));
+    // Delivered: no more tries.
+    let n = w.offered(&id);
+    never(Duration::from_secs(5), "another send after delivery", || async { w.offered(&id) > n }).await;
+}
+
+#[tokio::test]
+async fn a_relay_that_refuses_for_good_is_not_retried() {
+    let (t, a, w, _disc) = one_relay(ToriiConfig::fast_retries, &[]).await;
+    w.refuse(Some("blocked: not on the list"));
+    let mut c = t.authed(&a).await;
+    let note = event(&a, 1, "let me in", &[]);
+    c.publish_ok(&note).await;
+    let id = note.id.to_hex();
+    let d = Dash::signed_in(&t, &a).await;
+    let failed = card(&d, &id, "the refusal on the Archive", |c| c["delivered"] == "0/1").await;
+    let relay = &failed["delivery"][0];
+    assert_eq!(relay["why"], "blocked: not on the list", "{failed}");
+    assert!(relay["retry_at"].is_null(), "a definitive refusal was scheduled for a retry: {failed}");
+    // Longer than the whole (fast) schedule: sent once, never again.
+    never(Duration::from_secs(6), "a retry of a blocked event", || async { w.offered(&id) > 1 }).await;
+    assert_eq!(w.offered(&id), 1);
+}
+
+#[tokio::test]
+async fn a_member_can_retry_their_own_failed_deliveries_by_hand() {
+    let b = Keys::generate();
+    let (t, a, w, _disc) = one_relay(|c| c, &[&b]).await;
+    w.refuse(Some("restricted: come back later"));
+    let mut c = t.authed(&a).await;
+    let note = event(&a, 1, "by hand", &[]);
+    c.publish_ok(&note).await;
+    let id = note.id.to_hex();
+    let d = Dash::signed_in(&t, &a).await;
+    card(&d, &id, "the refusal on the Archive", |c| c["delivered"] == "0/1").await;
+    w.refuse(None);
+
+    // Only the event's author may retry it: another member, or nobody
+    // signed in, can't.
+    let other = Dash::signed_in(&t, &b).await;
+    assert_eq!(other.post("/api/events/retry", &json!({"id": id})).await.status, 404);
+    assert_eq!(Dash::new(&t).post("/api/events/retry", &json!({"id": id})).await.status, 401);
+    assert_eq!(w.offered(&id), 1, "a refused retry sent the event");
+    assert_eq!(d.post("/api/events/retry", &json!({"id": "nope"})).await.status, 400);
+    assert_eq!(d.get("/api/events/retry").await.status, 405);
+
+    // The author can, and the answer is the delivery as it now stands.
+    let r = d.post("/api/events/retry", &json!({"id": id})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let j = r.json();
+    assert_eq!(j["delivered"], "1/1", "{j}");
+    assert_eq!(j["delivery"][0]["ok"], true, "{j}");
+    assert!(w.got(&id), "the retried event isn't on the relay");
+    card(&d, &id, "the Archive to show the note delivered", |c| c["delivered"] == "1/1").await;
+    // Nothing left to retry.
+    assert_eq!(d.post("/api/events/retry", &json!({"id": id})).await.status, 409);
 }

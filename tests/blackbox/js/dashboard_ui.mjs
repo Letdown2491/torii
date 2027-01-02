@@ -145,6 +145,24 @@ async function act(page, acts) {
   await page.click('#toptabs [data-top="outbox"]');
   const card = page.locator('#outbox-list .inboxrow', { hasText: 'hello from the owner' });
   if (await card.count().catch(() => 0) === 0) await card.first().waitFor({ timeout: 10000 }).catch(() => {});
+  // A relay that refused the note says why, and the note can be sent to it
+  // again by hand.
+  if (await card.locator('[data-blast]').count()) {
+    await card.first().locator('[data-blast]').click();
+    acts.why = await card.first().locator('.bwhy').first().textContent();
+    if (shots) await page.screenshot({ path: `${shots}/${expectRole}-desktop-35-delivery.png`, fullPage: true });
+    const answer = page.waitForResponse((r) => r.url().endsWith('/api/events/retry'), { timeout: 60000 });
+    await card.first().locator('[data-retry]').click();
+    const r = await answer;
+    acts.retry = r.ok() ? (await r.json()).delivered : 'HTTP ' + r.status();
+    await page.waitForTimeout(300);
+    acts.retryNote = await note('#outbox-count');
+    if (shots) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.screenshot({ path: `${shots}/${expectRole}-phone-35-delivery.png`, fullPage: true });
+      await page.setViewportSize({ width: 1280, height: 860 });
+    }
+  }
   if (await card.count()) {
     page.once('dialog', (d) => d.accept());
     // The card goes at once; what the server did comes back later.

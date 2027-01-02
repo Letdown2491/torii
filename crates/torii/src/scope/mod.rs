@@ -863,6 +863,12 @@ impl View {
         or_log("get", self.store.get(id)).is_some()
     }
 
+    /// One of a member's own events, by id, to send on again. Never served
+    /// to a connection from here.
+    pub fn own_event(&self, member: PublicKey, id: &EventId) -> Option<Event> {
+        or_log("get", self.store.get(id)).filter(|ev| ev.pubkey == member)
+    }
+
     /// Whether anything matches `filter`. Same use.
     pub fn query_any(&self, filter: &Filter) -> bool {
         self.store

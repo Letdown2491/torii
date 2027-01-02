@@ -89,6 +89,11 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     let t = Torii::start(ToriiConfig::members(&[&owner, &member])).await;
     // Something to show: notes, a profile, and a reply to the owner.
     let mut c = t.authed(&owner).await;
+    // The owner's write relay refuses everything, so the Archive has a
+    // failed delivery to show and retry.
+    let w = FakeRelay::start().await;
+    w.refuse(Some("blocked: not taking notes from tests"));
+    c.publish_ok(&relay_list(&owner, &[&w.url], &[])).await;
     c.publish_ok(&event(&owner, 0, r#"{"name":"Owner","about":"runs this relay"}"#, &[])).await;
     let note = event(&owner, 1, "hello from the owner", &[]);
     c.publish_ok(&note).await;
@@ -123,6 +128,9 @@ async fn every_view_loads_without_errors_for_an_owner_and_a_member() {
     assert_eq!(acts["publicOn"], true, "public mode didn't turn on from its tile: {acts}");
     assert_eq!(acts["publicCollapsed"], true, "the public card didn't collapse: {acts}");
     assert_eq!(acts["publicOff"], true, "public mode didn't turn off from its tile: {acts}");
+    assert!(acts["why"].as_str().unwrap_or_default().contains("blocked: not taking notes"), "the refusal isn't shown: {acts}");
+    assert_eq!(acts["retry"], "0/1", "the manual retry didn't run: {acts}");
+    assert!(w.offered(&id) >= 2, "the retry didn't reach the relay");
     assert_eq!(acts["cardGone"], true, "the deleted note's card stayed: {acts}");
     assert_eq!(acts["deleted"], 1, "the server didn't delete the note: {acts}");
     assert_eq!(acts["bans"], 2, "the Banned list didn't show both bans: {acts}");

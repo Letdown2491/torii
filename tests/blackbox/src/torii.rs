@@ -147,6 +147,13 @@ impl ToriiConfig {
         self
     }
 
+    /// `TORII_TEST_FAST_RETRIES`: failed deliveries are retried after 1, 2,
+    /// 3 and 4 seconds rather than a minute to six hours.
+    pub fn fast_retries(mut self) -> Self {
+        self.env.push(("TORII_TEST_FAST_RETRIES".into(), "1".into()));
+        self
+    }
+
     pub fn setting(mut self, line: &str) -> Self {
         self.settings.push(line.to_string());
         self
