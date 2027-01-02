@@ -1,6 +1,8 @@
 # Bare-metal systemd unit (the Docker/compose deployment is the primary path).
-# Install: cp this to /etc/systemd/system/, put config at /etc/torii/config.toml,
-# then: systemctl enable --now torii
+# Install: put the binary at /usr/local/bin/torii, create its user
+# (useradd --system --no-create-home --shell /usr/sbin/nologin torii), put the
+# config at /etc/torii/config.toml, cp this to /etc/systemd/system/, then:
+# systemctl enable --now torii
 [Unit]
 Description=torii: a private relay for you and people you trust
 After=network-online.target tor.service

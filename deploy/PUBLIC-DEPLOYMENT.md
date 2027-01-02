@@ -6,7 +6,7 @@ torii is private first: by default it listens on localhost only, and you reach i
 
 Access doesn't change unless you turn on public mode. Reads, counts and writes still need a member's NIP-42 sign-in, and the dashboard still needs a member's NIP-98 sign-in, so going public doesn't expose anyone's data. What changes is that strangers can now open connections, so the steps below are about coping with that: TLS, timeouts, seeing each client's real address, and limiting connections.
 
-With `[public] enabled` on, torii is also a public outbox and inbox for each member who sets `public = true`: anyone may read their public events, and accounts in their web of trust may send them replies. Readers who don't sign in may stay connected, so the connection cap in step 5 matters more, and they are held to 120 REQs and 30 EVENTs a minute per address (per /64 for IPv6), four filters a REQ and 100 events a filter. NIP-11 then says `auth_required: false`. The README's "Public mode" section has the details.
+With `[public] enabled` on, torii is also a public outbox and inbox for each member who sets `public = true`: anyone may read their public events, and accounts in their web of trust may send them replies. Readers who don't sign in may stay connected, so the connection cap in step 5 matters more, and they are held to 120 REQs and 30 EVENTs a minute per address (per /64 for IPv6), four filters a REQ, 100 events a filter and 16 open subscriptions a connection. NIP-11 then says `auth_required: false`. The README's "Public mode" section has the details.
 
 ## With Docker: the bundled proxy
 
@@ -58,7 +58,7 @@ Without this, torii ignores `X-Forwarded-For`, so a client connecting directly c
 max_conns_per_ip = 32
 ```
 
-A flood of connections that never sign in is the main abuse left. The cap is on by default at 32 connections per address (if this is unset or 0); a negative value turns it off. Localhost and your trusted proxies are exempt, so local and Tor setups are never limited.
+A flood of connections that never sign in is the main abuse left. The cap is on by default at 32 connections per address (if this is unset or 0); a negative value turns it off. Localhost and your trusted proxies are exempt, so local clients are never limited. Onion visitors are counted per Tor circuit when `[tor] onion_listen` is set, as the Docker setup does; without it they arrive from localhost and aren't capped.
 
 ### 6. Decide where the dashboard lives
 

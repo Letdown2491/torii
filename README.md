@@ -53,7 +53,7 @@ To run it as a service, copy `torii` to `/usr/local/bin/` and use the systemd un
 
 ## Run it from source
 
-Building needs Rust (stable) and a C compiler, for LMDB and the TLS library.
+Building needs Rust 1.88 or later (with rustup, the version in `rust-toolchain.toml` is fetched for you) and a C compiler, for LMDB, secp256k1 and aws-lc, the TLS library's cryptography.
 
 ```sh
 cargo build --release -p torii
@@ -68,6 +68,8 @@ curl -s -H 'Accept: application/nostr+json' http://127.0.0.1:3334/ | jq
 ```
 
 `deploy/torii.service` is a systemd unit for running it as a service.
+
+torii takes three flags: `-config <path>` (`config.toml` in the current folder if left out), `-verbose` for debug logging (see [Logs](#logs)), and `-health`, which asks the torii running on that config's `listen_addr` for `/healthz` and exits 0 if it answers, for container health checks.
 
 ## Changing settings
 
@@ -111,6 +113,13 @@ To back up without stopping it, copy the store with LMDB's `mdb_copy` (in your d
 
 Members can also export their own events from the dashboard (Import / Export), which is the way to move one person's history elsewhere. It isn't a backup of the relay. Scheduled backups are planned (#5).
 
+## Upgrading to 0.43
+
+The store is unchanged from 0.42, so there's nothing to migrate.
+
+- **Docker:** `docker-compose.yml` now runs the published image. Run `docker compose pull torii`, then `docker compose up -d`. If your UID or GID isn't 1000, keep building with `docker compose up -d --build`. The image is now distroless, with no shell, so `docker compose exec torii sh` no longer works.
+- **Release binaries:** the glibc x86-64 tarball is gone. Download the static `x86_64` or `aarch64` tarball instead (see [Run a release binary](#run-a-release-binary)), or build from source if the static build's slower queries matter to you.
+
 ## Upgrading to 0.42
 
 **Back up before the first start.** 0.42 adds two indexes to the event store (schema 2), so COUNT and negentropy can be answered from the indexes. The change is one-way: 0.41 refuses to open a schema 2 store, so the only way back is the backup. See [Backups](#backups).
@@ -147,12 +156,12 @@ Every member gets:
 - **Archive:** your own events, with whether each reached your relays, and for each relay that didn't take one, why. torii retries a relay that was down or busy after a minute, ten minutes, an hour and six hours, but not one that refused the event for good, and "retry failed" sends it again at once. Import your history from your relays here, and delete your events (a signed NIP-09 deletion, sent to your relays too).
 - **Relays:** your relay lists, the outbox and inbox relays (NIP-65) and your DM relays (NIP-17). Saving signs the new list with your signer and publishes it. Below them, **Feed coverage** counts how many of the people you follow torii can read, partly read or not read at all, and names the unreachable ones (the first 200) with the reason: no relay list, no usable relays, or relays that are offline, refuse torii or send nothing. It is worked out from what torii already knows, without asking any relay.
 - **WoT:** your web of trust, while the filter is on. **Your Circle** maps you, your best-connected follows and the accounts most of them follow; select anyone to see who connects you, and follow them from there. **Extended Circle** lists accounts your follows trust that you don't follow yet. **Outside Your Circle** shows whose notifications are being held back, and lets you allow or block them.
-- **Import / Export** (in the account menu): download your events as JSONL, with or without your encrypted DMs, or load a JSONL file back in. You can also bring everything from Haven here, from its backup file or from the running relay (see "Coming from Haven" below).
+- **Import / Export** (in the account menu): download your own events, or everything you can see, as JSONL, with or without your encrypted DMs, or load a JSONL file back in. You can also bring everything from Haven here, from its backup file or from the running relay (see "Coming from Haven" below).
 
 The owner also gets:
 
 - **Overview switches:** whether torii routes over Tor, filters inboxes by web of trust, or has paused fetching, flipped right there, and the public mode switch.
-- **Sources:** every relay torii reads from and how much each delivers, what your trusted relay monitors say about it (when you list any), what's stored by kind, and buttons to backfill, reconcile, re-resolve the follow graph or prune now. The owner's Feed coverage sits here rather than on Relays. It covers the owner's own follows, like everyone else's, since members' follows are their own.
+- **Sources:** every relay torii reads from and how much each delivers, what your trusted relay monitors say about it (when you list any), what's stored by kind, and buttons to reconcile, re-resolve the follow graph (which also backfills what the feed is missing) or prune now. The owner's Feed coverage sits here rather than on Relays. It covers the owner's own follows, like everyone else's, since members' follows are their own.
 - **Settings** (in the account menu): members, which kinds torii gathers, retention, network access, the discovery relays and relay monitors, and the switches for the web-of-trust filter, thread completion and the rest. Every change applies straight away.
 
 The owner is the key set as `owner` under `[dashboard]` in the config, or the first member listed if that's empty.
@@ -214,7 +223,7 @@ Asking about those relays tells the discovery relays which relays torii reads fr
 
 ### Managing torii over NIP-86
 
-The owner can manage torii from any NIP-86 client, at the relay's own URL. Every change applies at once and survives a restart.
+The owner can manage torii from any NIP-86 client, at the relay's own URL. Every change applies at once and survives a restart. `supportedmethods` lists the methods below.
 
 - **Members:** `listallowedpubkeys`, `allowpubkey` and `unallowpubkey` read and change the member list in `config.toml`, as the dashboard does. The owner can't be removed this way.
 - **Banned keys:** `banpubkey` (with an optional reason), `unbanpubkey` and `listbannedpubkeys`. A banned key stops being a member, and torii refuses every event it signed from any client, members re-sending it included, and from strangers in public mode. What it wrote before stays stored, since a ban isn't an erase, but public mode no longer serves it. Members who follow the key still get its new notes from other relays, since what they follow is their choice; ban a single event for anything torii shouldn't hold. `unbanpubkey` lifts a ban without making the key a member, and `allowpubkey` lifts it and adds them, as NIP-86 says. The dashboard's member list won't add a banned key, so a ban isn't undone by a slip: unban it first.
@@ -234,7 +243,7 @@ torii is written in Rust: [axum](https://github.com/tokio-rs/axum) for HTTP and 
 - `deploy/`: the systemd unit (`torii.service`), a Caddy config for your own proxy (`Caddyfile.example`), the bundled Docker proxy's (`Caddyfile.docker`) and the guide for public instances (`PUBLIC-DEPLOYMENT.md`).
 - `tor/`: the Tor sidecar's image.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and sending changes, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each release, including the next one.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing and sending changes, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each release.
 
 ## Security and license
 

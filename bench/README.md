@@ -26,7 +26,7 @@ It needs podman or docker, and cargo to build `relaybench` (or set `RELAYBENCH` 
 
 ## Results
 
-Each release's runs are kept in `results/`, on a laptop with 6 cores and 12 threads, with each relay on 4 threads (2 cores) and `relaybench` on 6 others. For 0.41.0, torii's figures are the median of three runs; 0.40.0, strfry and rnostr are from the single 0.40.0 run. Times are p50 / p99:
+Runs are kept in `results/` by release, on a laptop with 6 cores and 12 threads, with each relay on 4 threads (2 cores) and `relaybench` on 6 others. The latest kept runs are from 0.41.0; 0.42.0 and 0.43.0 haven't been benchmarked here yet, so the figures below predate 0.42's new store indexes and 0.43's static builds. For 0.41.0, torii's figures are the median of three runs; 0.40.0, strfry and rnostr are from the single 0.40.0 run. Times are p50 / p99:
 
 | | torii 0.41.0 | torii 0.40.0 | strfry | rnostr |
 |---|--:|--:|--:|--:|
