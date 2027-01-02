@@ -72,6 +72,8 @@ pub struct Settings {
     retention: Option<Retention>,
     tor: Option<Tor>,
     discovery: Option<Vec<String>>,
+    /// `[discovery] monitors`: the NIP-66 relay monitors the owner trusts.
+    monitors: Option<Vec<String>>,
     owner: String,
     advanced: Option<Advanced>,
     wot_size: usize,
@@ -154,6 +156,7 @@ impl Settings {
                 socks5: cfg.tor.socks5.clone(),
             }),
             discovery: Some(cfg.discovery.relays.clone()),
+            monitors: Some(cfg.discovery.monitors.clone()),
             owner: cfg.owner().map(|o| o.to_hex()).unwrap_or_default(),
             advanced: Some(Advanced {
                 refresh_minutes: as_i64(i.refresh_minutes),
@@ -199,6 +202,25 @@ impl Settings {
             if let Err(e) = PublicKey::parse(&m.pubkey) {
                 return Err(format!("invalid member pubkey {}: {e}", m.pubkey));
             }
+        }
+        // A mistyped monitor would only be left out with a warning, so
+        // refuse it here, where the owner sees why.
+        for m in self.monitors.iter().flatten() {
+            if PublicKey::parse(m).is_err() {
+                return Err(format!(
+                    "relay monitor {m} isn't a public key (npub or hex)"
+                ));
+            }
+        }
+        if self
+            .monitors
+            .as_ref()
+            .is_some_and(|m| m.len() > crate::monitors::MAX_MONITORS)
+        {
+            return Err(format!(
+                "list at most {} relay monitors",
+                crate::monitors::MAX_MONITORS
+            ));
         }
         Ok(())
     }
@@ -260,6 +282,14 @@ impl Settings {
         if let Some(relays) = &self.discovery {
             config::table(doc, "discovery")["relays"] =
                 value(relays.iter().cloned().collect::<toml_edit::Array>());
+        }
+        if let Some(keys) = &self.monitors {
+            let t = config::table(doc, "discovery");
+            // No monitors is the default: leave the key out rather than
+            // write an empty list into a file that never had one.
+            if !keys.is_empty() || t.get("monitors").is_some() {
+                t["monitors"] = value(keys.iter().cloned().collect::<toml_edit::Array>());
+            }
         }
     }
 }

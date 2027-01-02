@@ -402,9 +402,13 @@ function renderTable(d){
   const live=(d.relayRows||[]).filter(r=>!r.dead);
   live.sort((a,b)=>{ if(sortKey==='url')return sortDir*host(a.url).localeCompare(host(b.url)); return sortDir*((a[sortKey]||0)-(b[sortKey]||0)); });
   document.querySelectorAll('th[data-sort]').forEach(th=>{ const b=th.querySelector('.sortbtn'), ar=b.querySelector('.ar'); if(ar)ar.remove(); const on=th.dataset.sort===sortKey; th.setAttribute('aria-sort',on?(sortDir<0?'descending':'ascending'):'none'); if(on)b.insertAdjacentHTML('beforeend',`<span class="ar" aria-hidden="true">${sortDir<0?'▼':'▲'}</span>`); });
-  $('relaycount').textContent=d.dead?`${fmt(d.dead)} dead relays hidden`:'';
+  const mon=d.monitors, skip=mon?mon.skippedCount:0;
+  $('relaycount').textContent=[d.dead?`${fmt(d.dead)} dead relays hidden`:'',skip?`${fmt(skip)} skipped: monitors say offline`:''].filter(Boolean).join(' · ');
+  $('relaycount').title=skip?'Not dialled, because every trusted relay monitor that reports on them says they are offline:\n'+mon.skipped.map(host).join('\n')+(skip>mon.skipped.length?'\n…':''):'';
+  $('monhead').hidden=!mon;
+  const monCell=m=>!mon?'':`<td class="r">${!m?'-':m.up?`<span class="efast" title="${m.up} monitor(s) say up${m.down?`, ${m.down} down`:''}${m.rtt!=null?`; fastest round trip ${m.rtt} ms`:''}">up${m.rtt!=null?` ${m.rtt}ms`:''}</span>`:`<span class="eslow" title="${m.down} monitor(s) say down">down</span>`}</td>`;
   const eose=ms=>ms?`<span class="${ms<600?'efast':ms<1500?'':'eslow'}">${ms}ms</span>`:'-';
-  $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--faint)">resolving…</td></tr>';
+  $('rows').innerHTML=live.map(r=>`<tr><td title="${esc(host(r.url))}">${esc(host(r.url))}</td><td class="r">${r.authors}</td><td class="r">${fmt(r.events)}</td><td class="r">${eose(r.eoseMs)}</td><td class="r">${r.lastEventAgo}</td><td class="r">${r.neg==='yes'?'<span class="neg-y" title="NIP-77 negentropy supported">✓</span>':(r.neg==='no'?'<span class="neg-n" title="no NIP-77">✗</span>':'-')}</td>${monCell(r.mon)}</tr>`).join('')||`<tr><td colspan="${mon?7:6}" style="color:var(--faint)">resolving…</td></tr>`;
 }
 const KCOL=['var(--shu)','#d98b4a','#c9a23e','#7fae5a','#5fb98a','#4fb0a6','#5a9fd9','#8f7fd9','#b76fc0','#c96f96','#a0968b','#7c756b'];
 // Kind names and the kinds toggled together (git, calendar and the like),
@@ -428,6 +432,7 @@ const COVWHY={
   refusing:['relays refuse torii','Their relays turn torii away, maybe for payment or sign-in.'],
   silent:['relays send nothing','Their relays have sent torii nothing for a while.'],
   dead:['relays down','Their relays are offline, refusing, or send nothing.'],
+  monitors_offline:['monitors say offline','Every relay monitor you trust that reports on their relays says they are offline, so torii skips them and only looks on the discovery relays.'],
 };
 function covPane(){ return role==='owner'?'sources':'relays'; }
 function placeCoverage(){
@@ -769,7 +774,7 @@ TABLOADERS.aggregator=async function(){
   $('r_notes_f').checked=!!rt.notesForever;$('r_media_f').checked=!!rt.mediaForever;$('r_long_f').checked=!!rt.longForever;
   syncKeepForever();
   $('tor_en').classList.toggle('on',c.tor.enabled);$('tor_en').setAttribute('aria-checked',String(!!c.tor.enabled));$('tor_socks').value=c.tor.socks5||'';
-  $('disc').value=(c.discovery||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
+  $('disc').value=(c.discovery||[]).join('\n');$('monitors').value=(c.monitors||[]).join('\n');$('ownerid').textContent=c.owner||'(none yet)';
   const a=c.advanced||{};
   $('adv_refresh').value=a.refreshMinutes;$('adv_lookback').value=a.initialLookbackHours;$('adv_pagesize').value=a.backfillPageSize;$('adv_maxpages').value=a.backfillMaxPages;
   $('adv_reconcile').value=a.reconcileHours;$('adv_authors').value=a.maxAuthorsPerReq;
@@ -1157,6 +1162,7 @@ async function saveSettings(){
     retention:{notes:+$('r_notes').value,media:+$('r_media').value,longform:+$('r_long').value,defaultDays:+$('r_default').value,gcMinutes:+$('r_gc').value,globalGB:+$('r_gb').value,notesForever:$('r_notes_f').checked,mediaForever:$('r_media_f').checked,longForever:$('r_long_f').checked},
     tor:{enabled:$('tor_en').classList.contains('on'),socks5:$('tor_socks').value.trim()},
     discovery:$('disc').value.split('\n').map(s=>s.trim()).filter(Boolean),
+    monitors:$('monitors').value.split('\n').map(s=>s.trim()).filter(Boolean),
     advanced:{
       refreshMinutes:+$('adv_refresh').value,initialLookbackHours:+$('adv_lookback').value,
       backfillPageSize:+$('adv_pagesize').value,backfillMaxPages:+$('adv_maxpages').value,

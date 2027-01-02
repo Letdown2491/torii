@@ -147,6 +147,13 @@ socks5 = "127.0.0.1:9050"
 # author's own write relays, not from these. Empty = use torii's defaults
 # (purplepag.es, nos.lol, relay.primal.net).
 # relays = ["wss://purplepag.es", "wss://nos.lol"]
+# NIP-66 relay monitors you trust (npub or hex, up to 16). torii asks the
+# discovery relays hourly for their reports on your follows' relays, skips
+# relays every one of them that reports on it says are offline, and reads fast
+# ones first. Members' own relays are never skipped. This reveals which relays
+# torii reads from to the discovery relays. Empty (the default) = off, and
+# nothing is fetched. Editable in Settings.
+# monitors = ["npub1..."]
 
 [ingest]
 # Event kinds to aggregate. Empty = the "content feed" default set (profiles,

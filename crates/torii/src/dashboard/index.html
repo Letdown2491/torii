@@ -84,7 +84,7 @@
 
   <h3 class="paneh">Source relays <span class="sub" id="relaycount"></span></h3>
   <div class="tblwrap"><table>
-    <thead><tr><th data-sort="url" aria-sort="none"><button class="sortbtn" type="button">relay</button></th><th data-sort="authors" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">authors</button></th><th data-sort="events" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">events</button></th><th data-sort="eoseMs" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">EOSE</button></th><th style="text-align:right">last</th><th style="text-align:right" title="whether the relay supports negentropy (NIP-77) set reconciliation">NIP-77</th></tr></thead>
+    <thead><tr><th data-sort="url" aria-sort="none"><button class="sortbtn" type="button">relay</button></th><th data-sort="authors" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">authors</button></th><th data-sort="events" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">events</button></th><th data-sort="eoseMs" style="text-align:right" aria-sort="none"><button class="sortbtn" type="button">EOSE</button></th><th style="text-align:right">last</th><th style="text-align:right" title="whether the relay supports negentropy (NIP-77) set reconciliation">NIP-77</th><th style="text-align:right" id="monhead" hidden title="what your trusted relay monitors (NIP-66) say: up, with the fastest round trip they measured, or down">NIP-66</th></tr></thead>
     <tbody id="rows"></tbody>
   </table></div>
 
@@ -248,6 +248,9 @@
         </div>
         <div class="sect"><div class="st">discovery relays <span class="hint">the "phone book"</span></div>
           <textarea class="field" id="disc" rows="3" aria-label="discovery relays"></textarea>
+        </div>
+        <div class="sect"><div class="st">relay monitors <span class="hint">NIP-66, optional</span></div>
+          <textarea class="field" id="monitors" rows="2" aria-label="relay monitors" placeholder="npub1… of a monitor you trust, one per line" title="torii skips follows' relays that every monitor listed here reports offline. Asking reveals the relays torii reads from to the discovery relays. Leave empty to turn this off."></textarea>
         </div>
         <div class="panefoot"><span class="savenote" id="savenote"></span><button class="btn p" id="save">Save &amp; apply</button></div>
       </section>

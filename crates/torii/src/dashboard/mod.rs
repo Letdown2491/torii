@@ -710,6 +710,10 @@ struct StatsResponse {
     series: Option<Vec<u32>>,
     kinds: Option<Vec<KindCount>>,
     relay_rows: Option<Vec<Value>>,
+    /// With relay monitors set: the source relays routing skips because
+    /// they report them offline (the first 50), and how many in all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    monitors: Option<Value>,
     /// The first pass after setup, while it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     warmup: Option<crate::stats::Warmup>,
@@ -833,9 +837,20 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
             .iter()
             .cloned(),
     );
+    let monitors = &d.app.monitors;
+    let watched = monitors.active();
+    if watched {
+        let mut skipped: Vec<String> = monitors.routed().skipped.into_iter().collect();
+        skipped.sort();
+        let count = skipped.len();
+        skipped.truncate(50);
+        out.monitors = Some(json!({ "skipped": skipped, "skippedCount": count }));
+    }
     out.relay_rows = Some(
         rows.into_iter()
             .map(|st| {
+                // The monitors' view, when any has one.
+                let mon = Some(monitors.verdict(&st.url)).filter(|v| watched && v.up + v.down > 0);
                 let neg = match (st.neg_checked, st.neg_supported) {
                     (false, _) => "",
                     (true, true) => "yes",
@@ -853,6 +868,7 @@ async fn stats(State(d): State<Arc<Dash>>, headers: HeaderMap) -> Response {
                     "dead": st.dead_weight(),
                     "neg": neg,
                     "negGained": st.neg_gained,
+                    "mon": mon,
                 })
             })
             .collect(),

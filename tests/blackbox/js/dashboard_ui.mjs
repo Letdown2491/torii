@@ -141,11 +141,17 @@ async function act(page, acts) {
     await page.waitForFunction(() => !document.querySelector('#qtoggles [data-quick="public"]').closest('.qt').classList.contains('on'), null, { timeout: 15000 }).catch(() => {});
     acts.publicOff = await page.locator('#qtoggles .qt.on', { has: page.locator('[data-quick="public"]') }).count() === 0;
   }
-  // The owner saves settings as they are.
+  // The owner saves settings as they are, plus a relay monitor, which
+  // brings the monitors' column to Sources.
   if (await menuOpen(page, 'opt_settings')) {
+    await page.fill('#monitors', pubkey);
     await page.click('#save');
     await page.waitForFunction(() => document.querySelector('#savenote').textContent !== '', null, { timeout: 10000 });
     acts.settings = await note('#savenote');
+    await page.click('#toptabs [data-top="sources"]');
+    await page.locator('#monhead').waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+    acts.monitorsColumn = await page.locator('#monhead').isVisible();
+    if (shots) await page.screenshot({ path: `${shots}/${expectRole}-desktop-35-monitors.png`, fullPage: true });
   }
   // An export downloads.
   if (await menuOpen(page, 'opt_data')) {

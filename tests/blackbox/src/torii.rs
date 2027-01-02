@@ -31,6 +31,8 @@ pub struct ToriiConfig {
     /// `[discovery] relays`. Defaults to an unreachable loopback port so a test
     /// never dials torii's built-in public defaults.
     pub discovery: Vec<String>,
+    /// `[discovery] monitors` (hex): trusted NIP-66 relay monitors.
+    pub monitors: Vec<String>,
     /// `[ingest] wot_inbox`.
     pub wot_inbox: bool,
     /// Public mode: Some turns `[public] enabled` on, with these members
@@ -70,6 +72,7 @@ impl Default for ToriiConfig {
             members: Vec::new(),
             owner: None,
             discovery: vec!["ws://127.0.0.2:9".into()],
+            monitors: Vec::new(),
             wot_inbox: false,
             public: None,
             max_query_limit: 500,
@@ -102,6 +105,12 @@ impl ToriiConfig {
 
     pub fn discovery(mut self, urls: &[&str]) -> Self {
         self.discovery = urls.iter().map(|u| u.to_string()).collect();
+        self
+    }
+
+    /// Trust these keys as NIP-66 relay monitors.
+    pub fn monitors(mut self, keys: &[&Keys]) -> Self {
+        self.monitors = keys.iter().map(|k| pk(k)).collect();
         self
     }
 
@@ -190,6 +199,10 @@ impl ToriiConfig {
         }
         let disc: Vec<String> = self.discovery.iter().map(|d| format!("{d:?}")).collect();
         let _ = writeln!(s, "\n[discovery]\nrelays = [{}]", disc.join(", "));
+        if !self.monitors.is_empty() {
+            let m: Vec<String> = self.monitors.iter().map(|k| format!("{k:?}")).collect();
+            let _ = writeln!(s, "monitors = [{}]", m.join(", "));
+        }
         let _ = writeln!(
             s,
             "{}\n[ingest]\nnegentropy_sync = {}\nwot_inbox = {}\nthread_completion = {}\ncomment_backfill = {}\navoid_dead_relays = {}",

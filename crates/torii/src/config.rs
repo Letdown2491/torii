@@ -346,6 +346,10 @@ pub struct Metrics {
 pub struct Discovery {
     #[serde(default)]
     pub relays: Vec<String>,
+    /// NIP-66 relay monitors whose reports steer feed routing (see
+    /// monitors.rs), as npubs or hex keys. None means the feature is off.
+    #[serde(default)]
+    pub monitors: Vec<String>,
 }
 
 fn default_listen() -> String {
@@ -394,7 +398,21 @@ impl Config {
                 cfg.retention.global_max_gb
             );
         }
+        let monitors = cfg.monitor_keys().len();
         let w = &mut cfg.warnings;
+        for m in &cfg.discovery.monitors {
+            if PublicKey::parse(m).is_err() {
+                w.push(format!(
+                    "[discovery] monitor `{m}` isn't a valid public key (npub or hex) and is left out"
+                ));
+            }
+        }
+        if monitors > crate::monitors::MAX_MONITORS {
+            w.push(format!(
+                "[discovery] monitors lists {monitors} keys; only the first {} are used",
+                crate::monitors::MAX_MONITORS
+            ));
+        }
         for key in unknown {
             w.push(format!(
                 "unknown setting `{key}` is ignored (misspelled, or not used by this version)"
@@ -599,6 +617,30 @@ impl Config {
         } else {
             self.discovery.relays.clone()
         }
+    }
+
+    /// The NIP-66 monitors the owner listed, deduplicated.
+    pub fn monitor_keys(&self) -> Vec<PublicKey> {
+        let mut out: Vec<PublicKey> = Vec::new();
+        for k in self
+            .discovery
+            .monitors
+            .iter()
+            .filter_map(|m| PublicKey::parse(m).ok())
+        {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// The monitors torii uses: [`Self::monitor_keys`], up to
+    /// [`crate::monitors::MAX_MONITORS`].
+    pub fn monitors_used(&self) -> Vec<PublicKey> {
+        let mut k = self.monitor_keys();
+        k.truncate(crate::monitors::MAX_MONITORS);
+        k
     }
 
     pub fn member_keys(&self) -> Vec<PublicKey> {

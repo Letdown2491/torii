@@ -15,6 +15,7 @@ mod ingest;
 mod kinds;
 mod listen;
 mod metrics;
+mod monitors;
 mod net;
 mod nip86;
 mod nip98;
@@ -105,6 +106,8 @@ pub struct AppState {
     pub profiler: Arc<profile::Profiler>,
     /// Which relays have proven to deliver nothing, across restarts.
     pub reputation: Arc<profile::Reputation>,
+    /// What trusted NIP-66 monitors say about the source relays.
+    pub monitors: Arc<monitors::Monitors>,
     /// Fetches what ingested events point at.
     pub hydrator: Arc<hydrate::Hydrator>,
     /// Fetches conversations members are in.
@@ -892,6 +895,7 @@ async fn run() -> anyhow::Result<()> {
         ingest_stats: Arc::default(),
         warmup: Default::default(),
         profiler: Arc::default(),
+        monitors: Arc::default(),
         hydrator: Arc::default(),
         threads: Arc::default(),
         gate: gate.clone(),
