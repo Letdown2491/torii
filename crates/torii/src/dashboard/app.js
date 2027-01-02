@@ -891,7 +891,7 @@ async function retryDelivery(id,btn){
     if(m){ m.delivered=j.delivered; m.delivery=j.delivery; }
     evRender('outbox');
     const d=$('bd-'+id); if(d) d.hidden=false;
-    evNote('outbox','retried · now on '+j.delivered+' relays');
+    evNote('outbox','retried · now on '+j.delivered+' relays',true);
   }catch(e){ evNote('outbox','couldn\'t retry'); btn.disabled=false; btn.textContent='retry failed'; }
 }
 // What a card shows of an event: a profile's name and about, not its JSON.
@@ -899,7 +899,8 @@ function evText(m){
   if(m.kind!==0) return m.content;
   try{ const p=JSON.parse(m.content); const n=p.display_name||p.name||''; return [n&&('Profile: '+n),p.about].filter(Boolean).join(' · ')||'Profile update'; }catch(e){ return m.content; }
 }
-function evNote(view,msg){ const el=$(view+'-count'); if(el){ el.textContent=msg; el.style.color='var(--shu-ink)'; setTimeout(()=>{el.style.color='';},3500); } }
+// A note under a list: red for a failure, jade for a success (`ok`).
+function evNote(view,msg,ok){ const el=$(view+'-count'); if(el){ el.textContent=msg; el.style.color=ok?'var(--jade)':'var(--shu-ink)'; setTimeout(()=>{el.style.color='';},3500); } }
 async function deleteEvent(id){
   if(!signer()){ evNote('outbox','a signer is required to delete'); return; }
   if(!confirm('Delete this event? A signed NIP-09 deletion will be published to your write relays.')) return;
@@ -909,7 +910,7 @@ async function deleteEvent(id){
   const st=EVLIST.outbox; st.items=st.items.filter(m=>m.id!==id); evRender('outbox');
   let j; try{ const r=await fetch('/api/delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(signed)}); if(!r.ok){ evNote('outbox','delete failed: '+await errText(r)); evFetch('outbox',false); return; } j=await r.json(); }catch(e){ evNote('outbox','delete failed'); evFetch('outbox',false); return; }
   if(!j.deleted){ evNote('outbox','torii held no copy to delete · told '+j.published+' of '+(j.published+j.failed)+' relays'); evFetch('outbox',false); return; }
-  evNote('outbox','deleted · told '+j.published+' of '+(j.published+j.failed)+' relays');
+  evNote('outbox','deleted · told '+j.published+' of '+(j.published+j.failed)+' relays',true);
 }
 async function dismissInbox(id){
   try{ const r=await fetch('/api/inbox/dismiss',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id})}); if(!r.ok){ evNote('inbox','remove failed'); return; } }catch(e){ evNote('inbox','remove failed'); return; }

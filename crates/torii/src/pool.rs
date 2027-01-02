@@ -521,12 +521,15 @@ pub enum Refusal {
     Refused(String),
     /// It couldn't be reached, broke off, or didn't answer in time.
     Unreachable(String),
+    /// It wasn't tried: it is in the penalty box for this long yet.
+    Penalized(Duration),
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::Refused(r) | Refusal::Unreachable(r) => f.write_str(r),
+            Refusal::Penalized(d) => write!(f, "in penalty box, {}s remaining", d.as_secs()),
         }
     }
 }
@@ -534,6 +537,12 @@ impl std::fmt::Display for Refusal {
 /// Publish `ev` to one relay and wait for its OK.
 pub async fn publish(url: &str, ev: &Event) -> Result<(), Refusal> {
     let gone = |e: String| Refusal::Unreachable(e);
+    // Said apart from a failed dial, so a retry that never dialled isn't
+    // counted as one that did. A penalty only stands while no connection
+    // has succeeded since, so there is none to use.
+    if let Some(left) = penalty_left(url) {
+        return Err(Refusal::Penalized(left));
+    }
     let run = async {
         let msg = json!(["EVENT", ev]).to_string();
         for _ in 0..2 {
@@ -604,6 +613,14 @@ fn verified(ev: &Event) -> bool {
         }
     }
     true
+}
+
+/// How long `url`'s host stays in the penalty box, if it is in it.
+fn penalty_left(url: &str) -> Option<Duration> {
+    let host = host_key(url)?;
+    let until = POOL.penalty.locked().get(&host)?.1;
+    let now = Instant::now();
+    (until > now).then(|| until.duration_since(now))
 }
 
 /// Publish to every relay at once. Returns (accepted, failed) URLs.

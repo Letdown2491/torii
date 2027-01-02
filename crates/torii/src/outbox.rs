@@ -61,6 +61,10 @@ pub fn delivery(r: &Result<(), pool::Refusal>) -> Delivery {
     match r {
         Ok(()) => Delivery::Ok,
         Err(pool::Refusal::Unreachable(e)) => Delivery::Retry(e.clone()),
+        Err(e @ pool::Refusal::Penalized(left)) => {
+            // The next check after the penalty ends.
+            Delivery::Wait(e.to_string(), left.as_secs() + 1)
+        }
         Err(pool::Refusal::Refused(why)) => {
             let transient = ["rate-limited:", "error:"]
                 .iter()
@@ -671,9 +675,10 @@ mod delivery_tests {
         let retried = |r: Result<(), pool::Refusal>| matches!(delivery(&r), Delivery::Retry(_));
         assert_eq!(delivery(&Ok(())), Delivery::Ok);
         assert!(retried(Err(Unreachable("timed out".into()))));
-        assert!(retried(Err(Unreachable(
-            "in penalty box, 40s remaining".into()
-        ))));
+        assert_eq!(
+            delivery(&Err(pool::Refusal::Penalized(Duration::from_secs(40)))),
+            Delivery::Wait("in penalty box, 40s remaining".into(), 41)
+        );
         assert!(retried(Err(Refused("rate-limited: slow down".into()))));
         assert!(retried(Err(Refused("error: database busy".into()))));
         for why in [

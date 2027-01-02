@@ -60,6 +60,9 @@ pub enum Delivery {
     /// Refused for good (`blocked:`, `invalid:`, `restricted:` and the
     /// rest): the same event would be refused again.
     Refused(String),
+    /// Not tried: the relay is in the pool's penalty box for this many
+    /// seconds yet. Tried again then, without spending one of the tries.
+    Wait(String, u64),
 }
 
 /// When torii retries a failed delivery: this long after the first send,
@@ -122,6 +125,15 @@ fn pending(all: &HashMap<String, Vec<BlastRecord>>, member: &str) -> (usize, usi
 /// queued under the caps.
 fn apply(r: &mut BlastRelay, d: &Delivery, retry: bool, now: u64, sched: &[u64], room: bool) {
     match d {
+        Delivery::Wait(why, secs) => {
+            r.ok = false;
+            r.why = Some(short_why(why));
+            // A manual retry keeps a pending time, and doesn't revive a
+            // delivery torii gave up on, as for a failure.
+            if retry || (r.retry_at.is_none() && r.tries == 0) {
+                r.retry_at = room.then(|| now + (*secs).max(1));
+            }
+        }
         Delivery::Ok => {
             r.ok = true;
             r.why = None;
@@ -869,6 +881,39 @@ mod retry_tests {
             p.failed_relays(&Keys::generate().public_key(), &ev.id),
             None
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_relay_in_the_penalty_box_is_tried_when_it_ends_without_spending_a_try() {
+        let (p, d, k) = setup("penalty");
+        let ev = note(&k, "hi");
+        let b = "wss://b".to_string();
+        p.record_blast_at(&ev, &[(b.clone(), down("timed out"))], 1000, &SCHED);
+        // The first retry finds it penalized for 41 s more.
+        let wait = Delivery::Wait("in penalty box, 40s remaining".into(), 41);
+        p.record_retry_at(
+            &k.public_key(),
+            &ev.id,
+            &[(b.clone(), wait)],
+            true,
+            1060,
+            &SCHED,
+        );
+        let r = relay(&p, &k, &ev, &b);
+        assert_eq!((r.tries, r.retry_at), (0, Some(1101)));
+        assert_eq!(r.why.as_deref(), Some("in penalty box, 40s remaining"));
+        // Then it is dialled and fails: that is the first try.
+        p.record_retry_at(
+            &k.public_key(),
+            &ev.id,
+            &[(b.clone(), down("timed out"))],
+            true,
+            1101,
+            &SCHED,
+        );
+        let r = relay(&p, &k, &ev, &b);
+        assert_eq!((r.tries, r.retry_at), (1, Some(1101 + 600)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
