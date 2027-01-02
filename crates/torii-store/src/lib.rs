@@ -1,12 +1,24 @@
 //! torii's event store: one LMDB environment (through heed) holding the events
 //! and torii's own indexes.
 //!
-//! Every index key ends in `inverted created_at, id`, so a forward cursor walks
-//! newest first, ties broken by the lowest id (the NIP-01 order). A query opens
-//! one cursor per index prefix it needs (each author and kind pair of a feed,
-//! say), merges them, and reads an event body only when the merge reaches it.
-//! Index values carry what a cursor can check without the body: the kind in
-//! the author and tag indexes, the author in the kind index.
+//! Each event gets a serial when it is stored: a u64 that only grows and is
+//! never reused, kept big-endian so keys sort by it. The body is stored under
+//! its serial, so new bodies always go at the end of their table and its pages
+//! fill up. Two small tables map an id to its serial and back. Every index key
+//! ends in `inverted created_at, id prefix, serial`: a forward cursor walks
+//! newest first, and among events of one second by the first four bytes of
+//! their id. The NIP-01 order breaks ties by the whole id, so the rare events
+//! that share a second and a prefix are looked up and put in order as the
+//! walk reaches them (see [`Merge::next`]).
+//!
+//! A query opens one cursor per index prefix it needs (each author and kind
+//! pair of a feed, say), merges them, and reads an event body only when the
+//! merge reaches it. Index values carry what a cursor can check without the
+//! body: the kind in the tag index, the author in the kind index.
+//!
+//! There is no index by author alone: a filter naming authors and no kinds
+//! walks each author's kinds in the author and kind index, found by seeking
+//! from one kind the author used to the next.
 //!
 //! Single-letter tags are indexed by their first value, except on follow lists
 //! (kind 3): a list of 800 follows would add 800 scattered keys, and no query
@@ -28,7 +40,7 @@
 //! and who may read what belong to the relay.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -36,7 +48,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 
 use heed::types::Bytes;
 use heed::{
-    CommitOrAbort, CompactionOption, Database, EnvFlags, EnvOpenOptions, RwTxn, WithoutTls,
+    CommitOrAbort, CompactionOption, Database, EnvFlags, EnvOpenOptions, PutFlags, RwTxn,
+    WithoutTls,
 };
 
 /// Read transactions carry no thread-local state, so they may cross threads.
@@ -55,14 +68,20 @@ mod stats;
 pub use stats::{Histogram, Snapshot, WriteStats};
 
 /// The on-disk layout this code reads and writes. Schema 1 (0.39 to 0.41)
-/// lacked the expiry and address indexes; opening one adds them.
-pub const SCHEMA: u32 = 2;
+/// and 2 (0.42 and 0.43) keyed everything by event id; opening one rewrites
+/// it as schema 3 (see [`Store::open`]).
+pub const SCHEMA: u32 = 3;
 
 /// Kinds whose tags are not indexed.
 const UNINDEXED_TAGS: [u16; 1] = [3];
 
 const ID: usize = 32;
 const TS: usize = 8;
+/// How much of the id index keys carry, to order events of one second.
+const PFX: usize = 4;
+const SERIAL: usize = 8;
+/// What every index key ends in: inverted created_at, id prefix, serial.
+const TAIL: usize = TS + PFX + SERIAL;
 
 #[derive(Debug)]
 pub enum Error {
@@ -79,6 +98,12 @@ pub enum Error {
     Closed,
     /// Upgrading the store's layout needs more room than its map allows.
     UpgradeFull,
+    /// Upgrading the store's layout writes a new copy beside the old one,
+    /// and the disk hasn't room for it: about `need` bytes, with `free`.
+    UpgradeDisk {
+        need: u64,
+        free: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -91,6 +116,12 @@ impl fmt::Display for Error {
             Error::UpgradeFull => write!(
                 f,
                 "store: upgrading to schema {SCHEMA} needs more room than the store's map allows; raise map_size_gb in the config and start torii again (nothing was changed)"
+            ),
+            Error::UpgradeDisk { need, free } => write!(
+                f,
+                "store: upgrading to schema {SCHEMA} writes a new copy of the store beside the old one, which needs about {} MB of free disk, and there are {} MB; free some space and start torii again (nothing was changed)",
+                need.div_ceil(1 << 20),
+                free / (1 << 20)
             ),
             Error::Schema(v) => write!(f, "store: schema {v} on disk, this build reads {SCHEMA}"),
             Error::Meta(what) => write!(
@@ -209,24 +240,51 @@ impl Limits {
 
 /// What an index entry shows of an event, for a caller that may be able to
 /// decide on it without reading the body (see [`Store::count_within`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Entry {
-    pub id: EventId,
+pub struct Entry<'a> {
     pub created_at: Timestamp,
     /// None where the indexes walked don't hold it: the time index holds
     /// neither, and the tag index no author.
     pub kind: Option<u16>,
     pub author: Option<PublicKey>,
+    serial: u64,
+    known: Option<[u8; ID]>,
+    lookup: &'a dyn Fn(u64) -> Option<[u8; ID]>,
+}
+
+impl Entry<'_> {
+    /// The event's id. Index keys hold only its first bytes, so this looks
+    /// the rest up, only when asked: most entries are settled without it.
+    /// An id that can't be read comes back as all zeros, which names no
+    /// event.
+    pub fn id(&self) -> EventId {
+        EventId::from_byte_array(
+            self.known
+                .or_else(|| (self.lookup)(self.serial))
+                .unwrap_or([0; ID]),
+        )
+    }
+}
+
+impl fmt::Debug for Entry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("serial", &self.serial)
+            .field("created_at", &self.created_at)
+            .field("kind", &self.kind)
+            .field("author", &self.author)
+            .finish()
+    }
 }
 
 /// Decides on an event from its index entry, or None to read the body.
 type Judge<'j> = dyn FnMut(&Entry) -> Option<bool> + 'j;
 
-/// What a walk found: an event's time and id, and its body unless the
-/// index alone settled it.
+/// What a walk found: an event's time and serial, its id when the walk
+/// already knows it, and its body unless the index alone settled it.
 struct Found<'t> {
     at: u64,
-    id: [u8; ID],
+    serial: u64,
+    id: Option<[u8; ID]>,
     body: Option<(Event, &'t [u8])>,
 }
 
@@ -234,14 +292,25 @@ struct Found<'t> {
 #[derive(Clone, Copy)]
 struct Seen {
     ts: [u8; TS],
-    id: [u8; ID],
+    pfx: [u8; PFX],
+    serial: u64,
+    /// The whole id, once a tie or an id sieve had it looked up.
+    id: Option<[u8; ID]>,
     kind: Option<u16>,
     author: Option<[u8; 32]>,
     /// Found under a tag that meets the filter's tag condition.
     tags_met: bool,
 }
 
+/// Where an entry sits in a walk: newest first, then by id prefix. The
+/// serial tells apart events sharing both.
+type Place = ([u8; TS], [u8; PFX], u64);
+
 impl Seen {
+    fn place(&self) -> Place {
+        (self.ts, self.pfx, self.serial)
+    }
+
     /// Whether the event matches `f` (created at `at`), if the indexes
     /// show enough to say. Expiry is checked apart.
     fn settles(&self, f: &Filter, at: u64) -> Option<bool> {
@@ -271,7 +340,6 @@ fn index_facts(ix: Ix, key: &[u8], val: &[u8]) -> (Option<u16>, Option<[u8; 32]>
     let author = |b: &[u8]| b.try_into().ok();
     match ix {
         Ix::Kinds => (kind(&key[..2]), author(val)),
-        Ix::Authors => (kind(val), author(&key[..32])),
         Ix::AuthorKinds => (kind(&key[32..34]), author(&key[..32])),
         Ix::Tags => (kind(val), None),
         Ix::Created | Ix::Expiry | Ix::Addr => (None, None),
@@ -317,22 +385,21 @@ impl Reader<'_> {
 
 #[derive(Clone, Copy)]
 enum Ix {
-    /// inv_ts id -> ()
+    /// inv_ts pfx serial -> ()
     Created,
-    /// kind inv_ts id -> pubkey
+    /// kind inv_ts pfx serial -> pubkey
     Kinds,
-    /// pubkey inv_ts id -> kind
-    Authors,
-    /// pubkey kind inv_ts id -> ()
+    /// pubkey kind inv_ts pfx serial -> ()
     AuthorKinds,
-    /// letter mark value inv_ts id -> kind
+    /// letter mark value inv_ts pfx serial -> kind
     Tags,
-    /// id -> expiration (u64) kind (u16), for events with a NIP-40
+    /// serial -> expiration (u64) kind (u16), for events with a NIP-40
     /// expiration tag. An expiration of 0 marks an event whose body was
     /// deleted without its index entries (it didn't decode): the index
     /// path treats it as expired, and the sweep leaves it alone.
     Expiry,
-    /// pubkey kind sha256(d) inv_ts id -> (), for addressable events.
+    /// pubkey kind sha256(d) inv_ts pfx serial -> (), for addressable
+    /// events.
     Addr,
 }
 
@@ -340,11 +407,22 @@ enum Ix {
 /// compaction.
 struct Inner {
     env: Env,
+    /// The schema, and the next serial to hand out.
+    meta: Db,
+    /// serial -> the event's JSON, as it came.
     events: Db,
+    /// id -> serial.
+    ids: Db,
+    /// serial -> id, so an index entry's id can be had without the body.
+    serial_ids: Db,
     created: Db,
     kinds: Db,
-    authors: Db,
     author_kinds: Db,
+    /// pubkey kind -> the newest created_at (u64) of that author's events
+    /// of that kind, and how many there are (u32): which kinds a filter
+    /// naming only authors walks. The time is kept as an upper bound: a
+    /// deletion leaves it as it was.
+    authored: Db,
     tags: Db,
     expiry: Db,
     addr: Db,
@@ -382,6 +460,8 @@ fn create_store_dir(dir: &Path) -> Result<()> {
 }
 
 impl Inner {
+    /// Open the schema 3 store in `dir`, creating it if there is none. An
+    /// older schema is refused here: [`Store::open`] rewrites it first.
     fn open(dir: &Path, map_size: usize) -> Result<Inner> {
         create_store_dir(dir)?;
         // SAFETY: torii opens each store directory once per process, and
@@ -393,78 +473,76 @@ impl Inner {
             o.open(dir)?
         };
         let w = env.write_txn()?;
-        // Set while a schema 1 store is being upgraded: the map running out
-        // anywhere in this transaction (the new entries, or the commit that
-        // writes them) is then the upgrade's doing.
-        let mut upgrading = false;
         let tables = env
             .create_databases_and_commit(w, |o, w| -> Result<_> {
                 let meta: Database<Bytes, Bytes> = o.create_database(w, Some("meta"))?;
-                let on_disk = match meta.get(w, b"schema")? {
-                    None => None,
-                    Some(v) => Some(
-                        v.try_into()
-                            .map(u32::from_be_bytes)
-                            .map_err(|_| Error::Meta("schema version"))?,
-                    ),
-                };
-                // Schema 1 is schema 2 without two indexes, added below.
-                // Anything else is a layout this build doesn't know.
+                let on_disk = schema_in(&meta, w)?;
                 if let Some(v) = on_disk
                     && v != SCHEMA
-                    && v != 1
                 {
                     return Err(Error::Schema(v));
                 }
-                let t: [Database<Bytes, Bytes>; 8] = [
+                let t: [Database<Bytes, Bytes>; 11] = [
+                    meta,
                     o.create_database(w, Some("events"))?,
+                    o.create_database(w, Some("ids"))?,
+                    o.create_database(w, Some("serial_ids"))?,
                     o.create_database(w, Some("created"))?,
                     o.create_database(w, Some("kinds"))?,
-                    o.create_database(w, Some("authors"))?,
                     o.create_database(w, Some("author_kinds"))?,
+                    o.create_database(w, Some("authored"))?,
                     o.create_database(w, Some("tags"))?,
                     o.create_database(w, Some("expiry"))?,
                     o.create_database(w, Some("addr"))?,
                 ];
-                if on_disk == Some(1) {
-                    upgrading = true;
-                    upgrade_from_1(w, &t[0], &t[6], &t[7])?;
-                }
                 // Written only when it changes: a store already at SCHEMA
                 // opens without dirtying a page, even with its map full.
-                if on_disk != Some(SCHEMA) {
-                    meta.put(w, b"schema", &SCHEMA.to_be_bytes())?;
+                if on_disk.is_none() {
+                    t[0].put(w, b"schema", &SCHEMA.to_be_bytes())?;
+                }
+                // The next serial is kept in meta, and never below what the
+                // tables hold, so a serial is never handed out twice: not
+                // after the newest event is deleted, nor if meta was lost.
+                let floor = [&t[1], &t[3]]
+                    .into_iter()
+                    .map(|db| Ok(db.last(w)?.map_or(0, |(k, _)| serial_of_key(k) + 1)))
+                    .collect::<Result<Vec<u64>>>()?
+                    .into_iter()
+                    .max()
+                    .unwrap_or(0)
+                    .max(1);
+                if next_in(&t[0], w)? < floor {
+                    t[0].put(w, NEXT, &floor.to_be_bytes())?;
                 }
                 Ok(CommitOrAbort::<_, ()>::Commit(t))
-            })
-            .map_err(|e| {
-                if upgrading && e.is_full() {
-                    Error::UpgradeFull
-                } else {
-                    e
-                }
             })?
             .unwrap_commit();
         let [
+            meta,
             events,
+            ids,
+            serial_ids,
             created,
             kinds,
-            authors,
             author_kinds,
+            authored,
             tags,
             expiry,
             addr,
         ] = tables;
         Ok(Inner {
+            env,
+            meta,
             events,
+            ids,
+            serial_ids,
             created,
             kinds,
-            authors,
             author_kinds,
+            authored,
             tags,
             expiry,
             addr,
-            env,
         })
     }
 
@@ -479,7 +557,6 @@ impl Inner {
         match ix {
             Ix::Created => &self.created,
             Ix::Kinds => &self.kinds,
-            Ix::Authors => &self.authors,
             Ix::AuthorKinds => &self.author_kinds,
             Ix::Tags => &self.tags,
             Ix::Expiry => &self.expiry,
@@ -487,31 +564,52 @@ impl Inner {
         }
     }
 
+    /// Every table, for sizes.
+    fn tables(&self) -> [&Db; 11] {
+        [
+            &self.meta,
+            &self.events,
+            &self.ids,
+            &self.serial_ids,
+            &self.created,
+            &self.kinds,
+            &self.author_kinds,
+            &self.authored,
+            &self.tags,
+            &self.expiry,
+            &self.addr,
+        ]
+    }
+
     /// Save one event, replacing older versions of a replaceable or
     /// addressable one, and applying NIP-09: a deletion removes what it names
     /// in the same transaction, and an event its author deleted is refused.
     /// Callers decide what else may be stored (ephemeral kinds, scoping).
     fn save(&self, ev: &Event) -> Result<Saved> {
-        let mut w = self.env.write_txn()?;
-        let saved = self.save_in(&mut w, ev)?;
-        w.commit()?;
-        Ok(saved)
+        Ok(self.save_many(&[ev])?.remove(0))
     }
 
     /// Save many events in one transaction (one disk sync).
     fn save_many(&self, evs: &[&Event]) -> Result<Vec<Saved>> {
         let mut w = self.env.write_txn()?;
+        // Serials come from meta and go back to it in the same
+        // transaction: LMDB runs one writer at a time, so two writers can't
+        // hand out the same one, and an aborted batch hands out none.
+        let mut next = next_in(&self.meta, &w)?;
+        let before = next;
         let mut out = Vec::with_capacity(evs.len());
         for ev in evs {
-            out.push(self.save_in(&mut w, ev)?);
+            out.push(self.save_in(&mut w, &mut next, ev)?);
+        }
+        if next != before {
+            self.meta.put(&mut w, NEXT, &next.to_be_bytes())?;
         }
         w.commit()?;
         Ok(out)
     }
 
-    fn save_in(&self, w: &mut RwTxn, ev: &Event) -> Result<Saved> {
-        let id = ev.id.as_bytes();
-        if self.events.get(w, id)?.is_some() {
+    fn save_in(&self, w: &mut RwTxn, next: &mut u64, ev: &Event) -> Result<Saved> {
+        if self.ids.get(w, ev.id.as_bytes())?.is_some() {
             return Ok(Saved::Duplicate);
         }
         // NIP-09 in the same transaction as the save, so a deletion can't
@@ -519,7 +617,7 @@ impl Inner {
         // can't go without its tombstone staying.
         if ev.kind == Kind::EventDeletion {
             let deleted = self.apply_deletion(w, ev)?;
-            self.put(w, ev)?;
+            self.put(w, next, ev, ev.as_json().as_bytes())?;
             return Ok(Saved::Stored {
                 replaced: Vec::new(),
                 deleted,
@@ -531,9 +629,9 @@ impl Inner {
         let mut replaced = Vec::new();
         if ev.kind.is_replaceable() || ev.kind.is_addressable() {
             let d = d_tag(ev);
-            let ids = self.versions(w, &ev.pubkey, ev.kind.as_u16(), d)?;
-            for old_id in ids {
-                let Some(old) = self.get_in(w, &old_id)? else {
+            let serials = self.versions(w, &ev.pubkey, ev.kind.as_u16(), d)?;
+            for serial in serials {
+                let Some(old) = self.event_at(w, serial)? else {
                     continue;
                 };
                 if ev.kind.is_addressable() && d_tag(&old) != d {
@@ -544,40 +642,68 @@ impl Inner {
                 {
                     return Ok(Saved::Superseded);
                 }
-                replaced.push(old);
+                replaced.push((serial, old));
             }
-            for old in &replaced {
-                self.remove_in(w, old)?;
+            for (serial, old) in &replaced {
+                self.remove_in(w, *serial, old)?;
             }
         }
-        self.put(w, ev)?;
+        self.put(w, next, ev, ev.as_json().as_bytes())?;
         Ok(Saved::Stored {
-            replaced,
+            replaced: replaced.into_iter().map(|(_, ev)| ev).collect(),
             deleted: 0,
         })
     }
 
-    fn put(&self, w: &mut RwTxn, ev: &Event) -> Result<()> {
+    /// Store `ev`, whose JSON is `json`, under the next serial, with its
+    /// index entries. Serials only grow, so the body and the id go at the
+    /// end of their tables (LMDB's append, which fills pages).
+    fn put(&self, w: &mut RwTxn, next: &mut u64, ev: &Event, json: &[u8]) -> Result<()> {
+        let serial = *next;
+        *next += 1;
+        let key = serial.to_be_bytes();
         self.events
-            .put(w, ev.id.as_bytes(), ev.as_json().as_bytes())?;
-        for (ix, key, val) in entries(ev) {
+            .put_with_flags(w, PutFlags::APPEND, &key, json)?;
+        self.serial_ids
+            .put_with_flags(w, PutFlags::APPEND, &key, ev.id.as_bytes())?;
+        self.ids.put(w, ev.id.as_bytes(), &key)?;
+        for (ix, key, val) in entries(ev, serial) {
             self.db(ix).put(w, &key, &val)?;
+        }
+        self.count_authored(w, ev, true)
+    }
+
+    /// Count `ev` in or out of [`Inner::authored`].
+    fn count_authored(&self, w: &mut RwTxn, ev: &Event, add: bool) -> Result<()> {
+        let key = cat(&[&ev.pubkey.to_bytes(), &ev.kind.as_u16().to_be_bytes()]);
+        let (mut newest, mut n) = match self.authored.get(w, &key)? {
+            Some(v) if v.len() == 12 => (
+                u64::from_be_bytes(v[..8].try_into().expect("8 bytes")),
+                u32::from_be_bytes(v[8..].try_into().expect("4 bytes")),
+            ),
+            _ => (0, 0),
+        };
+        if add {
+            newest = newest.max(ev.created_at.as_secs());
+            n = n.saturating_add(1);
+        } else {
+            n = n.saturating_sub(1);
+        }
+        if n == 0 {
+            self.authored.delete(w, &key)?;
+        } else {
+            self.authored
+                .put(w, &key, &cat(&[&newest.to_be_bytes(), &n.to_be_bytes()]))?;
         }
         Ok(())
     }
 
-    /// The ids stored at the address (`pubkey`, `kind`, `d`) of a
+    /// The serials stored at the address (`pubkey`, `kind`, `d`) of a
     /// replaceable or addressable kind. `d` is ignored for a replaceable
     /// kind. Through the address index for an addressable kind, so an
     /// author's other addresses of that kind aren't read; the caller still
     /// checks the d tag of each, as two d tags could share a hash.
-    fn versions(
-        &self,
-        txn: &RoTxn,
-        pubkey: &PublicKey,
-        kind: u16,
-        d: &str,
-    ) -> Result<Vec<[u8; ID]>> {
+    fn versions(&self, txn: &RoTxn, pubkey: &PublicKey, kind: u16, d: &str) -> Result<Vec<u64>> {
         let (db, prefix) = if Kind::from(kind).is_addressable() {
             (&self.addr, addr_prefix(pubkey, kind, d).to_vec())
         } else {
@@ -586,11 +712,11 @@ impl Inner {
                 cat(&[&pubkey.to_bytes(), &kind.to_be_bytes()]),
             )
         };
-        let mut ids = Vec::new();
+        let mut serials = Vec::new();
         for item in db.prefix_iter(txn, &prefix)? {
-            ids.push(tail_id(item?.0));
+            serials.push(tail_serial(item?.0));
         }
-        Ok(ids)
+        Ok(serials)
     }
 
     /// The deletions (kind 5) whose `letter` tag is `value`, as stored.
@@ -600,16 +726,16 @@ impl Inner {
         };
         let prefix = tag_key(letter, value);
         let del = Kind::EventDeletion.as_u16().to_be_bytes();
-        let mut ids = Vec::new();
+        let mut serials = Vec::new();
         for item in self.tags.prefix_iter(txn, &prefix)? {
             let (key, kind) = item?;
             if kind == del {
-                ids.push(tail_id(key));
+                serials.push(tail_serial(key));
             }
         }
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(ev) = self.get_in(txn, &id)? {
+        for serial in serials {
+            if let Some(ev) = self.event_at(txn, serial)? {
                 out.push(ev);
             }
         }
@@ -653,17 +779,18 @@ impl Inner {
     /// kind but a deletion) or by address (versions up to its time). Returns
     /// how many it removed.
     fn apply_deletion(&self, w: &mut RwTxn, del: &Event) -> Result<usize> {
-        let mut doomed: Vec<Event> = Vec::new();
+        let mut doomed: Vec<(u64, Event)> = Vec::new();
         for tag in del.tags.iter() {
             let Some(value) = tag.content() else { continue };
             match tag.kind() {
                 "e" => {
                     if let Some(raw) = unhex32(value)
-                        && let Some(target) = self.get_in(w, &raw)?
+                        && let Some(serial) = self.serial_of(w, &raw)?
+                        && let Some(target) = self.event_at(w, serial)?
                         && target.pubkey == del.pubkey
                         && target.kind != Kind::EventDeletion
                     {
-                        doomed.push(target);
+                        doomed.push((serial, target));
                     }
                 }
                 "a" => {
@@ -679,12 +806,12 @@ impl Inner {
                         continue;
                     }
                     let d = d.unwrap_or("");
-                    for id in self.versions(w, &p, k, d)? {
-                        if let Some(old) = self.get_in(w, &id)?
+                    for serial in self.versions(w, &p, k, d)? {
+                        if let Some(old) = self.event_at(w, serial)?
                             && old.created_at <= del.created_at
                             && (kind.is_replaceable() || d_tag(&old) == d)
                         {
-                            doomed.push(old);
+                            doomed.push((serial, old));
                         }
                     }
                 }
@@ -693,9 +820,9 @@ impl Inner {
         }
         let mut n = 0;
         let mut gone = HashSet::new();
-        for ev in doomed {
-            if gone.insert(ev.id) {
-                self.remove_in(w, &ev)?;
+        for (serial, ev) in doomed {
+            if gone.insert(serial) {
+                self.remove_in(w, serial, &ev)?;
                 n += 1;
             }
         }
@@ -708,15 +835,21 @@ impl Inner {
         let mut w = self.env.write_txn()?;
         let mut n = 0;
         for id in ids {
-            if let Some(ev) = self.get_in(&w, id.as_bytes())? {
-                self.remove_in(&mut w, &ev)?;
+            let Some(serial) = self.serial_of(&w, id.as_bytes())? else {
+                continue;
+            };
+            if let Some(ev) = self.event_at(&w, serial)? {
+                self.remove_in(&mut w, serial, &ev)?;
                 n += 1;
-            } else if self.events.delete(&mut w, id.as_bytes())? {
+            } else if self.events.delete(&mut w, &serial.to_be_bytes())? {
                 // A body that doesn't decode: its index entries can't be
                 // worked out, and stay. Reads that need the body pass them
                 // over; the mark keeps counts from the index from counting
-                // them.
-                self.mark_gone(&mut w, id.as_bytes())?;
+                // them. The id goes, so the event can be stored again (under
+                // a new serial).
+                self.ids.delete(&mut w, id.as_bytes())?;
+                self.serial_ids.delete(&mut w, &serial.to_be_bytes())?;
+                self.mark_gone(&mut w, serial)?;
                 n += 1;
             }
         }
@@ -724,10 +857,10 @@ impl Inner {
         Ok(n)
     }
 
-    /// Mark `id` in the expiry index as an event without a body (see
+    /// Mark `serial` in the expiry index as an event without a body (see
     /// [`Ix::Expiry`]).
-    fn mark_gone(&self, w: &mut RwTxn, id: &[u8]) -> Result<()> {
-        self.expiry.put(w, id, &[0u8; 10])?;
+    fn mark_gone(&self, w: &mut RwTxn, serial: u64) -> Result<()> {
+        self.expiry.put(w, &serial.to_be_bytes(), &[0u8; 10])?;
         Ok(())
     }
 
@@ -740,28 +873,51 @@ impl Inner {
         let del = Kind::EventDeletion.as_u16();
         let mut out = Vec::new();
         for item in self.expiry.iter(&r)? {
-            let (id, val) = item?;
-            let (Ok(id), Some(exp), Some(kind)) = (
-                <[u8; ID]>::try_from(id),
+            let (key, val) = item?;
+            let (Ok(serial), Some(exp), Some(kind)) = (
+                <[u8; SERIAL]>::try_from(key),
                 val.get(..8).and_then(|b| b.try_into().ok()),
                 val.get(8..10).and_then(|b| b.try_into().ok()),
             ) else {
                 continue;
             };
             let exp = u64::from_be_bytes(exp);
-            if exp != 0 && exp < now && u16::from_be_bytes(kind) != del {
+            if exp != 0
+                && exp < now
+                && u16::from_be_bytes(kind) != del
+                && let Some(id) = self.id_at(&r, u64::from_be_bytes(serial))?
+            {
                 out.push(EventId::from_byte_array(id));
             }
         }
         Ok(out)
     }
 
-    fn remove_in(&self, w: &mut RwTxn, ev: &Event) -> Result<()> {
-        self.events.delete(w, ev.id.as_bytes())?;
-        for (ix, key, _) in entries(ev) {
+    fn remove_in(&self, w: &mut RwTxn, serial: u64, ev: &Event) -> Result<()> {
+        let key = serial.to_be_bytes();
+        self.events.delete(w, &key)?;
+        self.serial_ids.delete(w, &key)?;
+        self.ids.delete(w, ev.id.as_bytes())?;
+        for (ix, key, _) in entries(ev, serial) {
             self.db(ix).delete(w, &key)?;
         }
-        Ok(())
+        self.count_authored(w, ev, false)
+    }
+
+    /// The serial an id is stored under.
+    fn serial_of(&self, txn: &RoTxn, id: &[u8]) -> Result<Option<u64>> {
+        Ok(self
+            .ids
+            .get(txn, id)?
+            .and_then(|v| <[u8; SERIAL]>::try_from(v).ok().map(u64::from_be_bytes)))
+    }
+
+    /// The id stored under a serial.
+    fn id_at(&self, txn: &RoTxn, serial: u64) -> Result<Option<[u8; ID]>> {
+        Ok(self
+            .serial_ids
+            .get(txn, &serial.to_be_bytes())?
+            .and_then(|v| v.try_into().ok()))
     }
 
     /// One event by id, expired or not.
@@ -774,7 +930,7 @@ impl Inner {
     fn retain_stored(&self, ids: &mut Vec<EventId>) -> Result<()> {
         let r = self.env.read_txn()?;
         let mut err = None;
-        ids.retain(|id| match self.events.get(&r, id.as_bytes()) {
+        ids.retain(|id| match self.ids.get(&r, id.as_bytes()) {
             Ok(v) => v.is_some(),
             Err(e) => {
                 err.get_or_insert(e);
@@ -796,12 +952,26 @@ impl Inner {
 
     /// [`Self::get_in`], with the stored JSON as well.
     fn get_raw_in<'t>(&self, txn: &'t RoTxn, id: &[u8]) -> Result<Option<(Event, &'t [u8])>> {
-        match self.events.get(txn, id)? {
+        match self.serial_of(txn, id)? {
+            Some(serial) => self.raw_at(txn, serial),
+            None => Ok(None),
+        }
+    }
+
+    /// The event stored under `serial`, as [`Self::get_in`] has it.
+    fn event_at(&self, txn: &RoTxn, serial: u64) -> Result<Option<Event>> {
+        Ok(self.raw_at(txn, serial)?.map(|(ev, _)| ev))
+    }
+
+    /// [`Self::event_at`], with the stored JSON as well.
+    fn raw_at<'t>(&self, txn: &'t RoTxn, serial: u64) -> Result<Option<(Event, &'t [u8])>> {
+        match self.events.get(txn, &serial.to_be_bytes())? {
             None => Ok(None),
             Some(raw) => match Event::from_json(raw) {
                 Ok(ev) => Ok(Some((ev, raw))),
                 Err(_) => {
-                    corrupt(id);
+                    let id = self.id_at(txn, serial)?.unwrap_or([0; ID]);
+                    corrupt(&id);
                     Ok(None)
                 }
             },
@@ -886,16 +1056,33 @@ impl Inner {
         let r = self.env.read_txn()?;
         let mut out: Vec<IdAt> = Vec::new();
         let mut full = false;
+        let mut err = None;
         let cut = self.scan(&r, filter, parts, limits, Some(judge), |found, rd| {
-            if found.body.is_none_or(|(ev, _)| keep(&ev, rd)) {
+            if found.body.as_ref().is_none_or(|(ev, _)| keep(ev, rd)) {
+                // Settled from the index: the id comes from the serial's
+                // own table, still without the body.
+                let id = match found.id {
+                    Some(id) => Some(id),
+                    None => match self.id_at(&r, found.serial) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            err = Some(e);
+                            return false;
+                        }
+                    },
+                };
+                let Some(id) = id else { return true };
                 if out.len() == limit {
                     full = true;
                     return false;
                 }
-                out.push((found.at, found.id));
+                out.push((found.at, id));
             }
             true
         })?;
+        if let Some(e) = err {
+            return Err(e);
+        }
         Ok((out, cut || full))
     }
 
@@ -921,17 +1108,70 @@ impl Inner {
         Ok((n, cut))
     }
 
-    /// Whether the event stored under `id` has expired (NIP-40), from the
-    /// expiry index. `any` is false when the index is empty.
-    fn expired_by_index(&self, r: &RoTxn, id: &[u8], any: bool, now: u64) -> Result<bool> {
+    /// Whether the event stored under `serial` has expired (NIP-40), from
+    /// the expiry index. `any` is false when the index is empty.
+    fn expired_by_index(&self, r: &RoTxn, serial: u64, any: bool, now: u64) -> Result<bool> {
         if !any {
             return Ok(false);
         }
         Ok(self
             .expiry
-            .get(r, id)?
+            .get(r, &serial.to_be_bytes())?
             .and_then(|v| v.get(..8)?.try_into().ok())
             .is_some_and(|b: [u8; 8]| u64::from_be_bytes(b) < now))
+    }
+
+    /// Cursors on each kind `authors` have events of, from `since` to
+    /// `until`, for a filter naming authors and no kinds. The kinds come
+    /// from [`Inner::authored`], with the newest time of each: a cursor
+    /// starts closed, placed at that time, and is only opened (a seek) when
+    /// the walk reaches it, which a walk with a limit often never does.
+    /// Many authors are found by reading the whole table once, rather than
+    /// with a seek each.
+    fn author_walkers<'c>(
+        &'c self,
+        r: &'c RoTxn,
+        authors: &[[u8; 32]],
+        part: usize,
+        since: u64,
+        until: u64,
+    ) -> Result<Vec<Walker<'c>>> {
+        let mut out = Vec::new();
+        let mut add = |key: &[u8], val: &[u8]| {
+            let Some(newest) = val
+                .get(..8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_be_bytes)
+            else {
+                return;
+            };
+            if newest < since || key.len() != 34 {
+                return;
+            }
+            let mut w = Walker::new(Ix::AuthorKinds, part, false, key, since, until);
+            w.top = Some(newest.min(until));
+            out.push(w);
+        };
+        if (authors.len() as u64).saturating_mul(16) >= self.authored.len(r)? {
+            let wanted: HashSet<&[u8; 32]> = authors.iter().collect();
+            for item in self.authored.iter(r)? {
+                let (key, val) = item?;
+                if key
+                    .get(..32)
+                    .is_some_and(|pk| <&[u8; 32]>::try_from(pk).is_ok_and(|pk| wanted.contains(pk)))
+                {
+                    add(key, val);
+                }
+            }
+        } else {
+            for pubkey in authors {
+                for item in self.authored.prefix_iter(r, pubkey)? {
+                    let (key, val) = item?;
+                    add(key, val);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Hands `visit` each matching, unexpired event, newest first, until it
@@ -970,17 +1210,21 @@ impl Inner {
                     return Ok(true);
                 }
                 bodies -= 1;
-                if let Some((ev, raw)) = self.get_raw_in(r, id.as_bytes())?
+                if let Some(serial) = self.serial_of(r, id.as_bytes())?
+                    && let Some((ev, raw)) = self.raw_at(r, serial)?
                     && matches(&ev)
                 {
-                    evs.push((ev, raw));
+                    evs.push((serial, ev, raw));
                 }
             }
-            evs.sort_by(|(a, _), (b, _)| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-            for (ev, raw) in evs {
+            evs.sort_by(|(_, a, _), (_, b, _)| {
+                b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id))
+            });
+            for (serial, ev, raw) in evs {
                 let found = Found {
                     at: ev.created_at.as_secs(),
-                    id: ev.id.to_bytes(),
+                    serial,
+                    id: Some(ev.id.to_bytes()),
                     body: Some((ev, raw)),
                 };
                 if !visit(found, &reader) {
@@ -1008,160 +1252,61 @@ impl Inner {
             _ => None,
         };
 
-        // What each part's cursors can check from the index alone.
-        struct Sieve<'p> {
-            authors: Option<HashSet<[u8; 32]>>,
-            kinds: Option<HashSet<u16>>,
-            ids: Option<&'p HashSet<EventId>>,
-        }
-        let sieves: Vec<Sieve> = parts
-            .iter()
-            .map(|p| Sieve {
-                // A filter with authors plans by author, so the part's own
-                // `authors` only matters when its filter has none.
-                authors: nonempty(&p.filter.authors)
-                    .map(|a| a.iter().map(|p| p.to_bytes()).collect())
-                    .or_else(|| {
-                        p.authors
-                            .as_ref()
-                            .map(|a| a.iter().map(|p| p.to_bytes()).collect())
-                    }),
-                kinds: nonempty(&p.filter.kinds).map(|k| k.iter().map(|k| k.as_u16()).collect()),
-                ids: p.ids.as_deref(),
-            })
-            .collect();
-
-        struct Walker<'c> {
-            ix: Ix,
-            part: usize,
-            /// Every entry under this cursor's prefix has a tag meeting the
-            /// filter's tag condition: a raw value (a hashed one could be a
-            /// collision) of the filter's one tag letter, among its values.
-            tags_met: bool,
-            range: heed::RoRange<'c, Bytes, Bytes>,
-        }
-        let mut cursors = Vec::new();
+        let sieves: Vec<Sieve> = parts.iter().map(Sieve::of).collect();
+        let mut walkers = Vec::new();
         for (n, part) in parts.iter().enumerate() {
+            // Authors without kinds: a cursor on each kind they used.
+            let mut authors: Vec<[u8; 32]> = Vec::new();
             for (ix, prefix) in plan(&part.filter) {
+                if matches!(ix, Ix::AuthorKinds)
+                    && let Ok(pk) = <[u8; 32]>::try_from(&prefix[..])
+                {
+                    authors.push(pk);
+                    continue;
+                }
                 let tags_met = matches!(ix, Ix::Tags)
                     && prefix[1] == 0
                     && tag_rule.is_some_and(|(letter, values)| {
                         prefix[0] == letter.as_byte() && values.contains(&hex(&prefix[2..]))
                     });
-                let mut lo = prefix.clone();
-                lo.extend_from_slice(&inv(until));
-                let mut hi = prefix;
-                hi.extend_from_slice(&inv(since));
-                hi.extend_from_slice(&[0xff; ID]);
-                let range = self
-                    .db(ix)
-                    .range(r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
-                cursors.push(Walker {
-                    ix,
-                    part: n,
-                    tags_met,
-                    range,
-                });
+                walkers.push(Walker::new(ix, n, tags_met, &prefix, since, until));
+            }
+            if !authors.is_empty() {
+                walkers.extend(self.author_walkers(r, &authors, n, since, until)?);
             }
         }
+        let mut merge = Merge::new(self, r, walkers, &sieves, limits.entries)?;
 
-        // Index entries the cursors have passed, kept or not.
-        let touched = std::cell::Cell::new(0usize);
-        // Advance one cursor to its next entry that the index alone can't
-        // rule out.
-        let advance = |w: &mut Walker| -> Result<Option<Seen>> {
-            let sieve = &sieves[w.part];
-            for item in &mut w.range {
-                touched.set(touched.get() + 1);
-                // Over the cap: stop here, whatever the sieve would say, so
-                // a cursor whose entries it all rejects can't walk on. The
-                // caller sees the count and stops.
-                if touched.get() > limits.entries {
-                    return Ok(None);
-                }
-                let (key, val) = item?;
-                let (kind, author) = index_facts(w.ix, key, val);
-                let ok = match w.ix {
-                    Ix::Kinds => sieve
-                        .authors
-                        .as_ref()
-                        .is_none_or(|a| author.is_some_and(|pk| a.contains(&pk))),
-                    Ix::Authors | Ix::Tags => sieve
-                        .kinds
-                        .as_ref()
-                        .is_none_or(|k| kind.is_some_and(|k2| k.contains(&k2))),
-                    _ => true,
-                };
-                let id = tail_id(key);
-                if ok
-                    && sieve
-                        .ids
-                        .is_none_or(|ids| ids.contains(&EventId::from_byte_array(id)))
-                {
-                    return Ok(Some(Seen {
-                        ts: tail_ts(key),
-                        id,
-                        kind,
-                        author,
-                        tags_met: w.tags_met,
-                    }));
-                }
-            }
-            Ok(None)
-        };
-
-        let mut heads: Vec<Option<Seen>> = Vec::with_capacity(cursors.len());
-        let mut heap = BinaryHeap::new();
-        for (i, w) in cursors.iter_mut().enumerate() {
-            let head = advance(w)?;
-            if let Some(s) = &head {
-                heap.push(Reverse((s.ts, s.id, i)));
-            }
-            heads.push(head);
-        }
-        if touched.get() > limits.entries {
-            return Ok(true);
-        }
-        while let Some(Reverse((ts, id, i))) = heap.pop() {
-            // Every cursor holding this event comes up now, one after
-            // another (the heap orders by time, then id): take them all,
-            // and what each index shows of it.
-            let mut seen = heads[i].take().expect("a cursor in the heap has a head");
-            let mut next = vec![i];
-            while let Some(Reverse((t2, id2, j))) = heap.peek().copied()
-                && (t2, id2) == (ts, id)
-            {
-                heap.pop();
-                let other = heads[j].take().expect("a cursor in the heap has a head");
-                seen.kind = seen.kind.or(other.kind);
-                seen.author = seen.author.or(other.author);
-                seen.tags_met |= other.tags_met;
-                next.push(j);
-            }
-            for j in next {
-                if let Some(s) = advance(&mut cursors[j])? {
-                    heap.push(Reverse((s.ts, s.id, j)));
-                    heads[j] = Some(s);
-                }
-            }
-            if touched.get() > limits.entries {
+        while let Some(seen) = merge.next()? {
+            if merge.over() {
                 return Ok(true);
             }
-            let at = u64::MAX - u64::from_be_bytes(ts);
+            let at = u64::MAX - u64::from_be_bytes(seen.ts);
             if let Some(judge) = judge.as_deref_mut() {
+                let lookup = |serial: u64| self.id_at(r, serial).ok().flatten();
                 let verdict = match seen.settles(f, at) {
-                    Some(true) if self.expired_by_index(r, &id, any_expiring, now)? => Some(false),
+                    Some(true) if self.expired_by_index(r, seen.serial, any_expiring, now)? => {
+                        Some(false)
+                    }
                     Some(true) => judge(&Entry {
-                        id: EventId::from_byte_array(id),
                         created_at: Timestamp::from(at),
                         kind: seen.kind,
                         author: seen.author.map(PublicKey::from_byte_array),
+                        serial: seen.serial,
+                        known: seen.id,
+                        lookup: &lookup,
                     }),
                     other => other,
                 };
                 match verdict {
                     Some(true) => {
-                        if !visit(Found { at, id, body: None }, &reader) {
+                        let found = Found {
+                            at,
+                            serial: seen.serial,
+                            id: seen.id,
+                            body: None,
+                        };
+                        if !visit(found, &reader) {
                             break;
                         }
                         continue;
@@ -1174,23 +1319,23 @@ impl Inner {
                 return Ok(true);
             }
             bodies -= 1;
-            let Some((ev, raw)) = self.get_raw_in(r, &id)? else {
+            let Some((ev, raw)) = self.raw_at(r, seen.serial)? else {
                 continue;
             };
-            if matches(&ev)
-                && !visit(
-                    Found {
-                        at,
-                        id,
-                        body: Some((ev, raw)),
-                    },
-                    &reader,
-                )
-            {
+            if !matches(&ev) {
+                continue;
+            }
+            let found = Found {
+                at,
+                serial: seen.serial,
+                id: Some(ev.id.to_bytes()),
+                body: Some((ev, raw)),
+            };
+            if !visit(found, &reader) {
                 break;
             }
         }
-        Ok(false)
+        Ok(merge.over())
     }
 
     /// Up to `limit` events of `kind`, newest first, from the kind index
@@ -1199,59 +1344,65 @@ impl Inner {
     fn kind_page(&self, kind: Kind, from: Cursor, limit: usize) -> Result<Vec<Stub>> {
         let r = self.env.read_txn()?;
         let k = kind.as_u16().to_be_bytes();
-        let mut lo = k.to_vec();
-        let lo_bound = match from {
-            Cursor::Until(until) => {
-                lo.extend_from_slice(&inv(until.as_secs()));
-                Bound::Included(&lo[..])
-            }
-            Cursor::After(last) => {
-                lo.extend_from_slice(&inv(last.created_at.as_secs()));
-                lo.extend_from_slice(last.id.as_bytes());
-                Bound::Excluded(&lo[..])
-            }
+        // The page starts at the second (and id prefix) of `from`: events
+        // of the last stub's second and prefix may still come after it in
+        // id order, so they are walked and compared by id.
+        let (until, after) = match from {
+            Cursor::Until(until) => (until.as_secs(), None),
+            Cursor::After(last) => (last.created_at.as_secs(), Some(last)),
         };
+        let mut lo = cat(&[&k, &inv(until)]);
+        if let Some(last) = after {
+            lo.extend_from_slice(&last.id.as_bytes()[..PFX]);
+        }
         let mut hi = k.to_vec();
-        hi.extend_from_slice(&[0xff; TS + ID]);
-        let mut out = Vec::new();
-        for item in self
+        hi.extend_from_slice(&[0xff; TAIL]);
+        let range = self
             .kinds
-            .range(&r, &(lo_bound, Bound::Included(&hi[..])))?
-            .take(limit)
+            .range(&r, &(Bound::Included(&lo[..]), Bound::Included(&hi[..])))?;
+        let mut walker = Walker::new(Ix::Kinds, 0, false, &k, 0, u64::MAX);
+        walker.range = Some(range);
+        let sieves = [Sieve::none()];
+        let mut merge = Merge::new(self, &r, vec![walker], &sieves, usize::MAX)?;
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(seen) = merge.next()?
         {
-            let (key, val) = item?;
-            let (Ok(id), Ok(pubkey)) = (
-                EventId::from_slice(&tail_id(key)),
-                PublicKey::from_slice(val),
-            ) else {
-                corrupt(&tail_id(key));
+            let id = match seen.id {
+                Some(id) => id,
+                // No id: the event's body went without its index entries.
+                None => match self.id_at(&r, seen.serial)? {
+                    Some(id) => id,
+                    None => continue,
+                },
+            };
+            let created_at = Timestamp::from(u64::MAX - u64::from_be_bytes(seen.ts));
+            if let Some(last) = after
+                && created_at == last.created_at
+                && id <= last.id.to_bytes()
+            {
+                continue;
+            }
+            let Some(pubkey) = seen.author.and_then(|pk| PublicKey::from_slice(&pk).ok()) else {
+                corrupt(&id);
                 continue;
             };
             out.push(Stub {
-                id,
+                id: EventId::from_byte_array(id),
                 pubkey,
-                created_at: Timestamp::from(u64::MAX - u64::from_be_bytes(tail_ts(key))),
+                created_at,
             });
         }
         Ok(out)
     }
 
     /// Bytes of pages in use; the rest of the file is free pages LMDB will
-    /// reuse but never return to the OS. The tables' pages only: the meta
-    /// table and LMDB's own catalogue are a page or two.
+    /// reuse but never return to the OS. The tables' pages only: LMDB's own
+    /// catalogue is a page or two.
     fn used_bytes(&self) -> Result<u64> {
         let r = self.env.read_txn()?;
         let mut used = 0u64;
-        for db in [
-            &self.events,
-            &self.created,
-            &self.kinds,
-            &self.authors,
-            &self.author_kinds,
-            &self.tags,
-            &self.expiry,
-            &self.addr,
-        ] {
+        for db in self.tables() {
             let st = db.stat(&r)?;
             let pages = st.branch_pages + st.leaf_pages + st.overflow_pages;
             used += pages as u64 * u64::from(st.page_size);
@@ -1280,6 +1431,332 @@ impl Inner {
             .copy_to_path(dir.join("data.mdb"), CompactionOption::Enabled)?;
         file.sync_all()?;
         Ok(())
+    }
+}
+
+/// What a walk's cursors can check from the index alone, for one part.
+struct Sieve<'p> {
+    authors: Option<HashSet<[u8; 32]>>,
+    kinds: Option<HashSet<u16>>,
+    /// The part's ids, and their prefixes: an entry whose prefix isn't
+    /// among them is passed over without looking up its id.
+    ids: Option<(&'p HashSet<EventId>, HashSet<[u8; PFX]>)>,
+}
+
+impl<'p> Sieve<'p> {
+    fn of(p: &'p Part) -> Sieve<'p> {
+        Sieve {
+            // A filter with authors plans by author, so the part's own
+            // `authors` only matters when its filter has none.
+            authors: nonempty(&p.filter.authors)
+                .map(|a| a.iter().map(|p| p.to_bytes()).collect())
+                .or_else(|| {
+                    p.authors
+                        .as_ref()
+                        .map(|a| a.iter().map(|p| p.to_bytes()).collect())
+                }),
+            kinds: nonempty(&p.filter.kinds).map(|k| k.iter().map(|k| k.as_u16()).collect()),
+            ids: p.ids.as_deref().map(|ids| {
+                let pfx = ids.iter().map(|id| prefix_of(id.as_bytes())).collect();
+                (ids, pfx)
+            }),
+        }
+    }
+
+    fn none() -> Sieve<'static> {
+        Sieve {
+            authors: None,
+            kinds: None,
+            ids: None,
+        }
+    }
+}
+
+/// One cursor of a walk: an index range, for one part.
+struct Walker<'c> {
+    ix: Ix,
+    part: usize,
+    /// Every entry under this cursor's prefix has a tag meeting the
+    /// filter's tag condition: a raw value (a hashed one could be a
+    /// collision) of the filter's one tag letter, among its values.
+    tags_met: bool,
+    /// The range of `prefix`'s entries from `since` to `until`, once
+    /// open.
+    range: Option<heed::RoRange<'c, Bytes, Bytes>>,
+    prefix: Prefix,
+    since: u64,
+    until: u64,
+    /// For a cursor that starts closed: the newest time it may hold (see
+    /// [`Inner::author_walkers`]).
+    top: Option<u64>,
+}
+
+/// An index prefix, kept inline: a walk may hold thousands of cursors. The
+/// longest is the address index's.
+#[derive(Clone, Copy)]
+struct Prefix {
+    bytes: [u8; 66],
+    len: usize,
+}
+
+impl Prefix {
+    fn new(p: &[u8]) -> Prefix {
+        let mut bytes = [0u8; 66];
+        bytes[..p.len()].copy_from_slice(p);
+        Prefix {
+            bytes,
+            len: p.len(),
+        }
+    }
+
+    fn get(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl<'c> Walker<'c> {
+    /// A cursor over `prefix`'s entries created from `since` to `until`.
+    fn new(
+        ix: Ix,
+        part: usize,
+        tags_met: bool,
+        prefix: &[u8],
+        since: u64,
+        until: u64,
+    ) -> Walker<'c> {
+        Walker {
+            ix,
+            part,
+            tags_met,
+            range: None,
+            prefix: Prefix::new(prefix),
+            since,
+            until,
+            top: None,
+        }
+    }
+
+    /// The next entry, opening the range first if it isn't yet.
+    fn step(&mut self, inner: &'c Inner, r: &'c RoTxn) -> Option<Result<(&'c [u8], &'c [u8])>> {
+        if self.range.is_none() {
+            self.top = None;
+            let p = self.prefix.get();
+            let lo = cat(&[p, &inv(self.until)]);
+            let hi = cat(&[p, &inv(self.since), &[0xff; PFX + SERIAL]]);
+            let bounds = (Bound::Included(&lo[..]), Bound::Included(&hi[..]));
+            match inner.db(self.ix).range(r, &bounds) {
+                Ok(range) => self.range = Some(range),
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
+        self.range.as_mut()?.next().map(|i| i.map_err(Error::from))
+    }
+}
+
+/// The cursors of a walk, merged into one stream of events in the NIP-01
+/// order.
+struct Merge<'c, 's> {
+    inner: &'c Inner,
+    r: &'c RoTxn<'c>,
+    walkers: Vec<Walker<'c>>,
+    sieves: &'s [Sieve<'s>],
+    heads: Vec<Option<Seen>>,
+    heap: BinaryHeap<Reverse<(Place, usize)>>,
+    /// Index entries the cursors have passed, kept or not, and the most
+    /// they may.
+    touched: usize,
+    cap: usize,
+    /// Events of one second and id prefix, put in id order, not yet handed
+    /// out.
+    ready: VecDeque<Seen>,
+}
+
+impl<'c, 's> Merge<'c, 's> {
+    fn new(
+        inner: &'c Inner,
+        r: &'c RoTxn<'c>,
+        walkers: Vec<Walker<'c>>,
+        sieves: &'s [Sieve<'s>],
+        cap: usize,
+    ) -> Result<Merge<'c, 's>> {
+        let mut m = Merge {
+            inner,
+            r,
+            heads: Vec::with_capacity(walkers.len()),
+            walkers,
+            sieves,
+            heap: BinaryHeap::new(),
+            touched: 0,
+            cap,
+            ready: VecDeque::new(),
+        };
+        let mut first = Vec::with_capacity(m.walkers.len());
+        for i in 0..m.walkers.len() {
+            let head = match m.walkers[i].top {
+                // A closed cursor waits in the heap at the newest time it
+                // may hold, ahead of any entry of that second (no event has
+                // serial 0), so it opens before anything it could hold is
+                // handed out.
+                Some(top) => Some(Seen {
+                    ts: inv(top),
+                    pfx: [0; PFX],
+                    serial: 0,
+                    id: None,
+                    kind: None,
+                    author: None,
+                    tags_met: false,
+                }),
+                None => m.advance(i)?,
+            };
+            if let Some(s) = &head {
+                first.push(Reverse((s.place(), i)));
+            }
+            m.heads.push(head);
+        }
+        m.heap = BinaryHeap::from(first);
+        Ok(m)
+    }
+
+    /// Whether the walk passed more entries than it may.
+    fn over(&self) -> bool {
+        self.touched > self.cap
+    }
+
+    /// Advance cursor `i` to its next entry that the index alone can't
+    /// rule out.
+    fn advance(&mut self, i: usize) -> Result<Option<Seen>> {
+        let w = &mut self.walkers[i];
+        let sieve = &self.sieves[w.part];
+        while let Some(item) = w.step(self.inner, self.r) {
+            self.touched += 1;
+            // Over the cap: stop here, whatever the sieve would say, so
+            // a cursor whose entries it all rejects can't walk on. The
+            // caller sees the count and stops.
+            if self.touched > self.cap {
+                return Ok(None);
+            }
+            let (key, val) = item?;
+            let (kind, author) = index_facts(w.ix, key, val);
+            let ok = match w.ix {
+                Ix::Kinds => sieve
+                    .authors
+                    .as_ref()
+                    .is_none_or(|a| author.is_some_and(|pk| a.contains(&pk))),
+                Ix::AuthorKinds | Ix::Tags => sieve
+                    .kinds
+                    .as_ref()
+                    .is_none_or(|k| kind.is_some_and(|k2| k.contains(&k2))),
+                _ => true,
+            };
+            if !ok {
+                continue;
+            }
+            let (pfx, serial) = (tail_pfx(key), tail_serial(key));
+            let mut id = None;
+            if let Some((ids, prefixes)) = &sieve.ids {
+                if !prefixes.contains(&pfx) {
+                    continue;
+                }
+                match self.inner.id_at(self.r, serial)? {
+                    Some(full) if ids.contains(&EventId::from_byte_array(full)) => id = Some(full),
+                    _ => continue,
+                }
+            }
+            return Ok(Some(Seen {
+                ts: tail_ts(key),
+                pfx,
+                serial,
+                id,
+                kind,
+                author,
+                tags_met: w.tags_met,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The next event in index order (newest first, then by id prefix and
+    /// serial), with what every cursor holding it shows.
+    fn pull(&mut self) -> Result<Option<Seen>> {
+        let (place, i) = loop {
+            let Some(Reverse((place, i))) = self.heap.pop() else {
+                return Ok(None);
+            };
+            if self.walkers[i].range.is_some() {
+                break (place, i);
+            }
+            // A closed cursor came up: open it, and place its first entry.
+            self.heads[i] = None;
+            if let Some(s) = self.advance(i)? {
+                self.heap.push(Reverse((s.place(), i)));
+                self.heads[i] = Some(s);
+            }
+        };
+        // Every cursor holding this event comes up now, one after
+        // another: take them all, and what each index shows of it.
+        let mut seen = self.heads[i]
+            .take()
+            .expect("a cursor in the heap has a head");
+        let mut next = vec![i];
+        while let Some(Reverse((p2, j))) = self.heap.peek().copied()
+            && p2 == place
+        {
+            self.heap.pop();
+            let other = self.heads[j]
+                .take()
+                .expect("a cursor in the heap has a head");
+            seen.kind = seen.kind.or(other.kind);
+            seen.author = seen.author.or(other.author);
+            seen.id = seen.id.or(other.id);
+            seen.tags_met |= other.tags_met;
+            next.push(j);
+        }
+        for j in next {
+            if let Some(s) = self.advance(j)? {
+                self.heap.push(Reverse((s.place(), j)));
+                self.heads[j] = Some(s);
+            }
+        }
+        Ok(Some(seen))
+    }
+
+    /// The next event in the NIP-01 order: newest first, and at equal
+    /// times the lowest id first. Index order already has that, except
+    /// among events sharing a second and an id prefix: those are gathered,
+    /// their ids looked up, and handed out in id order. One whose id is
+    /// gone (its body was deleted without its entries) is left out.
+    fn next(&mut self) -> Result<Option<Seen>> {
+        loop {
+            if let Some(s) = self.ready.pop_front() {
+                return Ok(Some(s));
+            }
+            let Some(first) = self.pull()? else {
+                return Ok(None);
+            };
+            let tie = |m: &Self| {
+                m.heap
+                    .peek()
+                    .is_some_and(|Reverse(((ts, pfx, _), _))| (*ts, *pfx) == (first.ts, first.pfx))
+            };
+            if !tie(self) {
+                return Ok(Some(first));
+            }
+            let mut group = vec![first];
+            while tie(self)
+                && !self.over()
+                && let Some(s) = self.pull()?
+            {
+                group.push(s);
+            }
+            for s in &mut group {
+                if s.id.is_none() {
+                    s.id = self.inner.id_at(self.r, s.serial)?;
+                }
+            }
+            group.retain(|s| s.id.is_some());
+            group.sort_by_key(|s| s.id);
+            self.ready.extend(group);
+        }
     }
 }
 
@@ -1378,8 +1855,16 @@ impl Store {
     /// Open (creating if needed) the store in `dir`. `map_size` is the most the
     /// file may grow to; LMDB only uses what it needs. Finishes or undoes a
     /// compaction swap that a crash interrupted.
+    ///
+    /// A store of an older schema is rewritten as this one first, which
+    /// takes a while on a large store (see [`needs_upgrade`]).
     pub fn open(dir: &Path, map_size: usize) -> Result<Store> {
         recover_swap(dir)?;
+        if let Some(v) = schema_at(dir)?
+            && v < SCHEMA
+        {
+            upgrade(dir, map_size, v)?;
+        }
         Ok(Store {
             dir: Mutex::new(dir.to_path_buf()),
             map_size: std::sync::atomic::AtomicUsize::new(map_size),
@@ -2108,11 +2593,15 @@ fn opens_with_events(dir: &Path, had: u64) -> bool {
     }
 }
 
-/// How many events the store at `dir` holds, if it opens.
+/// How many events the store at `dir` holds, whatever its schema, if it
+/// opens.
 fn events_in(dir: &Path) -> Option<u64> {
-    let i = Inner::open(dir, 1 << 20).ok()?;
-    let n = i.event_count().ok();
-    i.close();
+    let old = Old::open(dir).ok()?;
+    let n = old.events.as_ref().and_then(|db| {
+        let r = old.env.read_txn().ok()?;
+        db.len(&r).ok()
+    });
+    old.close();
     n
 }
 
@@ -2122,52 +2611,297 @@ fn holds_events(copy: &Inner, had: u64) -> bool {
     had == 0 || copy.event_count().is_ok_and(|n| n > 0)
 }
 
-/// Fill the indexes schema 2 added, in the transaction that opens the
-/// store: it commits with the new schema number, or not at all, so a
-/// crash midway leaves a schema 1 store to upgrade again.
-fn upgrade_from_1(
-    w: &mut RwTxn,
-    events: &Database<Bytes, Bytes>,
-    expiry: &Database<Bytes, Bytes>,
-    addr: &Database<Bytes, Bytes>,
-) -> Result<()> {
+/// The key meta keeps the next serial under.
+const NEXT: &[u8] = b"next_serial";
+
+/// The schema meta records, if any.
+fn schema_in(meta: &Database<'_, Bytes, Bytes>, txn: &RoTxn) -> Result<Option<u32>> {
+    match meta.get(txn, b"schema")? {
+        None => Ok(None),
+        Some(v) => v
+            .try_into()
+            .map(|b| Some(u32::from_be_bytes(b)))
+            .map_err(|_| Error::Meta("schema version")),
+    }
+}
+
+/// The next serial meta records, or 0 if it has none.
+fn next_in(meta: &Database<'_, Bytes, Bytes>, txn: &RoTxn) -> Result<u64> {
+    match meta.get(txn, NEXT)? {
+        None => Ok(0),
+        Some(v) => v
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| Error::Meta("next serial")),
+    }
+}
+
+/// Whether the store in `dir` has an older layout, which [`Store::open`]
+/// will rewrite before it returns. Finishes or undoes an interrupted swap
+/// first, as opening does, so the answer is about the store that will open.
+pub fn needs_upgrade(dir: &Path) -> Result<bool> {
+    recover_swap(dir)?;
+    Ok(schema_at(dir)?.is_some_and(|v| v < SCHEMA))
+}
+
+/// A store of any schema, open only to read its meta or, for an upgrade,
+/// its events.
+struct Old {
+    env: Env,
+    meta: Option<Db>,
+    events: Option<Db>,
+    created: Option<Db>,
+    /// Every table an older schema had, for its size.
+    all: Vec<Db>,
+}
+
+impl Old {
+    fn open(dir: &Path) -> Result<Old> {
+        if !dir.join("data.mdb").exists() {
+            return Err(Error::Meta("no store"));
+        }
+        // SAFETY: as in [`Inner::open`]; the store isn't open elsewhere in
+        // this process while this is. A small map: LMDB grows it to the
+        // file.
+        let env = unsafe {
+            let mut o = EnvOpenOptions::new().read_txn_without_tls();
+            o.map_size(1 << 20).max_dbs(16);
+            o.flags(EnvFlags::NO_READ_AHEAD);
+            o.open(dir)?
+        };
+        let r = env.read_txn()?;
+        let names = [
+            "meta",
+            "events",
+            "created",
+            "kinds",
+            "authors",
+            "author_kinds",
+            "tags",
+            "expiry",
+            "addr",
+        ];
+        let t = env
+            .open_databases_and_commit(r, |o, r| -> Result<_> {
+                let mut t: [Option<Database<Bytes, Bytes>>; 9] = Default::default();
+                for (slot, name) in t.iter_mut().zip(names) {
+                    *slot = o.open_database(r, Some(name))?;
+                }
+                Ok(CommitOrAbort::<_, ()>::Commit(t))
+            })?
+            .unwrap_commit();
+        Ok(Old {
+            meta: t[0],
+            events: t[1],
+            created: t[2],
+            all: t.iter().flatten().copied().collect(),
+            env,
+        })
+    }
+
+    fn schema(&self) -> Result<Option<u32>> {
+        let Some(meta) = &self.meta else {
+            return Ok(None);
+        };
+        let r = self.env.read_txn()?;
+        schema_in(meta, &r)
+    }
+
+    fn close(self) {
+        self.env.prepare_for_closing().wait();
+    }
+}
+
+/// [`Old::open`] for a folder that may hold no store: no store has no
+/// schema.
+fn schema_at(dir: &Path) -> Result<Option<u32>> {
+    if !dir.join("data.mdb").exists() {
+        return Ok(None);
+    }
+    let old = Old::open(dir)?;
+    let v = old.schema();
+    old.close();
+    v
+}
+
+/// Rewrite a schema 1 or 2 store in `dir` as schema 3. The new store is
+/// written beside the old one (as a compaction's copy is) and swapped in
+/// with two renames, so a crash at any point leaves either the old store,
+/// which the next start upgrades again from the beginning, or the new one:
+/// [`recover_swap`] sorts out which. Refuses, changing nothing, when the
+/// disk or the map hasn't room for the copy.
+///
+/// Events go in newest first, from the old time index: index keys hold the
+/// time inverted, so each key then lands after the last one of its prefix,
+/// which fills the new indexes' pages best. Bodies are kept as they were
+/// stored. One that doesn't decode is left out: its index entries could
+/// only have led reads to a record they pass over.
+fn upgrade(dir: &Path, map_size: usize, from: u32) -> Result<()> {
     let started = std::time::Instant::now();
+    let (tmp, aside) = (sibling(dir, "compact"), sibling(dir, "old"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let old = Old::open(dir)?;
+    let r = old.env.read_txn()?;
+    let Some(events) = old.events else {
+        return Err(Error::Meta("no events table"));
+    };
+    let total = events.len(&r)?;
+    let mut used = 0u64;
+    for db in &old.all {
+        let st = db.stat(&r)?;
+        used +=
+            (st.branch_pages + st.leaf_pages + st.overflow_pages) as u64 * u64::from(st.page_size);
+    }
+    // The new store is about two thirds the size of the old one; ask for
+    // room for a whole copy, so the disk is never filled to the brim.
+    if let Some(free) = available_bytes(dir.parent().unwrap_or(dir))
+        && free < used
+    {
+        drop(r);
+        old.close();
+        return Err(Error::UpgradeDisk { need: used, free });
+    }
     tracing::info!(
-        "store: upgrading to schema {SCHEMA}: reading {} events once to add two indexes; torii starts when it's done",
-        events.len(w)?
+        "store: upgrading from schema {from} to {SCHEMA}: rewriting {total} events ({} MB) into a new store beside the old one; torii starts when it's done",
+        used / 1_000_000
     );
-    let mut add = Vec::new();
-    let mut n = 0u64;
-    for item in events.iter(w)? {
-        let (id, raw) = item?;
-        n += 1;
-        let Ok(ev) = Event::from_json(raw) else {
-            corrupt(id);
-            // Its index entries lead to a body no read can use: marked,
-            // counts from the index pass them over too.
-            add.push((Ix::Expiry, id.to_vec(), vec![0u8; 10]));
-            continue;
-        };
-        add.extend(
-            entries(&ev)
-                .into_iter()
-                .filter(|(ix, ..)| matches!(ix, Ix::Expiry | Ix::Addr)),
-        );
+    let new = match Inner::open(&tmp, map_size) {
+        Ok(new) => new,
+        Err(e) => {
+            drop(r);
+            old.close();
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(if e.is_full() { Error::UpgradeFull } else { e });
+        }
+    };
+    let mut copy = Rewrite {
+        new: &new,
+        w: None,
+        next: 0,
+        batch: 0,
+        copied: 0,
+        bad: HashSet::new(),
+        total,
+        started,
+        logged: started,
+    };
+    let res = copy.run(&r, &events, old.created.as_ref());
+    let (copied, bad) = (copy.copied, copy.bad.len());
+    drop(copy);
+    let after = new.used_bytes().unwrap_or(0);
+    new.close();
+    drop(r);
+    old.close();
+    if let Err(e) = res {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(if e.is_full() { Error::UpgradeFull } else { e });
     }
-    for (ix, key, val) in &add {
-        let db = if matches!(ix, Ix::Expiry) {
-            expiry
-        } else {
-            addr
-        };
-        db.put(w, key, val)?;
+    std::fs::rename(dir, &aside)?;
+    if let Err(e) = std::fs::rename(&tmp, dir) {
+        std::fs::rename(&aside, dir)?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e.into());
     }
+    let _ = std::fs::remove_dir_all(&aside);
     tracing::info!(
-        "store: upgraded to schema {SCHEMA} in {:.1?}: {n} events read, {} index entries added",
+        "store: upgraded to schema {SCHEMA} in {:.1?}: {copied} events, {bad} unreadable left out; {} MB before, {} MB after",
         started.elapsed(),
-        add.len()
+        used / 1_000_000,
+        after / 1_000_000
     );
     Ok(())
+}
+
+/// The events an upgrade has copied so far, in batches of one write
+/// transaction each.
+struct Rewrite<'a> {
+    new: &'a Inner,
+    w: Option<RwTxn<'a>>,
+    next: u64,
+    batch: usize,
+    copied: u64,
+    /// Ids of bodies that didn't decode.
+    bad: HashSet<Vec<u8>>,
+    total: u64,
+    started: std::time::Instant,
+    logged: std::time::Instant,
+}
+
+impl<'a> Rewrite<'a> {
+    const BATCH: usize = 10_000;
+
+    fn run(&mut self, r: &RoTxn, events: &Db, created: Option<&Db>) -> Result<()> {
+        // Newest first, through the old time index: its keys end in the id.
+        if let Some(created) = created {
+            for item in created.iter(r)? {
+                let (key, _) = item?;
+                let Some(id) = key.get(key.len().saturating_sub(ID)..) else {
+                    continue;
+                };
+                if let Some(raw) = events.get(r, id)? {
+                    self.add(id, raw)?;
+                }
+            }
+        }
+        // Any body the time index missed: none in a sound store.
+        if self.copied + (self.bad.len() as u64) < self.total {
+            for item in events.iter(r)? {
+                let (id, raw) = item?;
+                let (bad, new) = (self.bad.contains(id), self.new);
+                if !bad && new.ids.get(self.txn()?, id)?.is_none() {
+                    self.add(id, raw)?;
+                }
+            }
+        }
+        self.commit()
+    }
+
+    fn txn(&mut self) -> Result<&mut RwTxn<'a>> {
+        if self.w.is_none() {
+            let w = self.new.env.write_txn()?;
+            self.next = next_in(&self.new.meta, &w)?;
+            self.w = Some(w);
+        }
+        Ok(self.w.as_mut().expect("opened above"))
+    }
+
+    fn add(&mut self, id: &[u8], raw: &[u8]) -> Result<()> {
+        let Ok(ev) = Event::from_json(raw) else {
+            corrupt(id);
+            self.bad.insert(id.to_vec());
+            return Ok(());
+        };
+        let new = self.new;
+        let mut next = self.next;
+        new.put(self.txn()?, &mut next, &ev, raw)?;
+        self.next = next;
+        self.copied += 1;
+        self.batch += 1;
+        if self.batch >= Self::BATCH {
+            self.commit()?;
+        }
+        if self.logged.elapsed() >= std::time::Duration::from_secs(10) {
+            self.logged = std::time::Instant::now();
+            let done = self.copied + self.bad.len() as u64;
+            let rate = done as f64 / self.started.elapsed().as_secs_f64().max(0.001);
+            let left = self.total.saturating_sub(done) as f64 / rate.max(1.0);
+            tracing::info!(
+                "store: upgrade: {done} of {} events ({rate:.0}/s, about {left:.0} s to go)",
+                self.total
+            );
+        }
+        Ok(())
+    }
+
+    /// Commit the batch, with the next serial.
+    fn commit(&mut self) -> Result<()> {
+        if let Some(mut w) = self.w.take() {
+            self.new.meta.put(&mut w, NEXT, &self.next.to_be_bytes())?;
+            w.commit()?;
+        }
+        self.batch = 0;
+        Ok(())
+    }
 }
 
 /// Which index prefixes to walk for a filter (ids are handled before this).
@@ -2189,7 +2923,9 @@ fn plan(f: &Filter) -> Vec<(Ix, Vec<u8>)> {
                         ));
                     }
                 }
-                None => out.push((Ix::Authors, a.to_bytes().to_vec())),
+                // All of the author's kinds: the walk opens a cursor on
+                // each (see [`Inner::kinds_of`]).
+                None => out.push((Ix::AuthorKinds, a.to_bytes().to_vec())),
             }
         }
         return out;
@@ -2216,32 +2952,35 @@ fn plan(f: &Filter) -> Vec<(Ix, Vec<u8>)> {
     vec![(Ix::Created, Vec::new())]
 }
 
-/// Every index entry for an event, for both insert and delete.
-fn entries(ev: &Event) -> Vec<(Ix, Vec<u8>, Vec<u8>)> {
-    let ts = inv(ev.created_at.as_secs());
-    let id = ev.id.as_bytes();
+/// Every index entry for an event stored under `serial`, for both insert
+/// and delete.
+fn entries(ev: &Event, serial: u64) -> Vec<(Ix, Vec<u8>, Vec<u8>)> {
+    let t = tail(ev.created_at.as_secs(), ev.id.as_bytes(), serial);
     let k = ev.kind.as_u16().to_be_bytes();
     let pk = ev.pubkey.to_bytes();
     let mut out = vec![
-        (Ix::Created, cat(&[&ts, id]), Vec::new()),
-        (Ix::Kinds, cat(&[&k, &ts, id]), pk.to_vec()),
-        (Ix::Authors, cat(&[&pk, &ts, id]), k.to_vec()),
-        (Ix::AuthorKinds, cat(&[&pk, &k, &ts, id]), Vec::new()),
+        (Ix::Created, t.to_vec(), Vec::new()),
+        (Ix::Kinds, cat(&[&k, &t]), pk.to_vec()),
+        (Ix::AuthorKinds, cat(&[&pk, &k, &t]), Vec::new()),
     ];
     if let Some(exp) = expiration(ev) {
-        out.push((Ix::Expiry, id.to_vec(), cat(&[&exp.to_be_bytes(), &k])));
+        out.push((
+            Ix::Expiry,
+            serial.to_be_bytes().to_vec(),
+            cat(&[&exp.to_be_bytes(), &k]),
+        ));
     }
     if ev.kind.is_addressable() {
         let a = addr_prefix(&ev.pubkey, ev.kind.as_u16(), d_tag(ev));
-        out.push((Ix::Addr, cat(&[&a, &ts, id]), Vec::new()));
+        out.push((Ix::Addr, cat(&[&a, &t]), Vec::new()));
     }
     if !UNINDEXED_TAGS.contains(&ev.kind.as_u16()) {
         let mut seen = HashSet::new();
-        for t in ev.tags.iter() {
-            if let (Some(letter), Some(value)) = (t.single_letter_tag(), t.content()) {
+        for tg in ev.tags.iter() {
+            if let (Some(letter), Some(value)) = (tg.single_letter_tag(), tg.content()) {
                 let tk = tag_key(letter, value);
                 if seen.insert(tk) {
-                    out.push((Ix::Tags, cat(&[&tk, &ts, id]), k.to_vec()));
+                    out.push((Ix::Tags, cat(&[&tk, &t]), k.to_vec()));
                 }
             }
         }
@@ -2299,12 +3038,39 @@ fn inv(ts: u64) -> [u8; TS] {
     (u64::MAX - ts).to_be_bytes()
 }
 
-fn tail_ts(key: &[u8]) -> [u8; TS] {
-    key[key.len() - ID - TS..key.len() - ID].try_into().unwrap()
+/// What an index key ends in: `ts` inverted, so newer sorts first, the
+/// id's first bytes, and the serial.
+fn tail(ts: u64, id: &[u8; ID], serial: u64) -> [u8; TAIL] {
+    let mut t = [0u8; TAIL];
+    t[..TS].copy_from_slice(&inv(ts));
+    t[TS..TS + PFX].copy_from_slice(&id[..PFX]);
+    t[TS + PFX..].copy_from_slice(&serial.to_be_bytes());
+    t
 }
 
-fn tail_id(key: &[u8]) -> [u8; ID] {
-    key[key.len() - ID..].try_into().unwrap()
+fn tail_ts(key: &[u8]) -> [u8; TS] {
+    key[key.len() - TAIL..key.len() - TAIL + TS]
+        .try_into()
+        .unwrap()
+}
+
+fn tail_pfx(key: &[u8]) -> [u8; PFX] {
+    key[key.len() - PFX - SERIAL..key.len() - SERIAL]
+        .try_into()
+        .unwrap()
+}
+
+fn tail_serial(key: &[u8]) -> u64 {
+    u64::from_be_bytes(key[key.len() - SERIAL..].try_into().unwrap())
+}
+
+fn prefix_of(id: &[u8; ID]) -> [u8; PFX] {
+    id[..PFX].try_into().unwrap()
+}
+
+/// The serial a table keyed by serial holds under `key`.
+fn serial_of_key(key: &[u8]) -> u64 {
+    key.try_into().map_or(0, u64::from_be_bytes)
 }
 
 fn cat(parts: &[&[u8]]) -> Vec<u8> {
@@ -2403,7 +3169,8 @@ mod corrupt_tests {
         store
             .with(|i| {
                 let mut w = i.env.write_txn()?;
-                i.events.put(&mut w, evs[1].id.as_bytes(), b"{not json")?;
+                let serial = i.serial_of(&w, evs[1].id.as_bytes())?.unwrap();
+                i.events.put(&mut w, &serial.to_be_bytes(), b"{not json")?;
                 w.commit()?;
                 Ok(())
             })
@@ -2552,5 +3319,92 @@ mod budget_tests {
             .unwrap();
         assert_eq!(some.len(), 4);
         assert!(more, "one past the limit wasn't reported");
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+
+    fn note(keys: &Keys, i: u64) -> Event {
+        EventBuilder::new(Kind::TextNote, format!("note {i}"))
+            .custom_created_at(Timestamp::from(1_700_000_000 + i))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    fn serial(store: &Store, ev: &Event) -> Option<u64> {
+        store
+            .with(|i| {
+                let r = i.env.read_txn()?;
+                i.serial_of(&r, ev.id.as_bytes())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn serials_only_grow_and_are_never_handed_out_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let (a, b) = (note(&keys, 1), note(&keys, 2));
+        store.save_many(&[a.clone(), b.clone()]).unwrap();
+        let (sa, sb) = (serial(&store, &a).unwrap(), serial(&store, &b).unwrap());
+        assert!(sa < sb);
+        // The newest goes, and the store reopens: its serial stays used.
+        store.delete(&[b.id]).unwrap();
+        assert_eq!(serial(&store, &b), None);
+        store.close();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let c = note(&keys, 3);
+        store.save(&c).unwrap();
+        let sc = serial(&store, &c).unwrap();
+        assert!(sc > sb, "serial {sb} was handed out again");
+        // Saved again, a deleted event gets a new serial.
+        store.save(&b).unwrap();
+        assert!(serial(&store, &b).unwrap() > sc);
+        // Without meta's record, the next serial comes from the tables.
+        store
+            .with(|i| {
+                let mut w = i.env.write_txn()?;
+                i.meta.delete(&mut w, NEXT)?;
+                w.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        store.close();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let d = note(&keys, 4);
+        store.save(&d).unwrap();
+        assert!(serial(&store, &d).unwrap() > serial(&store, &b).unwrap());
+    }
+
+    #[test]
+    fn a_batch_that_fails_hands_out_no_serials() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let store = Store::open(dir.path(), 1 << 24).unwrap();
+        let a = note(&keys, 1);
+        store.save(&a).unwrap();
+        let next = |s: &Store| {
+            s.with(|i| {
+                let r = i.env.read_txn()?;
+                next_in(&i.meta, &r)
+            })
+            .unwrap()
+        };
+        let before = next(&store);
+        // A write transaction dropped without committing.
+        store
+            .with(|i| {
+                let mut w = i.env.write_txn()?;
+                let mut n = next_in(&i.meta, &w)?;
+                i.put(&mut w, &mut n, &note(&keys, 2), b"{}")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(next(&store), before);
+        store.save(&note(&keys, 3)).unwrap();
+        assert_eq!(next(&store), before + 1);
     }
 }

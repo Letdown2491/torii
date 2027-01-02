@@ -4,6 +4,7 @@
 //! deletion.
 
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use nostr::prelude::*;
@@ -338,10 +339,10 @@ fn check(
         // must agree with `keep` on the bodies.
         let shy = rng.random_range(0..3u8);
         let judge = |e: &Entry| {
-            if shy > 0 && e.id.as_bytes()[0] % 3 < shy - 1 {
+            if shy > 0 && e.id().as_bytes()[0] % 3 < shy - 1 {
                 return None;
             }
-            if picked.contains(&e.id) {
+            if picked.contains(&e.id()) {
                 return Some(true);
             }
             e.author.map(|a| some.contains(&a))
@@ -473,16 +474,114 @@ fn compacted_copy_holds_the_same_events() {
     assert!(!live.is_empty());
 }
 
-/// Turn a store back into what 0.41 left: schema 1, without the indexes
-/// schema 2 added.
-fn make_schema_1(dir: &std::path::Path) {
+/// Write `evs` as 0.42 and 0.43 kept them: schema 2, everything keyed by
+/// event id. A copy of that layout, so an upgrade can be tested on stores
+/// of any content; the fixture in tests/fixtures/schema2 was written by
+/// 0.43.1's own store code, and checks this copy.
+fn write_schema_2(dir: &Path, evs: &[Event]) {
+    use sha2::{Digest, Sha256};
+    std::fs::create_dir_all(dir).unwrap();
+    let env = unsafe {
+        heed::EnvOpenOptions::new()
+            .map_size(1 << 30)
+            .max_dbs(16)
+            .open(dir)
+            .unwrap()
+    };
+    let tag_key = |letter: u8, value: &str| -> Vec<u8> {
+        let raw = (value.len() == 64
+            && value
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| EventId::from_hex(value).unwrap().to_bytes());
+        match raw {
+            Some(raw) => [&[letter, 0][..], &raw].concat(),
+            None => [&[letter, 1][..], &Sha256::digest(value.as_bytes())[..]].concat(),
+        }
+    };
+    let w = env.write_txn().unwrap();
+    env.create_databases_and_commit(w, |o, w| -> heed::Result<_> {
+        let names = [
+            "meta",
+            "events",
+            "created",
+            "kinds",
+            "authors",
+            "author_kinds",
+            "tags",
+            "expiry",
+            "addr",
+        ];
+        let mut t: Vec<heed::Database<heed::types::Bytes, heed::types::Bytes>> = Vec::new();
+        for n in names {
+            t.push(o.create_database(w, Some(n))?);
+        }
+        let [
+            meta,
+            events,
+            created,
+            kinds,
+            authors,
+            author_kinds,
+            tags,
+            expiry,
+            addr,
+        ] = t[..]
+        else {
+            unreachable!()
+        };
+        for ev in evs {
+            let id = ev.id.to_bytes();
+            let ts = (u64::MAX - ev.created_at.as_secs()).to_be_bytes();
+            let k = ev.kind.as_u16().to_be_bytes();
+            let pk = ev.pubkey.to_bytes();
+            let c = |p: &[&[u8]]| p.concat();
+            events.put(w, &id, ev.as_json().as_bytes())?;
+            created.put(w, &c(&[&ts, &id]), &[])?;
+            kinds.put(w, &c(&[&k, &ts, &id]), &pk)?;
+            authors.put(w, &c(&[&pk, &ts, &id]), &k)?;
+            author_kinds.put(w, &c(&[&pk, &k, &ts, &id]), &[])?;
+            let tag = |name: &str| {
+                ev.tags
+                    .iter()
+                    .find(|t| t.kind() == name)
+                    .and_then(|t| t.content())
+            };
+            if let Some(exp) = tag("expiration").and_then(|v| v.parse::<u64>().ok()) {
+                expiry.put(w, &id, &c(&[&exp.to_be_bytes(), &k]))?;
+            }
+            if ev.kind.is_addressable() {
+                let d = Sha256::digest(tag("d").unwrap_or("").as_bytes());
+                addr.put(w, &c(&[&pk, &k, &d, &ts, &id]), &[])?;
+            }
+            if ev.kind != Kind::ContactList {
+                let mut seen = HashSet::new();
+                for t in ev.tags.iter() {
+                    if let (Some(letter), Some(value)) = (t.single_letter_tag(), t.content()) {
+                        let tk = tag_key(letter.as_byte(), value);
+                        if seen.insert(tk.clone()) {
+                            tags.put(w, &c(&[&tk, &ts, &id]), &k)?;
+                        }
+                    }
+                }
+            }
+        }
+        meta.put(w, b"schema", &2u32.to_be_bytes())?;
+        Ok(heed::CommitOrAbort::<_, ()>::Commit(()))
+    })
+    .unwrap();
+    env.prepare_for_closing().wait();
+}
+
+/// Turn a schema 2 store into what 0.39 to 0.41 left: schema 1, without
+/// the expiry and address indexes.
+fn make_schema_1(dir: &Path) {
     let env = unsafe { heed::EnvOpenOptions::new().max_dbs(16).open(dir).unwrap() };
     let w = env.write_txn().unwrap();
     env.create_databases_and_commit(w, |o, w| -> heed::Result<_> {
         type Db<'a> = heed::Database<'a, heed::types::Bytes, heed::types::Bytes>;
         for name in ["expiry", "addr"] {
             let db: Db = o.create_database(w, Some(name))?;
-            assert!(!db.is_empty(w)?, "no {name} entries to take away");
             db.clear(w)?;
         }
         let meta: Db = o.create_database(w, Some("meta"))?;
@@ -493,91 +592,376 @@ fn make_schema_1(dir: &std::path::Path) {
     env.prepare_for_closing().wait();
 }
 
+/// The schema 2 store 0.43.1 wrote (see tests/fixtures/schema2), copied
+/// into `dir`, and the events it serves, newest first.
+fn fixture(dir: &Path) -> Vec<Event> {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/schema2");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(here.join("data.mdb"), dir.join("data.mdb")).unwrap();
+    std::fs::read_to_string(here.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| Event::from_json(l).unwrap())
+        .collect()
+}
+
+fn fixture_key(n: u8) -> Keys {
+    Keys::parse(&format!("{n}{n}").repeat(32)).unwrap()
+}
+
+fn ids_of(evs: &[Event]) -> Vec<EventId> {
+    evs.iter().map(|e| e.id).collect()
+}
+
+/// What any upgraded copy of the fixture must still do.
+fn fixture_works(store: &Store, served: &[Event]) {
+    let all = store
+        .query(&Filter::new(), usize::MAX, |_, _| true)
+        .unwrap();
+    assert_eq!(
+        ids_of(&all),
+        ids_of(served),
+        "the events or their order changed"
+    );
+    for (got, want) in all.iter().zip(served) {
+        assert_eq!(got.as_json(), want.as_json());
+    }
+    let model = Model {
+        events: served.to_vec(),
+    };
+    let keys: Vec<Keys> = (1..=3).map(fixture_key).collect();
+    let mut rng = StdRng::seed_from_u64(41);
+    check(store, &model, &mut rng, &keys, served, 200);
+    // The expired note is kept, hidden, and found by the sweep.
+    let expired = Event::from_json(
+        std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/schema2/expired.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(store.get(&expired.id).unwrap().is_some());
+    assert!(
+        store
+            .query(&Filter::new().id(expired.id), 1, |_, _| true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.expired_ids(Timestamp::now().as_secs()).unwrap(),
+        vec![expired.id]
+    );
+    // Every event is a duplicate now, or superseded.
+    for ev in served {
+        assert_eq!(store.save(ev).unwrap(), Saved::Duplicate);
+    }
+    // Replacement still finds the stored versions: a's profile and b's
+    // article x.
+    let (a, b) = (fixture_key(1), fixture_key(2));
+    let old_profile = EventBuilder::new(Kind::Metadata, "{}")
+        .custom_created_at(Timestamp::from(1_767_000_000))
+        .finalize(&a)
+        .unwrap();
+    assert_eq!(store.save(&old_profile).unwrap(), Saved::Superseded);
+    let article = EventBuilder::new(Kind::LongFormTextNote, "article x, again")
+        .tag(Tag::identifier("x"))
+        .custom_created_at(Timestamp::from(1_767_000_100))
+        .finalize(&b)
+        .unwrap();
+    let Saved::Stored { replaced, .. } = store.save(&article).unwrap() else {
+        panic!("the new version wasn't stored");
+    };
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].content, "article x 5");
+    // The article b deleted by address stays deleted.
+    let y = EventBuilder::new(Kind::LongFormTextNote, "article y, again")
+        .tag(Tag::identifier("y"))
+        .custom_created_at(Timestamp::from(1_767_000_006))
+        .finalize(&b)
+        .unwrap();
+    assert_eq!(store.save(&y).unwrap(), Saved::Deleted);
+}
+
 #[test]
-fn a_schema_1_store_is_upgraded_and_keeps_working() {
-    let mut rng = StdRng::seed_from_u64(11);
-    let keys: Vec<Keys> = (0..6).map(|_| Keys::generate()).collect();
+fn a_schema_2_store_written_by_0_43_is_upgraded() {
     let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let served = fixture(&live);
+    assert!(torii_store::needs_upgrade(&live).unwrap());
+    let store = Store::open(&live, 1 << 30).unwrap();
+    assert!(!sibling_exists(&live), "the upgrade left its copy behind");
+    fixture_works(&store, &served);
+    store.close();
+    // Once upgraded, it opens as it is.
+    assert!(!torii_store::needs_upgrade(&live).unwrap());
+    let store = Store::open(&live, 1 << 30).unwrap();
+    // The expired note isn't counted, and b's new article replaced one.
+    assert_eq!(store.count(&Filter::new()).unwrap(), served.len());
+}
+
+#[test]
+fn a_schema_1_store_is_upgraded_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("store");
+    let served = fixture(&live);
+    make_schema_1(&live);
+    assert!(torii_store::needs_upgrade(&live).unwrap());
+    let store = Store::open(&live, 1 << 30).unwrap();
+    fixture_works(&store, &served);
+}
+
+#[test]
+fn an_older_store_of_any_content_upgrades_to_the_same_answers() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let keys: Vec<Keys> = (0..8).map(|_| Keys::generate()).collect();
     let mut model = Model::default();
     let mut evs: Vec<Event> = Vec::new();
-    let mut save_all = |store: &Store, model: &mut Model, evs: &mut Vec<Event>, n: usize| {
-        for _ in 0..n {
-            let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
+    for _ in 0..1500 {
+        let ids: Vec<EventId> = evs.iter().map(|e| e.id).collect();
+        let ev = random_event(&mut rng, &keys, &ids);
+        model.save(&ev);
+        evs.push(ev);
+    }
+    for schema in [2, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        write_schema_2(dir.path(), &model.events);
+        if schema == 1 {
+            make_schema_1(dir.path());
+        }
+        let store = Store::open(dir.path(), 1 << 30).unwrap();
+        let mut model = Model {
+            events: model.events.clone(),
+        };
+        let mut rng = StdRng::seed_from_u64(24);
+        check(&store, &model, &mut rng, &keys, &evs, 300);
+        // Replacement, deletion and refusal go on as before.
+        let mut more = evs.clone();
+        for _ in 0..500 {
+            let ids: Vec<EventId> = more.iter().map(|e| e.id).collect();
             let ev = random_event(&mut rng, &keys, &ids);
             let mut got = store.save(&ev).unwrap();
             if let Saved::Stored { replaced, .. } = &mut got {
                 replaced.sort_by_key(|e| e.id);
             }
-            assert_eq!(got, model.save(&ev));
-            evs.push(ev);
+            assert_eq!(got, model.save(&ev), "schema {schema}");
+            more.push(ev);
         }
-    };
-    let store = Store::open(dir.path(), 1 << 30).unwrap();
-    save_all(&store, &mut model, &mut evs, 800);
-    store.close();
+        check(&store, &model, &mut rng, &keys, &more, 300);
+    }
+}
 
-    make_schema_1(dir.path());
-    let store = Store::open(dir.path(), 1 << 30).unwrap();
-    let mut rng2 = StdRng::seed_from_u64(12);
-    check(&store, &model, &mut rng2, &keys, &evs, 300);
-    // Replacement and deletion by address go through the rebuilt index.
-    save_all(&store, &mut model, &mut evs, 700);
-    check(&store, &model, &mut rng2, &keys, &evs, 300);
-    store.close();
-    // Once upgraded, it opens as it is.
-    let store = Store::open(dir.path(), 1 << 30).unwrap();
-    check(&store, &model, &mut rng2, &keys, &evs, 100);
+fn sibling_exists(dir: &Path) -> bool {
+    ["compact", "old"].iter().any(|s| {
+        let mut p = dir.as_os_str().to_os_string();
+        p.push(".");
+        p.push(s);
+        Path::new(&p).exists()
+    })
+}
+
+fn sibling(dir: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut p = dir.as_os_str().to_os_string();
+    p.push(".");
+    p.push(suffix);
+    p.into()
 }
 
 #[test]
 fn an_upgrade_without_room_says_so_and_changes_nothing() {
-    let map = 1 << 20;
-    let keys = Keys::generate();
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), map).unwrap();
-    let evs: Vec<Event> = (0..40)
+    let live = dir.path().join("store");
+    let served = fixture(&live);
+    let before = std::fs::read(live.join("data.mdb")).unwrap();
+    // A map too small for the new copy.
+    let err = Store::open(&live, 1 << 16).err().expect("the upgrade fit");
+    assert!(matches!(err, torii_store::Error::UpgradeFull), "{err}");
+    assert!(err.to_string().contains("map_size_gb"), "{err}");
+    assert_eq!(
+        std::fs::read(live.join("data.mdb")).unwrap(),
+        before,
+        "the old store changed"
+    );
+    assert!(!sibling_exists(&live), "the failed copy was left behind");
+    assert!(torii_store::needs_upgrade(&live).unwrap());
+    // With room, the same store upgrades and keeps its events.
+    let store = Store::open(&live, 1 << 26).unwrap();
+    fixture_works(&store, &served);
+}
+
+#[test]
+fn an_interrupted_upgrade_is_started_again_or_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    // Cut off while copying: a half-written copy beside the old store.
+    let live = dir.path().join("a");
+    let served = fixture(&live);
+    std::fs::create_dir_all(sibling(&live, "compact")).unwrap();
+    std::fs::write(sibling(&live, "compact").join("data.mdb"), b"half a copy").unwrap();
+    let store = Store::open(&live, 1 << 30).unwrap();
+    fixture_works(&store, &served);
+    store.close();
+    assert!(!sibling_exists(&live));
+
+    // Cut off between the two renames: only the old store, set aside.
+    let live = dir.path().join("b");
+    let served = fixture(&sibling(&live, "old"));
+    assert!(torii_store::needs_upgrade(&live).unwrap());
+    let store = Store::open(&live, 1 << 30).unwrap();
+    fixture_works(&store, &served);
+    store.close();
+
+    // Cut off after the swap, before the old store was removed: the new
+    // one stays.
+    let live = dir.path().join("c");
+    let served = fixture(&live);
+    Store::open(&live, 1 << 30).unwrap().close();
+    fixture(&sibling(&live, "old"));
+    assert!(!torii_store::needs_upgrade(&live).unwrap());
+    assert!(!sibling_exists(&live), "the old store wasn't cleared away");
+    let store = Store::open(&live, 1 << 30).unwrap();
+    assert_eq!(
+        ids_of(
+            &store
+                .query(&Filter::new(), usize::MAX, |_, _| true)
+                .unwrap()
+        ),
+        ids_of(&served)
+    );
+}
+
+/// Events of one second whose ids share their first four bytes, which is
+/// as much as index keys hold: found by hashing unsigned events until two
+/// collide, then signing those two.
+fn colliding_pair(keys: &Keys, at: Timestamp) -> (Event, Event) {
+    let mut seen: std::collections::HashMap<[u8; 4], UnsignedEvent> = Default::default();
+    for i in 0u64.. {
+        let mut u = EventBuilder::new(Kind::TextNote, format!("grind {i}"))
+            .custom_created_at(at)
+            .finalize_unsigned(keys.public_key());
+        let id = u.id();
+        let pfx: [u8; 4] = id.as_bytes()[..4].try_into().unwrap();
+        if let Some(other) = seen.remove(&pfx) {
+            let (a, b) = (other.finalize(keys).unwrap(), u.finalize(keys).unwrap());
+            return (a, b);
+        }
+        seen.insert(pfx, u);
+    }
+    unreachable!()
+}
+
+#[test]
+fn ties_come_in_id_order_even_when_ids_share_a_prefix() {
+    let keys = Keys::generate();
+    let at = Timestamp::from(BASE);
+    let (x, y) = colliding_pair(&keys, at);
+    let (lo, hi) = if x.id < y.id { (x, y) } else { (y, x) };
+    let mut crowd: Vec<Event> = (0..8)
         .map(|i| {
-            EventBuilder::new(Kind::from(30023), "article")
-                .tag(Tag::identifier(format!("a{i}")))
-                .tag(Tag::expiration(Timestamp::from(u64::MAX / 2)))
+            EventBuilder::new(Kind::TextNote, format!("same second {i}"))
+                .custom_created_at(at)
                 .finalize(&keys)
                 .unwrap()
         })
         .collect();
-    store.save_many(&evs).unwrap();
-    store.close();
-    make_schema_1(dir.path());
-    // Fill every free page, so the upgrade has no room for its entries.
-    {
-        let env = unsafe {
-            heed::EnvOpenOptions::new()
-                .map_size(map)
-                .max_dbs(16)
-                .open(dir.path())
-                .unwrap()
-        };
-        for i in 0u32.. {
-            let w = env.write_txn().unwrap();
-            let r = env.create_databases_and_commit(w, |o, w| -> heed::Result<_> {
-                let junk: heed::Database<heed::types::Bytes, heed::types::Bytes> =
-                    o.create_database(w, Some("junk"))?;
-                junk.put(w, &i.to_be_bytes(), &[7u8; 1500])?;
-                Ok(heed::CommitOrAbort::<_, ()>::Commit(()))
-            });
-            if r.is_err() {
-                break;
-            }
-        }
-        env.prepare_for_closing().wait();
+    let older = EventBuilder::new(Kind::TextNote, "older")
+        .custom_created_at(Timestamp::from(BASE - 1))
+        .finalize(&keys)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    // The higher id first, so it has the lower serial: index order alone
+    // would put it first.
+    store.save(&hi).unwrap();
+    store.save_many(&crowd).unwrap();
+    store.save(&lo).unwrap();
+    store.save(&older).unwrap();
+    crowd.extend([lo.clone(), hi.clone()]);
+    crowd.sort_by_key(|e| e.id);
+    let mut want = ids_of(&crowd);
+    want.push(older.id);
+
+    let f = Filter::new().kind(Kind::TextNote);
+    for limit in 1..=want.len() {
+        let got = store.query(&f, limit, |_, _| true).unwrap();
+        assert_eq!(ids_of(&got), want[..limit], "limit {limit}");
+        let (got, _) = store
+            .query_ids(&f, &[], limit, Limits::NONE, |_| Some(true), |_, _| true)
+            .unwrap();
+        let got: Vec<EventId> = got
+            .iter()
+            .map(|(_, id)| EventId::from_byte_array(*id))
+            .collect();
+        assert_eq!(got, want[..limit], "ids from the index, limit {limit}");
     }
-    let err = Store::open(dir.path(), map).err().expect("the upgrade fit");
-    assert!(matches!(err, torii_store::Error::UpgradeFull), "{err}");
-    assert!(err.to_string().contains("map_size_gb"), "{err}");
-    // With room, the same store upgrades and keeps its events.
-    let store = Store::open(dir.path(), 1 << 26).unwrap();
+    // Through another index, and through several cursors at once.
+    let by_author = Filter::new().author(keys.public_key());
+    let got = store.query(&by_author, usize::MAX, |_, _| true).unwrap();
+    assert_eq!(ids_of(&got), want);
+    let part = Part {
+        filter: f.clone(),
+        authors: None,
+        ids: Some(Arc::new([lo.id, hi.id].into())),
+    };
+    let (got, _) = store
+        .query_ids(&f, &[part], 10, Limits::NONE, |_| None, |_, _| true)
+        .unwrap();
+    let got: Vec<EventId> = got
+        .iter()
+        .map(|(_, id)| EventId::from_byte_array(*id))
+        .collect();
+    assert_eq!(got, vec![lo.id, hi.id], "an id part");
+    assert_eq!(store.count(&f).unwrap(), want.len());
+    // Retention's pages, one event at a time, cross the pair in order.
+    let mut seen = Vec::new();
+    let mut from = Cursor::Until(at);
+    while let Some(last) = store.kind_page(Kind::TextNote, from, 1).unwrap().pop() {
+        seen.push(last.id);
+        from = Cursor::After(last);
+    }
+    assert_eq!(seen, want);
+    // Deleting the lower one leaves the higher in its place.
+    store.delete(&[lo.id]).unwrap();
+    let got = store.query(&f, usize::MAX, |_, _| true).unwrap();
+    want.retain(|id| *id != lo.id);
+    assert_eq!(ids_of(&got), want);
+}
+
+#[test]
+fn filters_naming_authors_without_kinds_walk_every_kind() {
+    let keys = Keys::generate();
+    let other = Keys::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), 1 << 30).unwrap();
+    let mut mine = Vec::new();
+    for (i, kind) in [0u16, 1, 7, 1, 30023, 3, 1, 65535, 7]
+        .into_iter()
+        .enumerate()
+    {
+        let mut b = EventBuilder::new(Kind::from(kind), format!("{i}"))
+            .custom_created_at(Timestamp::from(BASE + i as u64));
+        if kind == 30023 {
+            b = b.tag(Tag::identifier("d"));
+        }
+        mine.push(b.finalize(&keys).unwrap());
+        let theirs = EventBuilder::new(Kind::from(kind), "theirs")
+            .custom_created_at(Timestamp::from(BASE + i as u64))
+            .finalize(&other)
+            .unwrap();
+        store.save(&theirs).unwrap();
+    }
+    store.save_many(&mine).unwrap();
+    mine.reverse();
+    let f = Filter::new().author(keys.public_key());
     assert_eq!(
-        store.count(&Filter::new().kind(Kind::from(30023))).unwrap(),
-        40
+        ids_of(&store.query(&f, usize::MAX, |_, _| true).unwrap()),
+        ids_of(&mine)
+    );
+    assert_eq!(store.count(&f).unwrap(), mine.len());
+    let f = f
+        .since(Timestamp::from(BASE + 2))
+        .until(Timestamp::from(BASE + 6));
+    assert_eq!(
+        ids_of(&store.query(&f, usize::MAX, |_, _| true).unwrap()),
+        ids_of(&mine[2..7])
     );
 }
 

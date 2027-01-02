@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.44.0 (unreleased)
+
+A feature release: the store takes about 30% less disk, and takes writes faster.
+
+**What to do.**
+
+- **Back up before upgrading.** The first time 0.44 opens the store, it rewrites it in a new format (schema 3), which takes a while on a large store: about 12 seconds for 300,000 events on a laptop. Meanwhile `/healthz` answers `{"status": "upgrading"}` and clients are asked to come back shortly. The new store is written beside the old one, so the disk needs about as much free space as the store takes now. If it hasn't, or the store's map has no room, torii stops, changes nothing and says what to do. 0.43 can't open the new format, so keep a copy of the data folder if you may want to go back.
+
+Changes:
+
+- **A smaller store (#141).** Each event now gets a serial number when it is stored, and its body and every index entry are keyed by that number instead of the 32-byte event id. New bodies go at the end of their table, so its pages fill up, and the index by author alone is gone: the author and kind index answers those filters now. On the benchmark's 301,017 events the store takes 354 MB, down from 500 MB, loads and takes writes about a quarter faster, and answers queries as fast as before with the same memory. COUNT and negentropy are still answered from the indexes without reading event bodies.
+
 ## v0.43.1 (2027-01-02)
 
 A bug fix release.

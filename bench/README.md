@@ -26,27 +26,28 @@ It needs podman or docker, and cargo to build `relaybench` (or set `RELAYBENCH` 
 
 ## Results
 
-Runs are kept in `results/` by release, on a laptop with 6 cores and 12 threads, with each relay on 4 threads (2 cores) and `relaybench` on 6 others. The latest kept runs are from 0.41.0; 0.42.0 and 0.43.0 haven't been benchmarked here yet, so the figures below predate 0.42's new store indexes and 0.43's static builds. For 0.41.0, torii's figures are the median of three runs; 0.40.0, strfry and rnostr are from the single 0.40.0 run. Times are p50 / p99:
+Runs are kept in `results/` by release, on a laptop with 6 cores and 12 threads, with each relay on 4 threads (2 cores) and `relaybench` on 6 others. torii's figures for 0.44.0-dev (the store's schema 3) and 0.43.1 are the medians of four runs of each, taken in turns on the same day; strfry and rnostr are from the 0.40.0 run. Times are p50 / p99:
 
-| | torii 0.41.0 | torii 0.40.0 | strfry | rnostr |
+| | torii 0.44.0-dev | torii 0.43.1 | strfry | rnostr |
 |---|--:|--:|--:|--:|
-| `author_timeline` p50 / p99 | 0.9 / 1.9 ms | 0.8 / 5.6 ms | 0.6 / 0.9 ms | 0.4 / 0.5 ms |
-| `feed_500_authors` p50 / p99 | 4.6 / 5.9 ms | 4.8 / 5.8 ms | 7.9 / 10.3 ms | 2.7 / 4.0 ms |
-| `ids_20` p50 / p99 | 0.3 / 0.9 ms | 0.3 / 4.4 ms | 0.4 / 0.7 ms | 0.3 / 0.4 ms |
-| `mentions` p50 / p99 | 1.2 / 2.4 ms | 1.1 / 14.0 ms | 1.1 / 1.6 ms | 0.6 / 0.9 ms |
-| `profiles_100` p50 / p99 | 1.2 / 1.7 ms | 1.2 / 2.1 ms | 2.1 / 2.6 ms | 0.8 / 1.1 ms |
-| `recent_kind1` p50 / p99 | 0.9 / 1.3 ms | 1.0 / 1.7 ms | 0.9 / 1.4 ms | 0.5 / 0.7 ms |
-| `thread_replies` p50 / p99 | 0.2 / 0.4 ms | 0.2 / 1.8 ms | 0.2 / 0.3 ms | 0.2 / 0.2 ms |
-| Query throughput | 3,992/s | 4,212/s | 813/s | 4,511/s |
-| Writes | 13,370/s | 5,098/s | 6,482/s | 7,857/s |
-| Write ack p50 / p99 | 76 / 97 ms | 172 / 1325 ms | 160 / 254 ms | 111 / 205 ms |
-| Live delivery p50 / p99 | 14 / 23 ms | 33 / 52 ms | 95 / 135 ms | 77 / 124 ms |
-| Disk | 500 MB | 497 MB | 448 MB | 499 MB |
-| Peak memory | 156 MB | 267 MB | 15 MB | 75 MB |
+| `author_timeline` p50 / p99 | 0.6 / 1.6 ms | 0.6 / 0.9 ms | 0.6 / 0.9 ms | 0.4 / 0.5 ms |
+| `feed_500_authors` p50 / p99 | 4.2 / 5.1 ms | 4.5 / 5.7 ms | 7.9 / 10.3 ms | 2.7 / 4.0 ms |
+| `ids_20` p50 / p99 | 0.3 / 0.8 ms | 0.3 / 0.4 ms | 0.4 / 0.7 ms | 0.3 / 0.4 ms |
+| `mentions` p50 / p99 | 0.9 / 2.5 ms | 0.7 / 1.0 ms | 1.1 / 1.6 ms | 0.6 / 0.9 ms |
+| `profiles_100` p50 / p99 | 1.1 / 1.5 ms | 1.2 / 1.6 ms | 2.1 / 2.6 ms | 0.8 / 1.1 ms |
+| `recent_kind1` p50 / p99 | 0.8 / 1.0 ms | 0.8 / 1.1 ms | 0.9 / 1.4 ms | 0.5 / 0.7 ms |
+| `thread_replies` p50 / p99 | 0.2 / 0.3 ms | 0.2 / 0.3 ms | 0.2 / 0.3 ms | 0.2 / 0.2 ms |
+| Query throughput | 4,290/s | 3,986/s | 813/s | 4,511/s |
+| Load | 12,391/s | 9,648/s | | |
+| Writes | 16,550/s | 13,418/s | 6,482/s | 7,857/s |
+| Write ack p50 / p99 | 61 / 114 ms | 76 / 103 ms | 160 / 254 ms | 111 / 205 ms |
+| Live delivery p50 / p99 | 17 / 28 ms | 20 / 30 ms | 95 / 135 ms | 77 / 124 ms |
+| Disk | 355 MB | 500 MB | 448 MB | 499 MB |
+| Peak memory | 128 MB | 133 MB | 15 MB | 75 MB |
 
 Some things to keep in mind when reading it:
 
 - torii answers `mentions` and `thread_replies` with fewer events, by design. It serves a member their follows' notes and their own inbox, so a note by a stranger that mentions one of the reader's follows isn't part of the answer. strfry and rnostr return every match.
 - strfry and rnostr import the corpus with their own tools. torii has no import command, so it receives the corpus over websockets, which also measures how it takes a large load.
-- torii's query p99s can be high because it is queried right after its own load, while its pages are still being read from disk. A second pass gives p99s under 1 ms. In 0.40.0 its write ack p99 also varied a lot from run to run, from 0.2 to 2.7 seconds. 0.41.0 fixed that: its three runs gave 86, 97 and 244 ms.
+- torii's query p99s can be high because it is queried right after its own load, while its pages are still being read from disk, and the first few queries vary most from run to run. A second pass gives p99s of about 1 ms or less for all but the feed, and the same times for 0.44.0-dev and 0.43.1.
 - The machine should be idle. A run during a big build or under memory pressure gave torii query times 5 to 10 times slower, so rerun anything that looks off before reading much into it.
